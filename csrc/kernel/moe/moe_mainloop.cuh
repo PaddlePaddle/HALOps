@@ -761,11 +761,24 @@ struct CollectiveMainloopMoE {
             Traits::RoutedDownGemm::MmaCore::kTileShapeM;
         // Groups partition the cells of m-block cta_idx_in_group.
         if (!cta_group.in_whole_group()) return;
+        // The publish warp gets here last, after it publishes the block's last
+        // down task, so it takes no cells.
+        if (WarpRole::is_publish_warp(WarpRole::get_warp_idx())) return;
+        static_assert(WarpRole::kPublishWarpId + 1u ==
+                          Traits::kThreads / WarpRole::kThreadsPerWarp,
+                      "the cells go to the warps ahead of the publish warp");
+        constexpr std::uint32_t kCombineThreads =
+            WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp;
         const std::uint32_t m_block = cta_group.cta_idx_in_group;
         const std::uint32_t base_col = m_block * kDownOutputColsPerCta;
+        // The last group takes the first cells: the low blocks run the tail's
+        // first token group, and with fewer cells they reach the tail sooner.
         const std::uint32_t first_cell =
-            cta_group.group_idx * blockDim.x + threadIdx.x;
-        const std::uint32_t cell_stride = cta_group.num_groups * blockDim.x;
+            (cta_group.num_groups - 1u - cta_group.group_idx) *
+                kCombineThreads +
+            threadIdx.x;
+        const std::uint32_t cell_stride =
+            cta_group.num_groups * kCombineThreads;
         const std::uint32_t num_cells = batch_size * kDownOutputColsPerCta;
         const std::uint32_t top_k = params.top_k;
 

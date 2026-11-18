@@ -15,6 +15,7 @@
 #pragma once
 #include <cstdint>
 
+#include "common/pdl.cuh"
 #include "moe_configs.cuh"
 #include "moe_scheduler.cuh"
 #include "moe_shared_storage.cuh"
@@ -43,6 +44,11 @@ struct TailPhase {
         if (blockIdx.x >= kGsize) return;
         if (threadIdx.x != WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp)
             return;
+        if (blockIdx.x == 0u) {
+            // The RMSNorm after the latent AllReduce reads the norm weight.
+            prefetch_l2_bulk(params.tail_norm_weight,
+                             Dims::kLatentSize * sizeof(DataType::ElementA));
+        }
         const std::uint64_t row0 =
             static_cast<std::uint64_t>(params.tail_rank) * kShard +
             static_cast<std::uint64_t>(blockIdx.x) * kRows;
@@ -86,8 +92,9 @@ struct TailPhase {
                                            Dims::kHiddenSize, Geometry::kMaxM>(
                 params,
                 *reinterpret_cast<const ::halops::moe::tail::Vec16*>(&u),
-                /*round=*/0, static_cast<int>(tail_parity & 1u),
-                static_cast<int>(tok), Dims::kLatentSize, col >> 3);
+                ::halops::moe::tail::Reduction::kLatent,
+                static_cast<int>(tail_parity & 1u), static_cast<int>(tok),
+                Dims::kLatentSize, col >> 3);
         }
     }
 
@@ -99,28 +106,51 @@ struct TailPhase {
                                Group const& cta_group) {
         const std::uint32_t shared_ctas = params.tail_shared_ctas;
         if (blockIdx.x >= Geometry::kNumCtas) return;
-        if (!WarpRole::is_calc_warp(WarpRole::get_warp_idx())) return;
         static_assert(Geometry::kSmemBytes <=
                           sizeof(decltype(SharedStorage::routed_experts)),
                       "the tail scratch must fit the weight-ring union");
-        const auto wait_shared_span =
-            KERNEL_TIMER_BEGIN(smem->timer.get(), "tail_wait_shared");
-        if (shared_ctas != 0u) {
-            if (threadIdx.x == 0) {
-                workspace->cta_comm.wait_shared_down_done(smem->launch_parity,
-                                                          shared_ctas);
+        // With more than one rank the other warps are idle in the tail while
+        // it waits on the AllReduces; they run its warm-up pass. With one
+        // rank the tail has no such waits to hide the pass behind.
+        const bool calc = WarpRole::is_calc_warp(WarpRole::get_warp_idx());
+        if (Geometry::kWorld == 1 && !calc) return;
+        const bool warm_up = Geometry::kWorld > 1 && !calc;
+        if (!warm_up) {
+            const auto wait_shared_span =
+                KERNEL_TIMER_BEGIN(smem->timer.get(), "tail_wait_shared");
+            if (shared_ctas != 0u) {
+                if (threadIdx.x == 0) {
+                    workspace->cta_comm.wait_shared_down_done(
+                        smem->launch_parity, shared_ctas);
+                }
+                WarpRole::sync_calc_threads();
+                __threadfence();
             }
-            WarpRole::sync_calc_threads();
-            __threadfence();
+            KERNEL_TIMER_END(smem->timer.get(), wait_shared_span);
         }
-        KERNEL_TIMER_END(smem->timer.get(), wait_shared_span);
-
+        std::uint32_t warm_up_span = 0u;
+        if (warm_up) {
+            // A CTA's first launch_dependents is the one that counts, and
+            // these warps get to the kernel's trigger first. Trigger now, so
+            // the warm-up does not delay the dependent launch.
+            pdl_trigger();
+            warm_up_span =
+                KERNEL_TIMER_BEGIN(smem->timer.get(), "tail_warm_up");
+        }
+        // One call site for both passes, so they run the same instructions.
         ::halops::moe::tail::eb5_tail_group_body<
             Geometry::kWorld, Dims::kLatentSize, Dims::kHiddenSize,
             Geometry::kMaxM, Geometry>(
-            params, blockIdx.x, threadIdx.x,
+            params, blockIdx.x,
+            warm_up
+                ? threadIdx.x - static_cast<std::uint32_t>(Geometry::kThreads)
+                : threadIdx.x,
             reinterpret_cast<std::uint8_t*>(&smem->routed_experts),
-            CalcWarpSync{}, smem->tail_parity);
+            CalcWarpSync{warm_up}, smem->tail_parity, warm_up);
+        if (warm_up) {
+            KERNEL_TIMER_END(smem->timer.get(), warm_up_span);
+            return;
+        }
         WarpRole::sync_calc_threads();
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             __threadfence();

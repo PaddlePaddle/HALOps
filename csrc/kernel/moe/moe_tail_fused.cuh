@@ -198,12 +198,13 @@ struct Mxfp8 {
     }
 };
 
+// A warm-up pass (see TailGroup::Ctx) leaves s_part alone.
 template <template <class, int> class Recipe, class TC, int L,
           bool STAGED = false>
 __device__ __forceinline__ void shared_weight_mma_gemv(
     const uint8_t* __restrict__ w,
     const typename Recipe<TC, L>::Scale* __restrict__ sf, const uint16_t* s_x,
-    int x_stride, float* s_part, uint32_t warp, uint32_t lane,
+    int x_stride, float* s_part, uint32_t warp, uint32_t lane, bool warm_up,
     const uint8_t* s_w = nullptr, int w_stride = 0) {
     using R = Recipe<TC, L>;
     constexpr int TPG = TC::kTpg, ROWS = TC::kRows, BLKB = TC::kBlkB;
@@ -258,6 +259,7 @@ __device__ __forceinline__ void shared_weight_mma_gemv(
             }
         }
         R::finish(total);
+        if (warm_up) continue;
         float* dst = s_part + ks * (TPG * ROWS);
         const int r = tile * 16 + int(grp);
         if (2 * int(tig) < TPG) {
@@ -290,7 +292,7 @@ struct TailGroup {
     static constexpr int kOwnHV = kRows / kVec;
     static constexpr int kNonOwnHV = (kHV - kShardHV) / GSIZE;
     static constexpr int kPer = kOwnHV + kNonOwnHV;
-    static constexpr bool kPrefetchC = TPG * kPer <= int(kThreads);
+    static constexpr bool kPrefetchShared = TPG * kPer <= int(kThreads);
 
     static_assert(kShard == H / WORLD && kXStride == L + TC::kXPad,
                   "TC geometry must match the WORLD/L/H template arguments");
@@ -300,7 +302,7 @@ struct TailGroup {
                   "one CTA covers one L-row");
     static_assert(kShard % GSIZE == 0 && MAXM % TPG == 0, "group tiling");
     static_assert(TPG <= GSIZE && TPG <= 8,
-                  "round A needs one CTA per token; mma N = 8");
+                  "one CTA per token reduces its latent row; mma N = 8");
     static_assert(TC::kMxfp8 ||
                       (kShard % SCALE_BLOCK == 0 && kRows <= SCALE_BLOCK),
                   "FP8 weights: rows must sit inside one scale block");
@@ -312,7 +314,7 @@ struct TailGroup {
                       kSliceVec <= int(kThreads),
                   "xbuf clear slice");
     static_assert(kRows % kVec == 0 && (kHV - kShardHV) % GSIZE == 0,
-                  "round-C split");
+                  "the combine must split the hidden vectors evenly");
 
     // Pointers (inputs, then global and shared-memory scratch) first, then the
     // scalars. make_ctx aggregate-initializes it in this order.
@@ -334,14 +336,20 @@ struct TailGroup {
         uint32_t tid;
         uint32_t grank;
         uint32_t t0;
-        int parityA;
-        int parityC;
+        int latent_parity;
+        int out_parity;
+        // The tail runs once per launch, so every SM runs its code cold and
+        // pays the instruction cache misses on the critical path. With more
+        // than one rank the warps that are idle in the tail run the same code
+        // first, as a warm-up pass: it skips every wait and every shared or
+        // global memory write.
+        bool warm_up;
     };
 
     __device__ static __forceinline__ Ctx make_ctx(const P& p, uint32_t cta,
                                                    uint32_t tid,
-                                                   uint8_t* scratch,
-                                                   Sync sync) {
+                                                   uint8_t* scratch, Sync sync,
+                                                   bool warm_up) {
         return Ctx{p,
                    sync,
                    halops::DeviceTimer::ambient(p.timer_events),
@@ -360,7 +368,8 @@ struct TailGroup {
                    cta % GSIZE,
                    (cta / GSIZE) * TPG,
                    0,
-                   0};
+                   0,
+                   warm_up};
     }
 
     __device__ static __forceinline__ bool group_active(const Ctx& c) {
@@ -448,11 +457,11 @@ struct TailGroup {
 
     __device__ static __forceinline__ void clear_xbuf(const Ctx& c) {
         const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_clear_xbuf");
-        if (int(c.tid) < kSliceVec) {
+        if (int(c.tid) < kSliceVec && !c.warm_up) {
             Vec16 z;
             z.fill(__nv_bfloat162{get_pos_zero<__nv_bfloat16>(),
                                   get_pos_zero<__nv_bfloat16>()});
-            st_global_16B(z, c.xbuf + int64_t(c.parityA ^ 1) * kXBufBytes,
+            st_global_16B(z, c.xbuf + int64_t(c.latent_parity ^ 1) * kXBufBytes,
                           c.cta * kSliceVec + c.tid);
         }
         KERNEL_TIMER_END(c.timer, span);
@@ -474,20 +483,24 @@ struct TailGroup {
         KERNEL_TIMER_END(c.timer, span);
     }
 
-    __device__ static __forceinline__ void round_a_produce(const Ctx& c) {
-        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_a_allreduce_norm");
+    __device__ static __forceinline__ void latent_allreduce_norm(const Ctx& c) {
+        const auto span =
+            KERNEL_TIMER_BEGIN(c.timer, "tail_latent_allreduce_norm");
         const P& p = c.p;
         const uint32_t tid = c.tid;
         uint4 xrow = make_uint4(0u, 0u, 0u, 0u);
         const uint32_t t = c.t0 + c.grank;
         if (t < c.m) {
+            // The norm weight does not depend on the reduction: load it before
+            // polling so its latency overlaps the wait.
+            Vec16 nw;
+            ld_global_16B(nw, p.tail_norm_weight, tid);
             const auto poll_span =
-                KERNEL_TIMER_BEGIN(c.timer, "tail_a_allreduce_wait");
-            Vec16 lat = poll_reduce<WORLD, L, H, MAXM>(p, /*round=*/0,
-                                                       c.parityA, t, L, tid);
+                KERNEL_TIMER_BEGIN(c.timer, "tail_latent_allreduce_wait");
+            Vec16 lat = poll_reduce<WORLD, L, H, MAXM>(
+                p, Reduction::kLatent, c.latent_parity, t, L, tid, c.warm_up);
             KERNEL_TIMER_END(c.timer, poll_span);
-            const auto norm_span =
-                KERNEL_TIMER_BEGIN(c.timer, "tail_a_rmsnorm");
+            const auto norm_span = KERNEL_TIMER_BEGIN(c.timer, "tail_rmsnorm");
             float sq = 0.f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -497,14 +510,12 @@ struct TailGroup {
                 sq += a * a + b * b;
             }
             sq = warp_reduce_sum(sq);
-            if ((tid & 31) == 0) c.s_warp[tid >> 5] = sq;
+            if ((tid & 31) == 0 && !c.warm_up) c.s_warp[tid >> 5] = sq;
             c.sync();
             float total = 0.f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) total += c.s_warp[w];
             const float inv = rsqrtf(total / float(L) + p.tail_eps);
-            Vec16 nw;
-            ld_global_16B(nw, p.tail_norm_weight, tid);
             Vec16 normed;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -526,38 +537,61 @@ struct TailGroup {
             }
             KERNEL_TIMER_END(c.timer, norm_span);
         }
-        *reinterpret_cast<uint4*>(
-            reinterpret_cast<uint8_t*>(&c.s_x[c.grank * kXStride]) + tid * 16) =
-            xrow;
+        if (!c.warm_up) {
+            *reinterpret_cast<uint4*>(
+                reinterpret_cast<uint8_t*>(&c.s_x[c.grank * kXStride]) +
+                tid * 16) = xrow;
+        }
         Vec16 pv = *reinterpret_cast<const Vec16*>(&xrow);
         sanitize(pv);
-        if (t < c.m)
+        if (t < c.m && !c.warm_up)
             st_global_16B(
-                pv, c.xbuf + (int64_t(c.parityA) * MAXM + t) * (L * 2), tid);
+                pv, c.xbuf + (int64_t(c.latent_parity) * MAXM + t) * (L * 2),
+                tid);
         KERNEL_TIMER_END(c.timer, span);
     }
 
-    __device__ static __forceinline__ void round_a_gather(const Ctx& c) {
-        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_a_exchange_gather");
+    __device__ static __forceinline__ void gather_latents(const Ctx& c) {
+        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_gather_latents");
+        // Poll all peer rows in each pass, so their loads overlap instead of
+        // each row waiting behind the previous one.
+        Vec16 pv[TPG];
+        bool pending[TPG];
+#pragma unroll
+        for (int r = 0; r < TPG; ++r) {
+            pending[r] = c.grank != uint32_t(r) && c.t0 + r < c.m;
+        }
+        bool any_pending;
+        do {
+#pragma unroll
+            for (int r = 0; r < TPG; ++r) {
+                if (pending[r]) {
+                    ld_relaxed_16B(
+                        pv[r],
+                        c.xbuf + (int64_t(c.latent_parity) * MAXM + c.t0 + r) *
+                                     (L * 2),
+                        c.tid);
+                }
+            }
+            any_pending = false;
+#pragma unroll
+            for (int r = 0; r < TPG; ++r) {
+                if (pending[r]) {
+                    const auto b = *reinterpret_cast<const uint4*>(&pv[r]);
+                    pending[r] =
+                        !((b.x != 0) & (b.y != 0) & (b.z != 0) & (b.w != 0));
+                    any_pending |= pending[r];
+                }
+            }
+        } while (any_pending && !c.warm_up);
 #pragma unroll
         for (int r = 0; r < TPG; ++r) {
             if (c.grank == uint32_t(r)) continue;
-            uint4 row =
-                make_uint4(0u, 0u, 0u, 0u);  // padding token -> zero latent
-            if (c.t0 + r < c.m) {
-                Vec16 pv;
-                do {
-                    ld_relaxed_16B(
-                        pv,
-                        c.xbuf +
-                            (int64_t(c.parityA) * MAXM + c.t0 + r) * (L * 2),
-                        c.tid);
-                    const auto b = *reinterpret_cast<const uint4*>(&pv);
-                    if ((b.x != 0) & (b.y != 0) & (b.z != 0) & (b.w != 0))
-                        break;
-                } while (true);
-                row = *reinterpret_cast<const uint4*>(&pv);
-            }
+            // A padding token gets a zero latent.
+            const uint4 row = c.t0 + r < c.m
+                                  ? *reinterpret_cast<const uint4*>(&pv[r])
+                                  : make_uint4(0u, 0u, 0u, 0u);
+            if (c.warm_up) continue;
             *reinterpret_cast<uint4*>(
                 reinterpret_cast<uint8_t*>(&c.s_x[r * kXStride]) + c.tid * 16) =
                 row;
@@ -565,23 +599,25 @@ struct TailGroup {
         KERNEL_TIMER_END(c.timer, span);
     }
 
-    __device__ static __forceinline__ uint32_t round_c_vec(const Ctx& c,
+    __device__ static __forceinline__ uint32_t combine_vec(const Ctx& c,
                                                            int j) {
         if (j < kOwnHV) return c.p.tail_rank * kShardHV + c.grank * kOwnHV + j;
         const uint32_t q = c.grank * kNonOwnHV + (j - kOwnHV);
         return q < c.p.tail_rank * kShardHV ? q : q + kShardHV;
     }
 
-    // Round-C input prefetch
-    __device__ static __forceinline__ Vec16 prefetch_round_c(const Ctx& c) {
+    // Load this CTA's slice of the partial shared expert output, so the load
+    // overlaps the fc2 GEMV. A warm-up pass may run before the shared expert
+    // is done, so it must not pull the slice into L1.
+    __device__ static __forceinline__ Vec16 prefetch_shared(const Ctx& c) {
         Vec16 vpre;
-        if constexpr (kPrefetchC) {
+        if constexpr (kPrefetchShared) {
             const auto span =
-                KERNEL_TIMER_BEGIN(c.timer, "tail_c_prefetch_shared");
+                KERNEL_TIMER_BEGIN(c.timer, "tail_prefetch_shared");
             const int tt = int(c.tid) / kPer, j = int(c.tid) % kPer;
-            if (int(c.tid) < TPG * kPer && c.t0 + tt < c.m) {
+            if (int(c.tid) < TPG * kPer && c.t0 + tt < c.m && !c.warm_up) {
                 ld_global_16B(vpre, c.shared + int64_t(c.t0 + tt) * H,
-                              round_c_vec(c, j));
+                              combine_vec(c, j));
             }
             KERNEL_TIMER_END(c.timer, span);
         }
@@ -604,78 +640,87 @@ struct TailGroup {
             const uint8_t* sf = c.s_sf + blk * kBlockRows * (L / 32);
             if constexpr (STAGE != 0) {
                 shared_weight_mma_gemv<Mxfp8, TC, L, true>(
-                    nullptr, sf, s_x, kXStride, part, warp, lane, s_w,
-                    L + TC::kWStagePad);
+                    nullptr, sf, s_x, kXStride, part, warp, lane, c.warm_up,
+                    s_w, L + TC::kWStagePad);
             } else {
                 shared_weight_mma_gemv<Mxfp8, TC, L>(
-                    w_global, sf, s_x, kXStride, part, warp, lane);
+                    w_global, sf, s_x, kXStride, part, warp, lane, c.warm_up);
             }
         } else {
             const float* sf =
                 p.tail_fc2_scale + (row0(c) / SCALE_BLOCK) * (L / SCALE_BLOCK);
             if constexpr (STAGE != 0) {
                 shared_weight_mma_gemv<Fp8Block128, TC, L, true>(
-                    nullptr, sf, s_x, kXStride, part, warp, lane, s_w,
-                    L + TC::kWStagePad);
+                    nullptr, sf, s_x, kXStride, part, warp, lane, c.warm_up,
+                    s_w, L + TC::kWStagePad);
             } else {
                 shared_weight_mma_gemv<Fp8Block128, TC, L>(
-                    w_global, sf, s_x, kXStride, part, warp, lane);
+                    w_global, sf, s_x, kXStride, part, warp, lane, c.warm_up);
             }
         }
     }
 
-    __device__ static __forceinline__ void round_b(const Ctx& c) {
-        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_b_fc2");
-        const auto gemv_span = KERNEL_TIMER_BEGIN(c.timer, "tail_b_fc2_gemv");
+    __device__ static __forceinline__ void fc2_gemv(const Ctx& c) {
+        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_fc2");
+        const auto gemv_span = KERNEL_TIMER_BEGIN(c.timer, "tail_fc2_gemv");
         const uint16_t* s_x = reinterpret_cast<const uint16_t*>(c.s_x);
 #pragma unroll 1
         for (int blk = 0; blk < kNumBlocks; ++blk) {
             const int buf = blk % kStageBufs;
-            if constexpr (kStaged)
-                mbar_wait_parity(c.s_wbar + buf,
-                                 uint32_t(blk / kStageBufs) & 1u);
+            if constexpr (kStaged) {
+                const auto wait_span =
+                    KERNEL_TIMER_BEGIN(c.timer, "tail_fc2_wait_weights", blk);
+                if (!c.warm_up) {
+                    mbar_wait_parity(c.s_wbar + buf,
+                                     uint32_t(blk / kStageBufs) & 1u);
+                }
+                KERNEL_TIMER_END(c.timer, wait_span);
+            }
             gemv_block(c, s_x, blk, buf);
+            // One pass runs the loop's code; a warm-up refills nothing.
+            if (c.warm_up) break;
             if (blk + kStageBufs < kNumBlocks) {
                 // Refill `buf` once every warp is done with it. Arming ahead
                 // of the sync is safe: only the copies after it complete the
                 // phase.
                 if (c.tid == 0u) arm_block(c, blk + kStageBufs, buf);
                 c.sync();
+                KERNEL_TIMER_MARK(c.timer, "tail_fc2_refill_weights",
+                                  blk + kStageBufs);
                 load_block(c, blk + kStageBufs, buf);
             }
         }
         KERNEL_TIMER_END(c.timer, gemv_span);
-        const auto reduce_span =
-            KERNEL_TIMER_BEGIN(c.timer, "tail_b_fc2_reduce");
+        const auto reduce_span = KERNEL_TIMER_BEGIN(c.timer, "tail_fc2_reduce");
         c.sync();
         for (int i = c.tid; i < TPG * kRows; i += kThreads) {
             float a = 0.f;
 #pragma unroll
             for (int ks = 0; ks < TC::kKSplit; ++ks)
                 a += c.s_part[ks * (TPG * kRows) + i];
-            c.s_col[i] = a;
+            if (!c.warm_up) c.s_col[i] = a;
         }
         c.sync();
         KERNEL_TIMER_END(c.timer, reduce_span);
         KERNEL_TIMER_END(c.timer, span);
     }
 
-    // Round C: distributed combine (shard result + shared partial) + AllReduce,
-    __device__ static __forceinline__ void round_c(const Ctx& c,
-                                                   const Vec16& vpre) {
-        const auto span =
-            KERNEL_TIMER_BEGIN(c.timer, "tail_c_combine_allreduce");
+    // Add this CTA's fc2 results to the rank's partial shared expert output,
+    // AllReduce the sums over the ranks and store the output.
+    __device__ static __forceinline__ void combine_allreduce(
+        const Ctx& c, const Vec16& vpre) {
+        const auto span = KERNEL_TIMER_BEGIN(c.timer, "tail_combine_allreduce");
         const P& p = c.p;
         for (int i = int(c.tid); i < TPG * kPer; i += int(kThreads)) {
             const int tt = i / kPer, j = i % kPer;
             const uint32_t t = c.t0 + tt;
             if (t >= c.m) continue;
             const bool owned = j < kOwnHV;
-            const uint32_t hv = round_c_vec(c, j);
+            const uint32_t hv = combine_vec(c, j);
             Vec16 v;
-            if constexpr (kPrefetchC) {
+            if constexpr (kPrefetchShared) {
                 v = vpre;
-            } else {
+            } else if (!c.warm_up) {
                 ld_global_16B(v, c.shared + int64_t(t) * H, hv);
             }
             if (owned) {
@@ -687,9 +732,20 @@ struct TailGroup {
                         a.y + c.s_col[tt * kRows + j * kVec + 2 * e + 1]});
                 }
             }
-            v = push_reduce<WORLD, L, H, MAXM>(p, v, /*round=*/1, c.parityC, t,
-                                               H, hv);
-            st_global_16B(v, p.tail_out + int64_t(t) * H, hv);
+            if constexpr (WORLD == 1) {
+                // One rank: the AllReduce is the identity. Its fp32 sum turns
+                // -0.0 into +0.0, so do the same to keep the output bits.
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const auto a = cast<float2>(v[e]);
+                    v[e] = cast<__nv_bfloat162>(float2{0.f + a.x, 0.f + a.y});
+                }
+            } else {
+                v = push_reduce<WORLD, L, H, MAXM>(p, v, Reduction::kOutput,
+                                                   c.out_parity, t, H, hv,
+                                                   c.warm_up);
+            }
+            if (!c.warm_up) st_global_16B(v, p.tail_out + int64_t(t) * H, hv);
         }
         KERNEL_TIMER_END(c.timer, span);
     }
@@ -697,23 +753,24 @@ struct TailGroup {
     __device__ static __forceinline__ void run(const P& p, uint32_t cta,
                                                uint32_t tid, uint8_t* scratch,
                                                Sync sync,
-                                               uint32_t launch_parity) {
-        Ctx c = make_ctx(p, cta, tid, scratch, sync);
+                                               uint32_t launch_parity,
+                                               bool warm_up) {
+        Ctx c = make_ctx(p, cta, tid, scratch, sync, warm_up);
         const bool active = group_active(c);
-        if (active) stage_weights(c);
-        c.parityA = c.parityC = int(launch_parity & 1u);
+        if (active && !warm_up) stage_weights(c);
+        c.latent_parity = c.out_parity = int(launch_parity & 1u);
         clear_xbuf(c);
         if (!active) {
-            zero_inactive_group(c);
+            if (!warm_up) zero_inactive_group(c);
             return;
         }
 
-        if (c.grank < TPG) round_a_produce(c);
-        round_a_gather(c);
+        if (c.grank < TPG) latent_allreduce_norm(c);
+        gather_latents(c);
         sync();
-        const Vec16 vpre = prefetch_round_c(c);
-        round_b(c);
-        round_c(c, vpre);
+        const Vec16 vpre = prefetch_shared(c);
+        fc2_gemv(c);
+        combine_allreduce(c, vpre);
     }
 };
 
@@ -721,9 +778,10 @@ template <int WORLD, int L, int H, int MAXM, class TC, class P, class Sync>
 __device__ __forceinline__ void eb5_tail_group_body(const P& p, uint32_t cta,
                                                     uint32_t tid,
                                                     uint8_t* scratch, Sync sync,
-                                                    uint32_t launch_parity) {
+                                                    uint32_t launch_parity,
+                                                    bool warm_up) {
     TailGroup<WORLD, L, H, MAXM, TC, P, Sync>::run(p, cta, tid, scratch, sync,
-                                                   launch_parity);
+                                                   launch_parity, warm_up);
 }
 
 }  // namespace tail

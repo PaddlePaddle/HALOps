@@ -112,9 +112,12 @@ constexpr std::int64_t tail_region_bytes() {
            TailGeometryT<Dims>::kXbufRegionBytes;
 }
 
+// Syncs the calc warps. A no-op in the tail's warm-up pass, which runs on the
+// other warps.
 struct CalcWarpSync {
+    bool warm_up;
     __device__ __forceinline__ void operator()() const {
-        WarpRole::sync_calc_threads();
+        if (!warm_up) WarpRole::sync_calc_threads();
     }
 };
 

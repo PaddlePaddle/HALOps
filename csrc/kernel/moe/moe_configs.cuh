@@ -175,13 +175,13 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
         static constexpr std::uint32_t kNumUpWeightSlots = 4;
         static constexpr std::uint32_t kNumDownWeightSlots = 4;
         static constexpr std::uint32_t kNumAccSlots = 4;
-        // Tail configs
+        // Tail configs.
         static constexpr int kTailWorld = TailWorld;
-        static constexpr int kTailTpg = 2;
-        static constexpr int kTailGsize = 32;
+        static constexpr int kTailTpg = 4;
+        static constexpr int kTailGsize = 64;
         static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailBlockRows = 32;
+        static constexpr int kTailBlockRows = TailWorld == 1 ? 32 : 16;
         static constexpr int kTailBlkB = 4;
         static constexpr int kTailWStagePad = 64;
         static constexpr int kTailXPad = 8;
@@ -209,8 +209,10 @@ struct Dims_BS16_E512_N512_K2048_SM100
         static constexpr bool kLatentDownUseSplitK = true;
         // SharedExpert configs.
         static constexpr bool kSharedUseSplitK = true;
-        // Tail configs
+        // Tail configs.
         static constexpr int kTailTpg = 4;
+        static constexpr int kTailGsize = 32;
+        static constexpr int kTailBlockRows = 32;
     };
 };
 
