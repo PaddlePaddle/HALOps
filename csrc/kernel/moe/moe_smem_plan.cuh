@@ -429,7 +429,7 @@ struct GemmSlots<Dims, SharedDownGemmTraits<Dims>> {
     static constexpr std::uint32_t kTmemScaleSlots =
         GemmSlots<Dims, Up>::kTmemScaleSlots;
     static constexpr std::uint32_t kTmemAccSlots =
-        GemmSlots<Dims, Up>::kTmemAccSlots;
+        Up::MmaCore::kUseBlockscaled ? 1u : kNumSlots;
 };
 
 // The phase storage, with the planned ring depths.

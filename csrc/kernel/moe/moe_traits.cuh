@@ -29,38 +29,6 @@
 
 namespace halops::moe {
 
-// Tile shape shared by the router Linear and the latent down-projection.
-template <std::uint32_t GemmM, std::uint32_t GemmN, std::uint32_t TileShapeN,
-          std::uint32_t NumCtas, bool UseUmma>
-struct GemmTileShape {
-    static constexpr std::uint32_t kTileShapeN = TileShapeN;
-    static constexpr std::uint32_t kNumTilesN = GemmN / TileShapeN;
-    static_assert(GemmN % TileShapeN == 0u,
-                  "the token width must be whole N tiles");
-    static_assert(NumCtas % kNumTilesN == 0u,
-                  "the CTAs must cover whole N tiles");
-
-    static constexpr std::uint32_t kNumTilesM = NumCtas / kNumTilesN;
-    static constexpr std::uint32_t kTileShapeM = GemmM / kNumTilesM;
-    static_assert(GemmM % kNumTilesM == 0u,
-                  "the rows must divide evenly across the projection's tiles");
-    // Whole 8-row swizzle atoms keep every packed box 1 KB aligned.
-    static_assert(kTileShapeM % 8u == 0u,
-                  "the tile's M must be whole 8-row swizzle atoms");
-    static_assert(!UseUmma || kTileShapeM % 64u == 0u,
-                  "a UMMA tile must be whole 64-row instruction tiles");
-    static_assert(UseUmma || kTileShapeM % 16u == 0u,
-                  "an HMMA tile must be whole 16-row instructions");
-
-    // K tile: two 128-K quantization blocks, one weight-ring slot. The
-    // reduction width itself comes from the runtime problem size.
-    static constexpr std::uint32_t kTileShapeK = 256u;
-
-    using TileShape =
-        cute::Shape<cute::Int<kTileShapeM>, cute::Int<kTileShapeN>,
-                    cute::Int<kTileShapeK>>;
-};
-
 // Latent projection: N = tokens, M = latent width and K = hidden width.
 template <typename Dims>
 struct LatentDownGemmTraits {
@@ -91,7 +59,7 @@ struct LatentDownGemmTraits {
         WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
 };
 
-// Router Linear (logits = input x weight, bf16 in, fp32 accumulate, bf16 out).
+// Router projection with BF16 inputs and FP32 accumulation.
 template <typename Dims>
 struct RouterGemmTraits {
     static constexpr std::uint32_t kGemmM = Dims::kNumExperts;
@@ -103,13 +71,15 @@ struct RouterGemmTraits {
         Dims::KernelConfig::kNumCtasForRouter;
 
     static constexpr std::uint32_t kTileShapeN = 8u;
+    static constexpr std::uint32_t kNumTilesN = kGemmN / kTileShapeN;
 
-    using Gemm =
-        GemmTileShape<kGemmM, kGemmN, kTileShapeN, kNumCtasForRouter, kUseUmma>;
-    static constexpr std::uint32_t kTileShapeM = Gemm::kTileShapeM;
-    static constexpr std::uint32_t kTileShapeK = Gemm::kTileShapeK;
-    static constexpr std::uint32_t kNumTilesN = Gemm::kNumTilesN;
-    using TileShape = typename Gemm::TileShape;
+    static constexpr std::uint32_t kNumTilesM = kNumCtasForRouter / kNumTilesN;
+    static constexpr std::uint32_t kTileShapeM = kGemmM / kNumTilesM;
+
+    static constexpr std::uint32_t kTileShapeK = 256u;
+    using TileShape =
+        cute::Shape<cute::Int<kTileShapeM>, cute::Int<kTileShapeN>,
+                    cute::Int<kTileShapeK>>;
 
     using WeightQuant = QuantSpec<QuantMethod::kNone>;
     using InputQuant = QuantSpec<QuantMethod::kNone>;
@@ -118,6 +88,9 @@ struct RouterGemmTraits {
     using MmaCore = cute::conditional_t<
         kUseUmma, moe::UmmaCore<WeightQuant, InputQuant, float, TileShape>,
         moe::HmmaCore<TileShape>>;
+
+    static constexpr bool kStoreScores = MoERuntime::kMaxRouterGates > 1u;
+    using LogitType = std::conditional_t<kStoreScores, float, __nv_bfloat16>;
 };
 
 template <typename Dims>

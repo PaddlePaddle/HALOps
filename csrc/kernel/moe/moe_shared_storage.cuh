@@ -302,16 +302,14 @@ struct MoEBarriers {
     RoutedBarrier<Dims> routed;
 
     // SharedExpert
-    static constexpr std::uint32_t kNumSharedUpSlots =
-        GemmSlots<Dims, SharedUpGemmTraits<Dims>>::kNumSlots;
-    static constexpr std::uint32_t kNumSharedDownSlots =
-        GemmSlots<Dims, SharedDownGemmTraits<Dims>>::kNumSlots;
     using SharedUpPipeline = GemmPipelineBarrier<
-        kNumSharedUpSlots,
+        GemmSlots<Dims, SharedUpGemmTraits<Dims>>::kNumSlots,
         GemmSlots<Dims, SharedUpGemmTraits<Dims>>::kTmemAccSlots>;
     SharedUpPipeline shared_up;
 
-    using SharedDownPipeline = GemmPipelineBarrier<kNumSharedDownSlots, 1u>;
+    using SharedDownPipeline = GemmPipelineBarrier<
+        GemmSlots<Dims, SharedDownGemmTraits<Dims>>::kNumSlots,
+        GemmSlots<Dims, SharedDownGemmTraits<Dims>>::kTmemAccSlots>;
     SharedDownPipeline shared_down;
 
     // The top-k's cluster rendezvous: both blocks of the pair arrive.
