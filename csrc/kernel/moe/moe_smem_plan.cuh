@@ -248,7 +248,8 @@ struct RoutedExpertsSmemT {
     // The scale ring rides the weight ring: one tile's scales per slot.
     static constexpr std::uint32_t kUpScaleSlots = kUpSlots;
     static constexpr std::uint32_t kDownScaleSlots =
-        kUseBlockscaled ? kDownSlots : 1u;
+        kUseBlockscaled ? kDownSlots * DownGemmTraits::kWeightTilesPerStage
+                        : 1u;
 
     union {
         alignas(1024) typename UpGemmTraits::MmaElement
@@ -257,9 +258,12 @@ struct RoutedExpertsSmemT {
                  UpGemmTraits::MmaCore::kSwizzleBoxK];
 
         alignas(1024) typename DownGemmTraits::MmaElement
-            w_down[kDownSlots][DownGemmTraits::kTileShapeM]
-                  [DownGemmTraits::kTileShapeK];
+            w_down[kDownSlots * DownGemmTraits::kWeightTilesPerStage]
+                  [DownGemmTraits::kTileShapeM][DownGemmTraits::kTileShapeK];
     };
+
+    static_assert(sizeof(w_up[0]) ==
+                  DownGemmTraits::kWeightTilesPerStage * sizeof(w_down[0]));
 
     float act_up_out[UpGemmTraits::kTileShapeM / 2u]
                     [UpGemmTraits::kTileShapeN + 1u];
@@ -320,21 +324,6 @@ struct SlotsPlan {
         floor_power_of_two<find_largest_depth()>();
 };
 
-// A down weight slot covers this many up weight slots.
-template <typename Dims>
-constexpr std::uint32_t up_slots_per_down_slot() {
-    using Up = RoutedUpGemmTraits<Dims>;
-    using Down = RoutedDownGemmTraits<Dims>;
-    static_assert((Down::kTileShapeM * Down::kTileShapeK) >=
-                          (Up::kTileShapeM * Up::kTileShapeK) &&
-                      (Down::kTileShapeM * Down::kTileShapeK) %
-                              (Up::kTileShapeM * Up::kTileShapeK) ==
-                          0u,
-                  "a down weight slot must cover whole up weight slots");
-    return (Down::kTileShapeM * Down::kTileShapeK) /
-           (Up::kTileShapeM * Up::kTileShapeK);
-}
-
 // A GEMM's ring depth, so the generic mainloop bases stay independent of
 // which phase they serve.
 template <typename Dims, class GemmTraits>
@@ -369,9 +358,7 @@ struct GemmSlots<Dims, RouterGemmTraits<Dims>> {
     static constexpr std::uint32_t kTmemScaleSlots = 0u;
 };
 
-// The routed experts' up and down rings share one plan: down gets the depth
-// `d` and up gets `up_slots_per_down_slot<Dims>() * d`, so the down ring
-// aliases whole groups of up weight slots.
+// Routed up and down share one physical weight ring.
 template <typename Dims>
 struct GemmSlots<Dims, RoutedDownGemmTraits<Dims>> {
     using Up = RoutedUpGemmTraits<Dims>;
@@ -379,8 +366,7 @@ struct GemmSlots<Dims, RoutedDownGemmTraits<Dims>> {
     static constexpr bool kUseBlockscaled = Down::MmaCore::kUseBlockscaled;
 
     template <std::uint32_t kDownSlots>
-    using Layout = RoutedExpertsSmemT<
-        Up, Down, up_slots_per_down_slot<Dims>() * kDownSlots, kDownSlots>;
+    using Layout = RoutedExpertsSmemT<Up, Down, kDownSlots, kDownSlots>;
     static constexpr std::uint32_t kNumSlots = SlotsPlan<Layout>::kNumSlots;
     static constexpr std::uint32_t kScaleSlots =
         kUseBlockscaled ? kNumSlots : 1u;
@@ -396,7 +382,6 @@ template <typename Dims>
 struct GemmSlots<Dims, RoutedUpGemmTraits<Dims>> {
     using Up = RoutedUpGemmTraits<Dims>;
     static constexpr std::uint32_t kNumSlots =
-        up_slots_per_down_slot<Dims>() *
         GemmSlots<Dims, RoutedDownGemmTraits<Dims>>::kNumSlots;
     static constexpr std::uint32_t kScaleSlots = kNumSlots;
     static constexpr std::uint32_t kTmemScaleSlots =
@@ -501,7 +486,12 @@ struct MoETmemPlan {
     static constexpr std::uint32_t kUpTmemColumns =
         get_gemm_tmem_columns<Dims, RoutedUp>();
     static constexpr std::uint32_t kDownTmemColumns =
-        get_gemm_tmem_columns<Dims, RoutedDown>();
+        get_gemm_tmem_columns<Dims, RoutedDown>() +
+        (RoutedDown::kWeightTilesPerStage - 1u) *
+            (get_gemm_acc_columns<RoutedDown>() *
+                 GemmSlots<Dims, RoutedDown>::kTmemAccSlots +
+             RoutedDown::ScaleTraits::kSfaTmemColumns *
+                 GemmSlots<Dims, RoutedDown>::kTmemScaleSlots);
     static constexpr std::uint32_t kSharedUpTmemColumns =
         get_gemm_tmem_columns<Dims, SharedUp>();
     static constexpr std::uint32_t kSharedDownTmemColumns =

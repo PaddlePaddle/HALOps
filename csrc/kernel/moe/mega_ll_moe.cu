@@ -35,12 +35,11 @@ moe::MoEProblemSize BuildProblem(const torch::Tensor& input,
                                  const torch::Tensor& router_weight,
                                  const torch::Tensor& shared_down_weight,
                                  const torch::Tensor& latent_down_weight,
-                                 std::int64_t num_router_gates) {
-    TORCH_CHECK(num_router_gates >= 1 &&
-                    num_router_gates <= MoERuntime::kMaxRouterGates,
-                "num_router_gates must be 1 or 2, got ", num_router_gates, ".");
-    TORCH_CHECK(input.dim() == 2,
-                "The input's shape must be [tokens, hidden].");
+                                 std::int64_t num_router_gates,
+                                 std::uint32_t max_router_gates) {
+    TORCH_CHECK(num_router_gates >= 1 && num_router_gates <= max_router_gates,
+                "num_router_gates must be in [1, ", max_router_gates, "], got ",
+                num_router_gates, ".");
 
     const std::uint32_t num_tokens = static_cast<std::uint32_t>(input.size(0));
     TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
@@ -171,11 +170,19 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     const std::uint32_t num_shared_ctas =
         MoEDims::KernelConfig::kNumCtasForShared;
 
-    // Every phase's CTA budget must cover whole tiles.
+    // Routed up covers the interleaved gate/up rows.
+    const auto num_up_rows = 2ull * problem.intermediate_size;
+    const auto expert_width = problem.input_size();
+    const auto ctas_per_expert = num_up_rows / UpGemm::kTileShapeM;
+    TORCH_CHECK(ctas_per_expert <= MoEDims::KernelConfig::kMaxCtasPerExpert,
+                "routed CTA group exceeds its capacity for intermediate_size=",
+                problem.intermediate_size, ".");
+    const auto rows_per_tile_group = ctas_per_expert * DownGemm::kTileShapeM;
+    const auto down_m_tiles_per_task = expert_width / rows_per_tile_group;
+
     const std::uint32_t num_latent_tiles =
         problem.latent_size / LatentDownGemm::kTileShapeM;
-    const std::uint32_t num_up_tiles =
-        2u * problem.intermediate_size / SharedUpGemm::kTileShapeM;
+    const std::uint32_t num_up_tiles = num_up_rows / SharedUpGemm::kTileShapeM;
     const std::uint32_t num_down_tiles =
         problem.hidden_size / SharedDownGemm::kTileShapeM;
     if (problem.use_latent) {
@@ -192,13 +199,6 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
         problem.hidden_size == num_shared_ctas * SharedDownGemm::kTileShapeM,
         "the shared up and down passes need the same CTA count (",
         num_shared_ctas, " vs ", num_down_tiles, ").");
-    const std::uint32_t num_ctas_per_expert =
-        MoEDims::KernelConfig::kCtasPerExpert;
-    TORCH_CHECK(num_ctas_per_expert <= moe::MoERuntime::kMaxCtasPerExpert,
-                "the routed experts run on 1..",
-                moe::MoERuntime::kMaxCtasPerExpert, " blocks each, got ",
-                num_ctas_per_expert, ".");
-
     const std::uint32_t num_latent_splits =
         problem.use_latent ? num_latent_ctas / num_latent_tiles : 1u;
     const std::uint32_t num_shared_splits = num_shared_ctas / num_up_tiles;
@@ -211,17 +211,14 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     runtime.num_latent_splits = num_latent_splits;
     runtime.num_shared_splits = num_shared_splits;
     runtime.cluster_size = cluster_size;
-    runtime.num_ctas_per_expert = num_ctas_per_expert;
+    runtime.num_ctas_per_expert = ctas_per_expert;
+    runtime.down_m_tiles_per_task = down_m_tiles_per_task;
     runtime.ctas_per_expert_divmod =
-        cutlass::FastDivmod(static_cast<int>(num_ctas_per_expert));
+        cutlass::FastDivmod(static_cast<int>(ctas_per_expert));
     runtime.latent_splits_divmod =
         cutlass::FastDivmod(static_cast<int>(num_latent_splits));
     runtime.shared_splits_divmod =
         cutlass::FastDivmod(static_cast<int>(num_shared_splits));
-    runtime.latent_tiles_divmod =
-        cutlass::FastDivmod(static_cast<int>(std::max(1u, num_latent_tiles)));
-    runtime.cluster_divmod =
-        cutlass::FastDivmod(static_cast<int>(cluster_size));
     runtime.num_tail_ctas = TailGeometry::kNumCtas;
     return runtime;
 }
@@ -238,7 +235,7 @@ uint32_t CalculateGridSize(int device, cudaStream_t stream,
     cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
 
     uint32_t grid_size =
-        std::min(static_cast<std::uint32_t>(sm_count), Traits::kMaxGrid);
+        std::min(static_cast<std::uint32_t>(sm_count), Traits::kMaxGridSize);
     if (grid_cap != 0u) grid_size = std::min(grid_size, grid_cap);
     const std::uint32_t kClusterSize = runtime.cluster_size;
     if (kClusterSize > 1u) {
@@ -475,7 +472,6 @@ struct MoEKernelDispatcher {
         return {};
     }
 
-    // The Dims one (TP world, token count) pair launches, one per recipe.
     template <int WorldSize, std::uint32_t Tokens>
     using DimsPerWorld =
         TypeList<moe::MoEDims_E512_N512_K2048<QuantBWFP8{}, Tokens, WorldSize>,
@@ -639,9 +635,8 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
         "quant_mode must be w8a8-blockwise, w8a8-mxfp8 or w4a8-mxfp4, got ",
         quant_mode, ".");
 
-    const moe::MoEProblemSize problem =
-        moe::BuildProblem(input, router_weight, shared_down_weight,
-                          latent_down_weight, num_router_gates);
+    TORCH_CHECK(input.dim() == 2,
+                "The input's shape must be [tokens, hidden].");
 
     TORCH_CHECK(scoring_func == "sigmoid" || scoring_func == "softmax",
                 "scoring_func must be sigmoid or softmax.");
@@ -661,6 +656,9 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
 
     const auto launch_func = [&](auto dims_tag) {
         using MoEDims = decltype(dims_tag);
+        const auto problem = moe::BuildProblem(
+            input, router_weight, shared_down_weight, latent_down_weight,
+            num_router_gates, MoEDims::KernelConfig::kMaxRouterGates);
         moe::MoEImpl<MoEDims>(
             input, router_weight, problem, expert_up_weights,
             expert_up_weights_scale, expert_down_weights,
@@ -675,7 +673,7 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
     };
 
     const bool launched = MoEKernelDispatcher::launch(
-        tp_size, problem.num_tokens > 8, quant_mode,
+        tp_size, input.size(0) > 8, quant_mode,
         [&](auto dims_tag) { launch_func(dims_tag); });
     TORCH_CHECK(launched, "no schedule matches quant_mode=", quant_mode,
                 ", tp_size=", tp_size, ".");

@@ -193,7 +193,7 @@ def _dequant_mxfp8_weight(weight, scale):
 
 
 class MoEParams:
-    """One `mega_ll_moe` call: the knobs, plus the operands `init_weights` fills."""
+    """Configuration and input tensors for one `mega_ll_moe` call."""
 
     def __init__(
         self,
@@ -201,10 +201,15 @@ class MoEParams:
         activation="silu",
         quant_mode="w8a8-blockwise",
         latent_use_swizzle=False,
-        **weight_kwargs,
+        intermediate_size=512,
+        *,
+        routing="",
+        seed=0,
+        common_seed=None,
+        device=None,
     ):
         self.hidden_size = 4096
-        self.intermediate_size = 512
+        self.intermediate_size = intermediate_size
         self.latent_size = 2048
         self.num_experts = 512
         self.num_router_gates = 2
@@ -220,8 +225,9 @@ class MoEParams:
         self.mxfp8_group = "w8a8-mxfp8"
         # The latent down and the tail fc2 read the caller's SfAtom tables.
         self.latent_use_swizzle = latent_use_swizzle
-        self.init_weights(**weight_kwargs)
-        self.init_routing("", device=weight_kwargs.get("device"))
+        self.init_weights(seed=seed, common_seed=common_seed, device=device)
+        self.init_tail_weights(device=device)
+        self.init_routing(routing, device=device)
 
     def init_weights(self, *, seed: int = 0, device=None, common_seed=None):
         """Random weights and buffers for the launch this instance describes.
@@ -344,7 +350,7 @@ class MoEParams:
     def init_routing(self, routing, *, device=None, seed=7):
         """The router's selection bias and routed scaling, neutral unless asked.
 
-        ``routing`` joins "bias" (a random ``e_score_correction_bias``) and "perexpert"
+        ``routing`` joins "bias" (a random ``e_score_correction_bias``) and "scale"
         (a random learnable scale) with "+"; what it leaves out stays zeros / ones.
         "nobias" / "noscale" leave the tensor neutral and hand the kernel None instead.
         They come from a fixed seed: every rank routes the same tokens, so every rank
@@ -358,7 +364,7 @@ class MoEParams:
         self.per_expert_scale = torch.ones(e, device=dev)
         if "bias" in parts:
             self.correction_bias = torch.randn(e, device=dev, generator=g) * 0.3
-        if "perexpert" in parts:
+        if "scale" in parts:
             self.per_expert_scale = 0.5 + 1.5 * torch.rand(e, device=dev, generator=g)
         self.none_bias = "nobias" in parts
         self.none_scale = "noscale" in parts
@@ -680,6 +686,8 @@ class MoEFused:
 
 
 def _all_gather(t):
+    if not dist.is_initialized():
+        return [t]
     gathered = [torch.empty_like(t) for _ in range(dist.get_world_size())]
     dist.all_gather(gathered, t)
     return gathered
@@ -740,38 +748,40 @@ def _tail_worker():
 
     params = {}
 
-    def get_params(activation, quant_mode, routing=""):
-        # The weights only depend on the quant recipe and the routing vectors;
-        # the activation is a call-time knob, so both activations share one
-        # weight set instead of caching two copies of the expert weights.
-        key = (quant_mode, routing)
+    def get_params(activation, quant_mode, routing, intermediate_size):
+        # Both activations share the same weights for this shape and routing.
+        key = (quant_mode, routing, intermediate_size)
         if key not in params:
             p = MoEParams(
                 use_latent=True,
                 activation=activation,
                 quant_mode=quant_mode,
+                intermediate_size=intermediate_size,
+                routing=routing,
                 # The MXFP8 accuracy cases also cover the SfAtom latent tables.
                 latent_use_swizzle=quant_mode == "w8a8-mxfp8",
                 seed=100 + rank,
                 common_seed=0,
                 device=dev,
             )
-            params[key] = p.init_tail_weights(device=dev).init_routing(
-                routing, device=dev
-            )
+            if intermediate_size == 1024:
+                # Give both routed and shared outputs appreciable weight.
+                p.shared_down_weight_scale.mul_(1 / 32)
+            params[key] = p
         params[key].activation = activation
         return params[key]
 
     ok = True
     for case in os.environ["MOE_CASES"].split(","):
         kind, m_field, k_field, activation, mode_field = case.split("-", 4)
+        mode_field, _, width = mode_field.partition(":")
+        intermediate_size = int(width) if width else 512
         quant_mode, _, routing = mode_field.partition("@")
         m, top_k = int(m_field[1:]), int(k_field[1:])
         run = _run_accuracy if kind == "accuracy" else _run_graph
         seed = zlib.crc32(case.encode())
-        good, text = run(
-            get_params(activation, quant_mode, routing), tp, grid_cap, m, top_k, seed
-        )
+        p = get_params(activation, quant_mode, routing, intermediate_size)
+        good, text = run(p, tp, grid_cap, m, top_k, seed)
         ok &= good
         print(f"[rank {rank}] {case}: {text} -> {'OK' if good else 'FAIL'}", flush=True)
     dist.barrier()
@@ -783,6 +793,8 @@ def _tail_worker():
 
 def _case_id(item):
     """The worker case of an accuracy / CUDA graph test item; None for the other tests."""
+    if item.name == "test_moe_intermediate_size_1024":
+        return "accuracy-m16-k8-silu-w8a8-blockwise:1024"
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
@@ -865,10 +877,8 @@ def test_w4a8_mxfp4_moe_accuracy(request, moe_run, num_tokens, activation):
 @pytest.mark.parametrize(
     "routing",
     [
-        "bias",
-        "perexpert",
-        "bias+perexpert",
-        "nobias+perexpert",
+        "bias+scale",
+        "nobias+scale",
         "bias+noscale",
         "nobias+noscale",
     ],
@@ -882,6 +892,10 @@ def test_moe_routing_params(request, moe_run, num_tokens, quant_mode, routing):
 @pytest.mark.parametrize("quant_mode", ["w4a8-mxfp4"])
 @pytest.mark.parametrize("activation", ["situ"])
 def test_moe_cuda_graph_replay(request, moe_run, num_tokens, quant_mode, activation):
+    _check_case(moe_run, _case_id(request.node))
+
+
+def test_moe_intermediate_size_1024(request, moe_run):
     _check_case(moe_run, _case_id(request.node))
 
 

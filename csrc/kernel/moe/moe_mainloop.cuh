@@ -209,9 +209,10 @@ struct CollectiveMainloopMoE {
                  expert_width *
                  Traits::RoutedDownGemm::MmaCore::kElementABits) /
             8u;
+        const auto expert_cache_bytes = args.l2_cached_bytes / 2u;
         params.l2_expert_capacity =
             args.l2_cached_bytes > 0u && expert_weight_bytes > 0u
-                ? static_cast<std::uint32_t>(args.l2_cached_bytes /
+                ? static_cast<std::uint32_t>(expert_cache_bytes /
                                              expert_weight_bytes)
                 : 0xFFFFFFFFu;
 
@@ -266,9 +267,12 @@ struct CollectiveMainloopMoE {
                                              kSwizzleBoxK * kUpBits / 8u};
             std::uint32_t up_w_box[3] = {kSwizzleBoxK, UpGemm::kTileShapeM,
                                          UpGemm::MmaCore::kNumSwizzleBoxKs};
-            params.tma_up_weights_desc =
-                CreateTmaDesc<3>("routed_up weights", args.expert_up_weights,
-                                 up_w_shape, up_w_strides, up_w_box);
+            constexpr auto promotion = kUpBits == 4u
+                                           ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+                                           : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+            params.tma_up_weights_desc = CreateTmaDesc<3>(
+                "routed_up weights", args.expert_up_weights, up_w_shape,
+                up_w_strides, up_w_box, true, promotion);
         }
 
         const std::uint64_t kDownBytes =
@@ -278,14 +282,18 @@ struct CollectiveMainloopMoE {
         std::uint64_t down_w_shape[2] = {
             problem.intermediate_size,
             std::uint64_t{problem.num_experts} * expert_width};
-        params.tma_down_weights_desc = CreateTmaDesc<2>(
-            "routed_down weights", args.expert_down_weights, down_w_shape,
-            {kDownBytes}, {128u, Traits::RoutedDownGemm::kTileShapeM});
+        using Down = typename Traits::RoutedDownGemm;
+        const auto tiles_per_load =
+            Down::tiles_per_load(args.runtime.down_m_tiles_per_task);
+        params.tma_down_weights_desc =
+            CreateTmaDesc<2>("routed_down weights", args.expert_down_weights,
+                             down_w_shape, {kDownBytes},
+                             {Traits::RoutedDownGemm::kTileShapeK,
+                              Down::kTileShapeM * tiles_per_load});
         if constexpr (Traits::RoutedDownGemm::MmaCore::kUseBlockscaled) {
             if (args.layouts.routed_down_scale != ScaleLayout::kPlain) {
                 // One box carries every row atom of a K tile: [16-byte words][K
                 // slab][row atom].
-                using DownGemm = typename Traits::RoutedDownGemm;
                 const std::uint64_t kSfKBlocksPerRow =
                     std::uint64_t{problem.intermediate_size} / 128u;
                 const std::uint64_t kAtomRows =
@@ -299,7 +307,9 @@ struct CollectiveMainloopMoE {
                     reinterpret_cast<const std::uint32_t*>(
                         args.expert_down_weights_scale),
                     down_scale_shape, down_scale_strides,
-                    {128u, 1u, DownGemm::ScaleTraits::kNumSfaAtoms}, false);
+                    {128u, 1u,
+                     Down::ScaleTraits::kNumSfaAtoms * tiles_per_load},
+                    false);
             }
         }
         const auto& routed_up_out = args.workspace.routed_up_out.values;
@@ -462,7 +472,7 @@ struct CollectiveMainloopMoE {
             if (calc_warp_idx == 0u) {
                 using Coop = decltype(smem->barriers.router_coop);
                 const std::uint32_t peer_rank =
-                    (blockIdx.x % params.runtime.cluster_size) ^ 1u;
+                    cute::block_rank_in_cluster() ^ 1u;
                 if (lane_idx == 0u) {
                     smem->barriers.router_coop.arrive();
                     Coop::arrive_remote(
@@ -591,33 +601,39 @@ struct CollectiveMainloopMoE {
         Workspace const* __restrict__ workspace = &params.workspace;
         if (WarpRole::is_other_loader_thread()) {
             if (params.problem_size.use_latent) {
-                workspace->cta_comm->wait_latent_tasks(
-                    smem->launch_parity,
+                std::uint32_t num_latent_tasks =
                     params.problem_size.latent_size /
-                        Traits::LatentDownGemm::kTileShapeM);
+                    Traits::LatentDownGemm::kTileShapeM;
+                workspace->cta_comm->wait_latent_tasks(smem->launch_parity,
+                                                       num_latent_tasks);
                 // Order cross-CTA stores before TMA reads.
                 fence_proxy_async_global();
             }
         }
+        std::uint64_t cache_hint = get_tma_cache_hint(
+            smem->routing.active_expert_count > params.l2_expert_capacity);
         RoutedUpProjection<KernelTraits>::run(
             params.expert_scales_up, params.activation, params.situ_beta,
             params.situ_linear_beta, workspace, smem,
-            params.tma_up_weights_desc, sched, params.problem_size,
-            get_tma_cache_hint(smem->routing.active_expert_count >
-                               params.l2_expert_capacity));
+            params.tma_up_weights_desc, sched, params.problem_size, cache_hint);
     }
 
-    // Run scheduled down-projection tasks.
-    __device__ void run_down(Params const& params,
-                             SharedStorage* __restrict__ smem,
-                             TaskScheduler<KernelTraits>& sched) {
+    // Run scheduled down-projection tasks and combine their outputs.
+    template <typename MTilesPerTask>
+    __device__ __forceinline__ void run_down_and_combine(
+        Params const& params, SharedStorage* __restrict__ smem,
+        TaskScheduler<KernelTraits>& sched, MTilesPerTask m_tiles_per_task) {
+        const auto num_k_tiles = params.problem_size.intermediate_size /
+                                 Traits::RoutedDownGemm::kTileShapeK;
+        std::uint64_t cache_hint = get_tma_cache_hint(
+            smem->routing.active_expert_count > params.l2_expert_capacity);
         RoutedDownProjection<KernelTraits>::run(
             params.expert_scales_down, &params.workspace, smem,
             params.layouts.routed_down_scale, params.tma_down_weights_desc,
             params.tma_down_scale_desc, params.tma_down_activations_desc, sched,
-            params.problem_size,
-            get_tma_cache_hint(smem->routing.active_expert_count >
-                               params.l2_expert_capacity));
+            params.problem_size, m_tiles_per_task, num_k_tiles, cache_hint);
+        prefetch_tail_weights(params);
+        combine(params, smem, sched.cta_group(), m_tiles_per_task);
     }
 
     // Prefetch the TMA descriptors.
@@ -696,36 +712,37 @@ struct CollectiveMainloopMoE {
     }
 
     // Wait for completed m-blocks and combine their partial outputs.
-    __device__ void combine(Params const& params,
-                            SharedStorage* __restrict__ smem,
-                            CtaGroup const& cta_group) {
+    __device__ __forceinline__ void combine(Params const& params,
+                                            SharedStorage* __restrict__ smem,
+                                            CtaGroup const& cta_group,
+                                            std::uint32_t m_tiles_per_task) {
         Workspace const* __restrict__ workspace = &params.workspace;
         const std::uint32_t batch_size = params.problem_size.num_tokens;
-        constexpr std::uint32_t kDownOutputColsPerCta =
-            Traits::RoutedDownGemm::MmaCore::kTileShapeM;
         // Groups partition the cells of m-block cta_idx_in_group.
         if (!cta_group.in_whole_group()) return;
         const std::uint32_t m_block = cta_group.cta_idx_in_group;
-        const std::uint32_t base_col = m_block * kDownOutputColsPerCta;
+        constexpr auto tile_m = Traits::RoutedDownGemm::kTileShapeM;
+        const auto cols_per_cta = tile_m * m_tiles_per_task;
+        const std::uint32_t base_col = m_block * cols_per_cta;
         const std::uint32_t first_cell =
             cta_group.group_idx * blockDim.x + threadIdx.x;
         const std::uint32_t cell_stride = cta_group.num_groups * blockDim.x;
-        const std::uint32_t num_cells = batch_size * kDownOutputColsPerCta;
+        const std::uint32_t num_cells = batch_size * cols_per_cta;
         const std::uint32_t top_k = params.top_k;
 
         // Every lane acquires readiness before pushing its output to the tail.
-        static_assert(kDownOutputColsPerCta % WarpRole::kThreadsPerWarp == 0u,
+        static_assert(tile_m % WarpRole::kThreadsPerWarp == 0u,
                       "a warp's combine cells must share one token");
         __syncwarp();
         for (std::uint32_t flat = first_cell; flat < num_cells;
              flat += cell_stride) {
-            const std::uint32_t tok = flat / kDownOutputColsPerCta;
+            const auto tok = flat / cols_per_cta;
+            const auto col = flat % cols_per_cta;
             workspace->cta_comm->wait_down_out_field(
                 smem->launch_parity, m_block,
                 tok * PackedTokenCounts<Dims>::kBits,
                 PackedTokenCounts<Dims>::kMask, top_k);
-            emit_cell(params, workspace, tok,
-                      base_col + flat % kDownOutputColsPerCta, top_k,
+            emit_cell(params, workspace, tok, base_col + col, top_k,
                       smem->tail_parity);
         }
     }

@@ -73,16 +73,8 @@ struct SharedUpProjectionBase
     }
 
     __device__ static std::uint32_t split_idx(MoERuntime const& runtime) {
-        const int rank =
-            runtime.cluster_divmod.rem(static_cast<int>(blockIdx.x));
-        return static_cast<std::uint32_t>(
-            runtime.shared_splits_divmod.rem(rank));
-    }
-
-    // Up-pass slabs: one CTA publishes each of them.
-    __device__ static std::uint32_t num_up_publishers(
-        MoERuntime const& runtime) {
-        return runtime.num_shared_ctas / runtime.num_shared_splits;
+        return static_cast<std::uint32_t>(runtime.shared_splits_divmod.rem(
+            static_cast<int>(cta_idx(runtime))));
     }
 
     __device__ static std::uint32_t k_tiles_per_split(
@@ -107,8 +99,7 @@ struct SharedUpProjectionBase
             WarpRole::is_calc_warp(WarpRole::get_warp_idx())) {
             Base::combine_gated_activation(
                 partial, smem->shared_expert.act_up_out, gate, up, activation,
-                situ_beta, situ_linear_beta, runtime.num_shared_splits,
-                runtime.cluster_size);
+                situ_beta, situ_linear_beta, runtime.num_shared_splits);
             WarpRole::sync_calc_threads();
         }
     }
@@ -280,8 +271,10 @@ struct SharedDownProjectionBase
         Workspace const* __restrict__ workspace,
         SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
         MoERuntime const& runtime) {
-        workspace->cta_comm->wait_shared_up_tasks(
-            smem->launch_parity, Shared::num_up_publishers(runtime));
+        const std::uint32_t num_up_tiles =
+            runtime.num_shared_ctas / runtime.num_shared_splits;
+        workspace->cta_comm->wait_shared_up_tasks(smem->launch_parity,
+                                                  num_up_tiles);
         // Order cross-CTA stores before TMA reads.
         fence_proxy_async_global();
 
@@ -440,7 +433,7 @@ struct SharedUpProjection<KernelTraits, true>
         }
         // All split readers and publishers finish before the next phase.
         __syncthreads();
-        ClusterSplitK::sync();
+        ClusterSplitK<Dims>::sync();
         if (split == 0u && threadIdx.x == 0u) {
             Base::publish_up_output(workspace, smem);
         }
@@ -559,7 +552,7 @@ struct SharedUpProjection<KernelTraits, false>
         }
         // All split readers and publishers finish before the next phase.
         __syncthreads();
-        ClusterSplitK::sync();
+        ClusterSplitK<Dims>::sync();
         if (split == 0u && threadIdx.x == 0u) {
             Base::publish_up_output(workspace, smem);
         }

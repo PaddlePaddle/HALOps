@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cutlass/array.h>
+#include <cutlass/fast_math.h>
 
 #include <cute/tensor.hpp>
 
@@ -43,11 +44,6 @@ struct GatedActFunctor {
         inv_linear_beta = (up_scale > 0.0f) ? (1.0f / up_scale) : 0.0f;
     }
 
-    // tanh(z) = 1 - 2/(1 + e^{2z}), safe at both saturating ends.
-    __device__ static __forceinline__ float fast_tanh(float z) {
-        return 1.0f - 2.0f / (1.0f + __expf(2.0f * z));
-    }
-
     // Combine one (gate, up) pair with the routing weight.
     __device__ __forceinline__ float operator()(float gate, float up,
                                                 float rw) const {
@@ -56,11 +52,12 @@ struct GatedActFunctor {
         } else {
             const float sigmoid_gate = 1.0f / (1.0f + __expf(-gate));
             const float capped_gate =
-                (beta > 0.0f) ? beta * fast_tanh(gate * inv_beta) * sigmoid_gate
-                              : gate * sigmoid_gate;
+                (beta > 0.0f)
+                    ? beta * cutlass::fast_tanh(gate * inv_beta) * sigmoid_gate
+                    : gate * sigmoid_gate;
             const float capped_up =
                 (linear_beta > 0.0f)
-                    ? linear_beta * fast_tanh(up * inv_linear_beta)
+                    ? linear_beta * cutlass::fast_tanh(up * inv_linear_beta)
                     : up;
             return rw * capped_gate * capped_up;
         }
@@ -288,7 +285,7 @@ struct UpProjectionBase {
             }
         }
         __syncthreads();
-        ClusterSplitK::sync();
+        ClusterSplitK<Dims>::sync();
     }
 
     // Split 0 calls after reduction. Null partials mean no split-K; null
@@ -298,17 +295,15 @@ struct UpProjectionBase {
         float (*act)[UpGemm::kTileShapeN + 1u], const Accumulator& gate,
         const Accumulator& up, Activation activation, float situ_beta,
         float situ_linear_beta, std::uint32_t num_splits = 1u,
-        std::uint32_t cluster_size = 1u, const Accumulator* weights = nullptr,
+        const Accumulator* weights = nullptr,
         std::uint32_t token_mask = 0xFFFFFFFFu) {
         if (activation == Activation::kSitu) {
             combine_gated_activation_impl(
                 partial, act, gate, up, weights, token_mask, num_splits,
-                cluster_size,
                 GatedActFunctor<true>{situ_beta, situ_linear_beta});
         } else {
             combine_gated_activation_impl(
                 partial, act, gate, up, weights, token_mask, num_splits,
-                cluster_size,
                 GatedActFunctor<false>{situ_beta, situ_linear_beta});
         }
     }
@@ -319,16 +314,16 @@ struct UpProjectionBase {
         float (*act)[UpGemm::kTileShapeN + 1u], const Accumulator& acc_gate,
         const Accumulator& acc_up, const Accumulator* weights,
         std::uint32_t token_mask, std::uint32_t num_splits,
-        std::uint32_t cluster_size, const ActFunctor& act_functor) {
+        const ActFunctor& act_functor) {
         const std::uint32_t warp = WarpRole::get_warp_idx();
         if (!owns_up_rows(warp)) return;
         const std::uint32_t lane = WarpRole::get_lane_idx();
         const std::uint32_t feature = 8u * up_group_idx(warp) + (lane >> 2);
         constexpr std::uint32_t kPlaneElems =
             kOutputFeatureBlock * UpGemm::kTileShapeN;
-        ClusterSplitK cluster(cluster_size, num_splits);
+        ClusterSplitK<Dims> cluster(num_splits);
         if (num_splits > 1u) {
-            cluster.map(&partial[0][0][0]);
+            cluster.map_from_leader(&partial[0][0][0]);
         }
 #pragma unroll
         for (std::uint32_t group = 0; group < kTokenGroups; ++group) {
@@ -504,14 +499,12 @@ struct DownProjectionBase {
     // A lane owns one output row and all of the tile's token columns.
     template <std::size_t NumSubBlocks>
     __device__ static void load_accumulator_fragment(
-        std::uint32_t tmem_base, std::uint32_t acc_col, std::uint32_t atom,
-        std::uint32_t lane_base,
+        std::uint32_t tmem_base, std::uint32_t acc_col, std::uint32_t lane_base,
         float (&values)[NumSubBlocks][DownGemm::kTileShapeN]) {
 #pragma unroll
         for (std::uint32_t sub = 0; sub < NumSubBlocks; ++sub) {
             tmem_ld_tokens(tmem_addr(tmem_base, lane_base,
-                                     acc_col + (atom * NumSubBlocks + sub) *
-                                                   DownGemm::kTileShapeN),
+                                     acc_col + sub * DownGemm::kTileShapeN),
                            values[sub]);
         }
         cutlass::arch::fence_view_async_tmem_load();

@@ -183,8 +183,8 @@ struct MoEWorkspace {
     using RoutedUpQuant = typename RoutedUpGemmTraits<Dims>::OutputQuant;
     using SharedUpQuant = typename SharedUpGemmTraits<Dims>::OutputQuant;
 
-    using CtaComm = MoECtaComm<Dims::KernelConfig::kSpecMaxGrid, kMaxRoutedRows,
-                               MoERuntime::kMaxCtasPerExpert>;
+    using CtaComm = MoECtaComm<Dims::KernelConfig::kMaxGridSize, kMaxRoutedRows,
+                               Dims::KernelConfig::kMaxCtasPerExpert>;
 
     CtaComm* cta_comm;
     MoERoutingTables<Dims>* router_tables;

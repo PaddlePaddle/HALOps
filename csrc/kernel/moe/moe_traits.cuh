@@ -89,7 +89,8 @@ struct RouterGemmTraits {
         kUseUmma, moe::UmmaCore<WeightQuant, InputQuant, float, TileShape>,
         moe::HmmaCore<TileShape>>;
 
-    static constexpr bool kStoreScores = MoERuntime::kMaxRouterGates > 1u;
+    static constexpr bool kStoreScores =
+        Dims::KernelConfig::kMaxRouterGates > 1u;
     using LogitType = std::conditional_t<kStoreScores, float, __nv_bfloat16>;
 };
 
@@ -128,7 +129,7 @@ template <typename Dims>
 struct RoutedDownGemmTraits {
     static constexpr std::uint32_t kGemmN = Dims::kNumTokens;
 
-    static constexpr std::uint32_t kTileShapeM = 256u;
+    static constexpr std::uint32_t kTileShapeM = 128u;
     static constexpr std::uint32_t kTileShapeN = kGemmN;
     static constexpr std::uint32_t kTileShapeK = 128;
 
@@ -145,6 +146,17 @@ struct RoutedDownGemmTraits {
     using ScaleTraits = typename MmaCore::ScaleTraits;
     using WeightSmemElement = typename MmaCore::SmemElementA;
     using ActElement = typename InputQuant::ElementType;
+
+    // Adjacent down tiles fit in the weight storage released by one up tile.
+    static constexpr auto kWeightTilesPerStage =
+        RoutedUpGemmTraits<Dims>::MmaCore::kWeightTileBytes /
+        MmaCore::kWeightTileBytes;
+
+    __host__ __device__ static constexpr unsigned tiles_per_load(
+        unsigned num_tiles_m) {
+        return num_tiles_m % kWeightTilesPerStage == 0u ? kWeightTilesPerStage
+                                                        : 1u;
+    }
 
     static constexpr auto kWeightScaleShape =
         WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
@@ -222,7 +234,8 @@ struct MoEKernelTraits {
 
     static constexpr std::uint32_t kThreads = Dims::KernelConfig::kBlockSize;
 
-    static constexpr std::uint32_t kMaxGrid = Dims::KernelConfig::kSpecMaxGrid;
+    static constexpr std::uint32_t kMaxGridSize =
+        Dims::KernelConfig::kMaxGridSize;
 
     // Gate/up rows are interleaved in groups of kInterleaveGranularity.
     static constexpr std::uint32_t kInterleaveGranularity = 8u;
@@ -230,10 +243,6 @@ struct MoEKernelTraits {
                       0u,
                   "The interleave period must divide the A tile's row "
                   "count.");
-
-    static constexpr std::uint32_t kUpSlotsPerDownSlot =
-        (RoutedDownGemm::kTileShapeM * RoutedDownGemm::kTileShapeK) /
-        (RoutedUpGemm::kTileShapeM * RoutedUpGemm::kTileShapeK);
 };
 
 }  // namespace halops::moe

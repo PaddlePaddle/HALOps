@@ -208,8 +208,7 @@ struct RoutedBarrier<Dims, false> {
 
     // Weight and input tiles share a slot: warp 9 and warp 10 each arrive.
     TransactionBarrier<kNumUpSlots> up_weight_ready;
-    TransactionBarrier<kNumDownSlots> down_weight_ready;
-    TransactionBarrier<kNumDownSlots> down_input_ready;
+    TransactionBarrier<kNumDownSlots> down_input_and_weight_ready;
 
     SimpleBarrier<kNumUpSlots> input_scale_empty;
 
@@ -220,8 +219,7 @@ struct RoutedBarrier<Dims, false> {
     __device__ __forceinline__ void init() {
         const int num_warps = static_cast<int>(WarpRole::kCalcWarpCount);
         up_weight_ready.init(2);
-        down_weight_ready.init(1);
-        down_input_ready.init(1);
+        down_input_and_weight_ready.init(2);
         input_scale_empty.init(num_warps);
         accumulator_ready.init(1);
         accumulator_empty.init(num_warps);
@@ -232,15 +230,6 @@ struct RoutedBarrier<Dims, false> {
             accumulator_empty.wait(iter - kTmemAccSlots);
         }
         up_weight_ready.wait(iter);
-    }
-
-    __device__ __forceinline__ void wait_down_mma_ready(
-        std::uint32_t local_iter, std::uint32_t acc_iter) {
-        if (acc_iter >= kTmemAccSlots) {
-            accumulator_empty.wait(acc_iter - kTmemAccSlots);
-        }
-        down_weight_ready.wait(local_iter);
-        down_input_ready.wait(local_iter);
     }
 };
 
@@ -258,8 +247,7 @@ struct RoutedBarrier<Dims, true> {
     TransactionBarrier<kNumUpSlots> up_weight_ready;
     SimpleBarrier<kNumUpSlots> up_weight_empty;
 
-    TransactionBarrier<kNumDownSlots> down_input_ready;
-    TransactionBarrier<kNumDownSlots> down_weight_ready;
+    TransactionBarrier<kNumDownSlots> down_input_and_weight_ready;
     SimpleBarrier<kNumDownSlots> down_weight_empty;
 
     SimpleBarrier<kTmemAccSlots> accumulator_ready;
@@ -269,8 +257,7 @@ struct RoutedBarrier<Dims, true> {
         const int num_warps = static_cast<int>(WarpRole::kCalcWarpCount);
         up_weight_ready.init(2);
         up_weight_empty.init(1);
-        down_weight_ready.init(1);
-        down_input_ready.init(1);
+        down_input_and_weight_ready.init(2);
         down_weight_empty.init(1);
         accumulator_ready.init(1);
         accumulator_empty.init(num_warps);
@@ -278,12 +265,6 @@ struct RoutedBarrier<Dims, true> {
 
     __device__ __forceinline__ void wait_up_mma_ready(std::uint32_t iter) {
         up_weight_ready.wait(iter);
-    }
-
-    __device__ __forceinline__ void wait_down_mma_ready(
-        std::uint32_t local_iter) {
-        down_weight_ready.wait(local_iter);
-        down_input_ready.wait(local_iter);
     }
 };
 
@@ -400,7 +381,7 @@ struct MoESharedStorage {
 
     static constexpr uint32_t kMaxDownTasks =
         MoERoutingTables<Dims>::kMaxActiveExperts *
-        MoERuntime::kMaxCtasPerExpert;
+        Dims::KernelConfig::kMaxCtasPerExpert;
     static constexpr uint32_t kNoDownTask = 0xFFFFu;
     static_assert(kMaxDownTasks < kNoDownTask,
                   "down grid task ids must fit in uint16 below the sentinel");

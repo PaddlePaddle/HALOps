@@ -126,29 +126,33 @@ struct RoutedUpProjectionBase
                     expert_weights[__popc(token_mask & ((1u << token) - 1u))];
             }
         }
-        Base::combine_gated_activation(
-            nullptr, smem->routed_experts.act_up_out, acc_gate, acc_up,
-            activation, situ_beta, situ_linear_beta, /*num_splits=*/1u,
-            /*cluster_size=*/1u, &weights, token_mask);
+        Base::combine_gated_activation(nullptr, smem->routed_experts.act_up_out,
+                                       acc_gate, acc_up, activation, situ_beta,
+                                       situ_linear_beta, /*num_splits=*/1u,
+                                       &weights, token_mask);
         WarpRole::sync_calc_threads();
 
         constexpr std::uint32_t kTokensPerWarp =
             UpGemm::kTileShapeN / WarpRole::kCalcWarpCount;
 #pragma unroll 1
         for (std::uint32_t g = 0; g < kTokensPerWarp; ++g) {
-            quantize_publish_rows(
-                workspace, smem, e, gemm_n, base_feature, m_block_idx,
+            quantize_row(
+                workspace, smem, e, gemm_n, base_feature,
                 WarpRole::get_warp_idx() + g * WarpRole::kCalcWarpCount);
         }
         WarpRole::sync_calc_threads();
+        if (threadIdx.x == 0u) {
+            workspace->cta_comm->publish_up_out(
+                smem->launch_parity, routing.slab_begin(e), m_block_idx);
+        }
     }
 
-    // Quantize and publish one routed output row.
-    __device__ static void quantize_publish_rows(
-        Workspace const* __restrict__ workspace,
-        SharedStorage* __restrict__ smem, std::uint32_t e, std::uint32_t gemm_n,
-        std::uint32_t base_feature, std::uint32_t m_block_idx,
-        std::uint32_t tok) {
+    // Quantize one routed output row.
+    __device__ static void quantize_row(Workspace const* __restrict__ workspace,
+                                        SharedStorage* __restrict__ smem,
+                                        std::uint32_t e, std::uint32_t gemm_n,
+                                        std::uint32_t base_feature,
+                                        std::uint32_t tok) {
         using Quant = typename Base::OutputQuantizer::Quant;
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         std::uint32_t dest_row = 0u;
@@ -180,9 +184,6 @@ struct RoutedUpProjectionBase
                 scale[i] = scales[i];
             }
         }
-        // Store quantized data and scales before publishing readiness.
-        workspace->cta_comm->publish_up_out(smem->launch_parity, dest_row,
-                                            m_block_idx, lane_idx);
     }
 };
 
@@ -252,14 +253,6 @@ struct RoutedUpProjection<KernelTraits, true>
                                situ_linear_beta, acc_gate_out, acc_up_out);
             }
         }
-
-        // Down's first lap waits for each weight slot it reuses, so only the
-        // accumulator drains here.
-        if (sched.next_task_id() > 0u &&
-            WarpRole::is_mma_issuer_warp(warp_idx)) {
-            smem->barriers.routed.accumulator_empty.wait(sched.next_task_id() -
-                                                         1u);
-        }
     }
 
     // Read the final sum, then release this task's accumulator slot.
@@ -278,7 +271,6 @@ struct RoutedUpProjection<KernelTraits, true>
         if (WarpRole::get_lane_idx() == 0u) {
             smem->barriers.routed.accumulator_empty.arrive(task_id);
         }
-        WarpRole::sync_calc_threads();
     }
 
     // Accumulate one task's K tiles in its slot; release each consumed weight.
@@ -537,8 +529,6 @@ struct RoutedUpProjection<KernelTraits, false>
                     tmem_base, expert_scales_up, expert_id, base_row_up, gemm_m,
                     num_k_tiles);
         }
-
-        WarpRole::sync_calc_threads();
     }
 
     // Wait for each input and weight tile, issue MMA, then commit the slot.

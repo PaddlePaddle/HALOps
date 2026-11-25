@@ -110,12 +110,8 @@ struct LatentDownProjectionBase {
         runtime.latent_splits_divmod.fast_divmod(quotient, remainder,
                                                  static_cast<int>(cta));
         const std::uint32_t split = static_cast<std::uint32_t>(remainder);
-        const std::uint32_t cta_per_split =
-            static_cast<std::uint32_t>(quotient);
         const std::uint32_t row_base =
-            static_cast<std::uint32_t>(runtime.latent_tiles_divmod.rem(
-                static_cast<int>(cta_per_split))) *
-            kTileShapeM;
+            static_cast<std::uint32_t>(quotient) * kTileShapeM;
         return SplitView{split, split * num_k_tiles, row_base, row_base / 128u};
     }
 
@@ -334,7 +330,7 @@ struct LatentDownProjectionBase {
             }
         }
         if (runtime.num_latent_splits > 1u) {
-            if (view.split == 0u) ClusterSplitK::wait();
+            if (view.split == 0u) ClusterSplitK<Dims>::wait();
         }
     }
 
@@ -391,7 +387,7 @@ struct LatentDownProjectionBase {
                                         MoERuntime const& runtime) {
         // Every thread joins: the cluster barrier is block-collective.
         __syncthreads();
-        ClusterSplitK::sync();
+        ClusterSplitK<Dims>::sync();
         if (view.split == 0u) {
             const std::uint32_t warp_idx = WarpRole::get_warp_idx();
             if (WarpRole::is_calc_warp(warp_idx)) {
@@ -400,9 +396,9 @@ struct LatentDownProjectionBase {
                     const std::uint32_t row =
                         16u * group_idx(warp_idx) + lane_idx / 4u;
                     const std::uint32_t t0 = lane_idx & 3u;
-                    ClusterSplitK cluster(runtime.cluster_size,
-                                          runtime.num_latent_splits);
-                    cluster.map(&smem->latent_down.splited_mma_out[0][0]);
+                    ClusterSplitK<Dims> cluster(runtime.num_latent_splits);
+                    cluster.map_from_leader(
+                        &smem->latent_down.splited_mma_out[0][0]);
                     float acc[kTokenWindows][4] = {};
 #pragma unroll
                     for (std::uint32_t g = 0; g < kTokenWindows; ++g) {
@@ -419,10 +415,10 @@ struct LatentDownProjectionBase {
                 WarpRole::sync_calc_threads();
             }
             // Release peer reads now; wait after output quantization.
-            ClusterSplitK::arrive();
+            ClusterSplitK<Dims>::arrive();
         } else {
-            ClusterSplitK::arrive();
-            ClusterSplitK::wait();
+            ClusterSplitK<Dims>::arrive();
+            ClusterSplitK<Dims>::wait();
         }
     }
 };

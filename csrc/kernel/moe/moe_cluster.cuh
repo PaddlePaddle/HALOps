@@ -22,33 +22,23 @@
 namespace halops::moe {
 
 // Split-K groups inside a launch cluster.
+template <typename Dims>
 struct ClusterSplitK {
-    __device__ ClusterSplitK(std::uint32_t cluster_size,
-                             std::uint32_t num_splits)
-        : cluster_size_(cluster_size), num_splits_(num_splits) {}
-
-    // This CTA's rank inside its launch cluster.
-    __device__ static std::uint32_t rank(std::uint32_t cluster_size) {
-        return static_cast<std::uint32_t>(blockIdx.x) % cluster_size;
-    }
-
-    __device__ std::uint32_t split_idx() const {
-        return rank(cluster_size_) % num_splits_;
-    }
-    __device__ std::uint32_t group_base() const {
-        return rank(cluster_size_) - split_idx();
-    }
+    __device__ explicit ClusterSplitK(std::uint32_t num_splits)
+        : num_splits_(num_splits) {}
 
     __device__ static void sync() { cluster_arrive_and_wait(); }
     __device__ static void arrive() { cluster_arrive(); }
     __device__ static void wait() { cluster_wait(); }
 
-    __device__ void map(const void* local) {
-        const std::uint32_t base = group_base();
+    // Split zero reads the consecutive CTA ranks in its group.
+    __device__ void map_from_leader(const void* local) {
+        const std::uint32_t base = cute::block_rank_in_cluster();
 
         // Unrolled to keep `peers_` stays in registers.
 #pragma unroll
-        for (std::uint32_t r = 0; r < MoERuntime::kMaxClusterSize; ++r) {
+        for (std::uint32_t r = 0; r < Dims::KernelConfig::kMaxClusterSize;
+             ++r) {
             if (r < num_splits_) {
                 peers_[r] = cluster_map_shared_rank(local, base + r);
             }
@@ -59,7 +49,8 @@ struct ClusterSplitK {
     __device__ float split_sum(std::uint32_t index) const {
         float v = 0.0f;
 #pragma unroll
-        for (std::uint32_t r = 0; r < MoERuntime::kMaxClusterSize; ++r) {
+        for (std::uint32_t r = 0; r < Dims::KernelConfig::kMaxClusterSize;
+             ++r) {
             if (r < num_splits_) {
                 v += cluster_load_f32(peers_[r] + 4u * index);
             }
@@ -68,9 +59,8 @@ struct ClusterSplitK {
     }
 
   private:
-    std::uint32_t cluster_size_;
     std::uint32_t num_splits_;
-    std::uint32_t peers_[MoERuntime::kMaxClusterSize];
+    std::uint32_t peers_[Dims::KernelConfig::kMaxClusterSize];
 };
 
 }  // namespace halops::moe

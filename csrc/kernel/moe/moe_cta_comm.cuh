@@ -46,14 +46,14 @@ struct PackedTokenCounts {
     }
 };
 
-template <std::uint32_t kSpecMaxGrid, std::uint32_t kMaxRoutedRows,
+template <std::uint32_t kMaxGridSize, std::uint32_t kMaxRoutedRows,
           std::uint32_t kMaxCtasPerExpert>
 struct MoECtaComm {
     // Per-block launch counter; its parity selects the double-buffer half.
-    std::uint32_t launch_flip[kSpecMaxGrid];
+    std::uint32_t launch_flip[kMaxGridSize];
 
-    // Per-row readiness bits, double-buffered by launch parity. Each up block
-    // release-sets its bit after storing data and scales.
+    // Each expert uses its first slab row as a readiness word. Each up CTA
+    // release-sets its bit after storing values and scales for the whole slab.
     std::uint32_t up_out_ready[2][kMaxRoutedRows];
 
     // Parity-buffered down-task cursor and packed per-token completion counts.
@@ -115,28 +115,18 @@ struct MoECtaComm {
         }
     }
 
-    // Release-set one (row, up_block) bit of `up_out_ready`.
     __device__ __forceinline__ void publish_up_out(std::uint32_t parity,
-                                                   std::uint32_t row,
-                                                   std::uint32_t up_block,
-                                                   unsigned lane) {
-        __syncwarp();
-        if (lane == 0u) {
-            global_red_or_release_u32(&up_out_ready[parity][row],
-                                      1u << up_block);
-        }
+                                                   std::uint32_t expert_start,
+                                                   std::uint32_t up_block) {
+        global_red_or_release_u32(&up_out_ready[parity][expert_start],
+                                  1u << up_block);
     }
 
-    // Acquire the requested up-block bits for every routed row of this expert.
     __device__ __forceinline__ void wait_up_out(std::uint32_t parity,
                                                 std::uint32_t expert_start,
-                                                std::uint32_t routed_count,
                                                 std::uint32_t need_mask) const {
-        for (std::uint32_t r = 0u; r < routed_count; ++r) {
-            const std::uint32_t* word = &up_out_ready[parity][expert_start + r];
-            const std::uint64_t t0 = clock64();
-            while ((global_load_acquire_u32(word) & need_mask) != need_mask) {
-            }
+        const auto* word = &up_out_ready[parity][expert_start];
+        while ((global_load_acquire_u32(word) & need_mask) != need_mask) {
         }
     }
 
@@ -204,8 +194,7 @@ struct MoECtaComm {
     __device__ __forceinline__ void publish_down_task(std::uint32_t parity,
                                                       std::uint32_t m_block,
                                                       std::uint64_t count) {
-        __threadfence();
-        global_red_add_u64(&down_tasks_done[parity][m_block], count);
+        global_red_add_release_u64(&down_tasks_done[parity][m_block], count);
     }
 
     // Wait until the packed count at shift reaches need.

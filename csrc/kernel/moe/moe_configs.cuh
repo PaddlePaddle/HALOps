@@ -154,7 +154,10 @@ struct MoEDims_E512_N512_K2048 {
 
     struct KernelConfig {
         static constexpr std::uint32_t kBlockSize = 384;
-        static constexpr std::uint32_t kSpecMaxGrid = 256u;
+        static constexpr std::uint32_t kMaxGridSize = 256u;
+        static constexpr std::uint32_t kMaxClusterSize = 4u;
+        static constexpr std::uint32_t kMaxRouterGates = 2u;
+        static constexpr std::uint32_t kMaxCtasPerExpert = 16u;
         // Router configs.
         static constexpr std::uint32_t kNumCtasForRouter = 32;
         static constexpr MmaKind kRouterMma = MmaKind::kHmma;
@@ -162,8 +165,6 @@ struct MoEDims_E512_N512_K2048 {
         static constexpr std::uint32_t kNumCtasForLatentDown = 32;
         // SharedExpert configs.
         static constexpr std::uint32_t kNumCtasForShared = 32;
-        // MoE configs.
-        static constexpr std::uint32_t kCtasPerExpert = 8;
         // Tail configs.
         static constexpr int kTailWorld = TailWorld;
         static constexpr int kTailTpg = NumTokens <= 8u ? 2 : 4;
@@ -217,7 +218,6 @@ struct MoEProblemSize {
     std::uint32_t latent_size = 0u;
     std::uint32_t num_experts = 0u;
     std::uint32_t num_router_gates = 0u;
-    // The latent projection runs whenever a latent width is given.
     bool use_latent = false;
 
     __host__ __device__ constexpr std::uint32_t input_size() const {
@@ -225,38 +225,29 @@ struct MoEProblemSize {
     }
 };
 
-// The launch-time kernel layout: split groups, the phase CTA ranges, the
-// launch cluster and the router's gate count. The host fills it per call.
 struct MoERuntime {
-    static constexpr std::uint32_t kMaxClusterSize = 4u;
-    static constexpr std::uint32_t kMaxRouterGates = 2u;
-    // The fixed per-expert buffers (SMEM task grid, workspace counters) keep
-    // this capacity; the live count below may be smaller.
-    static constexpr std::uint32_t kMaxCtasPerExpert = 8u;
-
-    // Split-K groups: one GEMM reduction's consecutive CTAs.
     std::uint32_t num_latent_splits = 1u;
     std::uint32_t num_shared_splits = 1u;
+
     // The launch cluster; a split group never crosses a cluster boundary.
     std::uint32_t cluster_size = 1u;
 
-    // CTAs per router gate; the phase spans gates x this many blocks.
+    // CTAs per router gate.
     std::uint32_t num_router_gates = 0u;
     std::uint32_t num_router_ctas = 0u;
-    // Blocks that share one routed-expert task; the divider must be
-    // initialised on the host from `num_ctas_per_expert`.
-    std::uint32_t num_ctas_per_expert = 1u;
-    cutlass::FastDivmod ctas_per_expert_divmod{};
 
-    // Host-precomputed dividers (see the helpers below).
-    cutlass::FastDivmod latent_splits_divmod{};
-    cutlass::FastDivmod shared_splits_divmod{};
-    cutlass::FastDivmod latent_tiles_divmod{};
-    cutlass::FastDivmod cluster_divmod{};
+    // Max CTAs per expert.
+    std::uint32_t num_ctas_per_expert = 1u;
+    std::uint32_t down_m_tiles_per_task = 1u;
+
     std::uint32_t num_latent_ctas = 0u;
     std::uint32_t first_shared_cta = 0u;
     std::uint32_t num_shared_ctas = 0u;
     std::uint32_t num_tail_ctas = 0u;
+
+    cutlass::FastDivmod ctas_per_expert_divmod{};
+    cutlass::FastDivmod latent_splits_divmod{};
+    cutlass::FastDivmod shared_splits_divmod{};
 
     constexpr MoERuntime() = default;
 
@@ -271,7 +262,6 @@ struct MoERuntime {
                            num_latent_ctas),
           num_shared_ctas(num_shared_ctas) {}
 
-    // The smallest grid in which every phase has its CTAs resident.
     __host__ __device__ constexpr std::uint32_t get_min_grid() const {
         return (first_shared_cta + num_shared_ctas) > num_tail_ctas
                    ? (first_shared_cta + num_shared_ctas)
@@ -366,7 +356,7 @@ struct WarpRole {
     static inline __device__ void sync_calc_threads() {
         static_assert(kCalcWarpCount * kThreadsPerWarp == 256,
                       "Adapt the thread number in sync_calc_threads");
-        __asm volatile("bar.sync  15, 256;\n");
+        __asm volatile("bar.sync  15, 256;\n" ::: "memory");
     }
 
     // Named-barrier (14) sync of the whole warps [warp_idx_begin, +num_warps).
