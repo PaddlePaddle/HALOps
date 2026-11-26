@@ -287,10 +287,6 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     args.workspace = static_cast<char*>(workspace.data_ptr());
 
     const int device = input.get_device();
-    int l2_cached_bytes = 0;
-    cudaDeviceGetAttribute(&l2_cached_bytes, cudaDevAttrL2CacheSize, device);
-    args.l2_cached_bytes =
-        l2_cached_bytes > 0 ? static_cast<uint32_t>(l2_cached_bytes) : 0u;
 
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
     const std::uint32_t grid_cap = static_cast<std::uint32_t>(tail_grid_cap);
