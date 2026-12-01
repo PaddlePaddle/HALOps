@@ -105,7 +105,7 @@ void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
     constexpr std::int64_t kScaleRows = moe::TailGeometryT<MoEDims>::kMxfp8
                                             ? MoEDims::kHiddenSize
                                             : MoEDims::kHiddenSize / kBlock;
-    constexpr std::int64_t kScaleCols = MoEDims::kLatentSize / kBlock;
+    constexpr std::int64_t kScaleCols = moe::TailGeometryT<MoEDims>::kScaleCols;
     TORCH_CHECK(
         tail_fc2_weight.sizes() ==
                 at::IntArrayRef({MoEDims::kHiddenSize, MoEDims::kLatentSize}) &&
@@ -295,7 +295,7 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
     const std::uint32_t grid_cap = static_cast<std::uint32_t>(tail_grid_cap);
     const int64_t* uc_bases = tail_uc_bases.const_data_ptr<int64_t>();
-    for (int r = 0; r < MoEDims::KernelConfig::kTailWorld; ++r) {
+    for (int r = 0; r < MoEDims::KernelConfig::kTpSize; ++r) {
         args.tail_uc_base[r] = reinterpret_cast<std::uint8_t*>(uc_bases[r]);
     }
     args.tail_mc_base = reinterpret_cast<std::uint8_t*>(
