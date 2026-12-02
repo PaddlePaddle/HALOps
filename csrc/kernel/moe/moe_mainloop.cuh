@@ -84,7 +84,7 @@ struct CollectiveMainloopMoE {
         const typename TailGeometry::ElementWeight* tail_fc2_w8;
         const typename TailGeometry::ElementScale* tail_fc2_scale;
         const DataType::ElementA* tail_norm_weight;
-        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kWorld];
+        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* tail_out;
@@ -133,7 +133,7 @@ struct CollectiveMainloopMoE {
         const typename TailGeometry::ElementWeight* tail_fc2_w8;
         const typename TailGeometry::ElementScale* tail_fc2_scale;
         const DataType::ElementA* tail_norm_weight;
-        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kWorld];
+        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* __restrict__ shared_out;
@@ -193,7 +193,7 @@ struct CollectiveMainloopMoE {
             offsetof(Workspace, shared_down_out));
         params.tail_out = args.tail_out;
         params.scratchpad = args.workspace;
-        for (int r = 0; r < TailGeometryT<Dims>::kWorld; ++r) {
+        for (int r = 0; r < TailGeometryT<Dims>::kTpSize; ++r) {
             params.tail_uc_base[r] = args.tail_uc_base[r];
         }
         params.tail_mc_base = args.tail_mc_base;

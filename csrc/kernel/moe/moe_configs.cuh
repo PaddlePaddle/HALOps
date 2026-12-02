@@ -141,7 +141,7 @@ struct QuantConfig {
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
-template <QuantConfig Config, bool UseLatent = true, int TailWorld = 4>
+template <QuantConfig Config, bool UseLatent = true, int TpSize = 4>
 struct Dims_BS8_E512_N512_K2048_SM100 {
     static constexpr uint32_t kHiddenSize = 4096;
     static constexpr uint32_t kIntermediateSize = 512;
@@ -176,13 +176,13 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
         static constexpr std::uint32_t kNumDownWeightSlots = 4;
         static constexpr std::uint32_t kNumAccSlots = 4;
         // Tail configs
-        static constexpr int kTailWorld = TailWorld;
+        static constexpr int kTpSize = TpSize;
         static constexpr int kTailTpg = 2;
         static constexpr int kTailGsize = 32;
         static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailBlockRows = 32;
-        static constexpr int kTailBlkB = 4;
+        static constexpr int kTailHiddenTileRows = 32;
+        static constexpr int kTailSuperBlocksPerKChunk = 4;
         static constexpr int kTailWStagePad = 64;
         static constexpr int kTailXPad = 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
@@ -190,13 +190,12 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
     };
 };
 
-template <QuantConfig Config, bool UseLatent = true, int TailWorld = 4>
+template <QuantConfig Config, bool UseLatent = true, int TpSize = 4>
 struct Dims_BS16_E512_N512_K2048_SM100
-    : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent, TailWorld> {
+    : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent, TpSize> {
     static constexpr uint32_t kNumTokens = 16;
-    struct KernelConfig
-        : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
-                                         TailWorld>::KernelConfig {
+    struct KernelConfig : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
+                                                         TpSize>::KernelConfig {
         static constexpr std::uint32_t kNumUpInputSlots = 4;
         // Router configs.
         static constexpr std::uint32_t kNumCtasForRouter = 32;

@@ -20,6 +20,28 @@
 
 namespace halops::moe {
 
+// Partition output H into whole 16B vectors.
+template <int H, int TpSize, int GroupSize>
+struct OutputChunkLayout {
+    static_assert(H > 0 && H % tail::kElementsPerVector == 0,
+                  "H must contain whole 16B vectors");
+    static_assert(TpSize > 0 && GroupSize > 0, "chunk counts must be positive");
+    static constexpr int kChunks = TpSize * GroupSize;
+    static constexpr int kChunkRows = H / kChunks;
+    static constexpr int kVectorsPerChunk =
+        kChunkRows / tail::kElementsPerVector;
+    static constexpr int kVectorsPerShard = GroupSize * kVectorsPerChunk;
+    static_assert(H % kChunks == 0 && kChunkRows % 16 == 0,
+                  "each Hidden chunk must be a multiple of 16 rows");
+
+    __host__ __device__ static constexpr int chunk_start(int c) {
+        return c * kVectorsPerChunk;
+    }
+    __host__ __device__ static constexpr int shard_start(int rank) {
+        return rank * kVectorsPerShard;
+    }
+};
+
 template <typename Dims>
 struct TailGeometryT {
     using Config = typename Dims::KernelConfig;
@@ -29,81 +51,113 @@ struct TailGeometryT {
         Dims::kQuantConfig.kTailQuant == QuantMethod::kMXFP8;
     using ElementWeight = typename WeightQuant::ElementType;
     using ElementScale = typename WeightQuant::ScaleType;
-    static constexpr int kWorld = Config::kTailWorld;
+    static constexpr int kTpSize = Config::kTpSize;
     static constexpr int kMaxM = static_cast<int>(Dims::kNumTokens);
     static constexpr int kTpg = Config::kTailTpg;
-    static constexpr int kGsize = Config::kTailGsize;
+    static constexpr int kGroupSize = Config::kTailGsize;
     static constexpr int kThreads = Config::kTailThreads;
     static constexpr std::uint32_t kWarps = kThreads / 32;
+    static constexpr int L = static_cast<int>(Dims::kLatentSize);
+    static constexpr int H = static_cast<int>(Dims::kHiddenSize);
+
+    static constexpr std::uint32_t kNumCtas = (kMaxM / kTpg) * kGroupSize;
+    static constexpr std::int64_t kSlotRegionBytes =
+        std::int64_t(2) * 2 * kTpSize * kMaxM * H * 2;
+    static constexpr std::int64_t kXbufRegionBytes =
+        std::int64_t(2) * kMaxM * L * 2;
+
+    // Output chunk layout and Round-A geometry.
+    using Chunks = OutputChunkLayout<H, kTpSize, kGroupSize>;
+    static constexpr int kOwnMaxHV = Chunks::kVectorsPerChunk;
+    static constexpr int kNonOwnMaxHV =
+        (kTpSize - 1) * Chunks::kVectorsPerChunk;
+    static constexpr int kHiddenRows = Chunks::kChunkRows;
+
+    // Round-B Hidden/M decomposition.
     static constexpr int kStage = Config::kTailStage;
-    static constexpr int kBlkB = Config::kTailBlkB;
+    static constexpr int kTailFc2Ld = L;
     static constexpr int kWStagePad = Config::kTailWStagePad;
-    static constexpr int kXPad = Config::kTailXPad;
-    static constexpr int kXStride = static_cast<int>(Dims::kLatentSize) + kXPad;
-    static constexpr int kShard = static_cast<int>(Dims::kHiddenSize) / kWorld;
-    static constexpr int kRows = kShard / kGsize;
-    // A staged CTA runs its rows in passes of kBlockRows through kStageBufs
-    // SMEM buffers.
-    static constexpr int kBlockRows =
-        kStage != 0 ? Config::kTailBlockRows : kRows;
-    static constexpr int kNumBlocks = kRows / kBlockRows;
-    static constexpr int kStageBufs = kNumBlocks < 2 ? kNumBlocks : 2;
-    static constexpr int kTiles = kBlockRows / 16;
-    static constexpr int kKSplit = kTiles >= static_cast<int>(kWarps)
-                                       ? 1
-                                       : static_cast<int>(kWarps) / kTiles;
-    static constexpr int kItemsPerWarp =
-        kTiles * kKSplit / static_cast<int>(kWarps);
-    static_assert(kRows % kBlockRows == 0 && kBlockRows % 16 == 0,
-                  "passes must tile the CTA's rows in mma M tiles");
-    static_assert(kTiles * kKSplit % static_cast<int>(kWarps) == 0,
-                  "work items must tile over the warps");
-    static constexpr int kMaxStageSmemBytes = Config::kTailMaxStageSmemBytes;
-    static constexpr std::uint32_t kPrefetchChunk = Config::kTailPrefetchChunk;
+    static constexpr int kHiddenTileRows =
+        kStage != 0 ? (kHiddenRows % Config::kTailHiddenTileRows == 0
+                           ? Config::kTailHiddenTileRows
+                           : 16)
+                    : kHiddenRows;
+    static constexpr int kNumHiddenTiles = kHiddenRows / kHiddenTileRows;
+    static constexpr int kStageBufs = kNumHiddenTiles < 2 ? kNumHiddenTiles : 2;
+    static constexpr int kHiddenMmaTiles = kHiddenTileRows / 16;
+    static constexpr int kKSplitCount =
+        kHiddenMmaTiles >= static_cast<int>(kWarps)
+            ? 1
+            : static_cast<int>(kWarps) / kHiddenMmaTiles;
+    static constexpr int kTotalMmaWorkItems = kHiddenMmaTiles * kKSplitCount;
+    static constexpr int kMmaWorkItemsPerWarp =
+        (kTotalMmaWorkItems + static_cast<int>(kWarps) - 1) /
+        static_cast<int>(kWarps);
+
+    // Round-B K/scale decomposition.
+    static constexpr int kSuperBlocksPerKChunk =
+        Config::kTailSuperBlocksPerKChunk;
+    static constexpr int kKSuperBlockSize = 64;
     static constexpr int kScaleBlock =
         static_cast<int>(WeightQuant::kBlockSize);
-    static constexpr std::uint32_t kNumCtas = (kMaxM / kTpg) * kGsize;
-    static_assert(kMaxM % kTpg == 0, "tail groups tile the token capacity");
-    static_assert(kThreads == static_cast<int>(WarpRole::kCalcWarpCount *
-                                               WarpRole::kThreadsPerWarp),
-                  "the tail runs on exactly the calc warps");
-    static_assert(
-        kThreads * 8 == static_cast<int>(Dims::kLatentSize),
-        "one CTA covers one latent row, one 16B vector (8 bf16) per thread");
+    static constexpr int kXPad = Config::kTailXPad;
+    static constexpr int kKGran =
+        kKSplitCount * kSuperBlocksPerKChunk * kKSuperBlockSize;
+    static constexpr int Lg = (L + kKGran - 1) / kKGran * kKGran;
+    static constexpr int kXStride = Lg + kXPad;
+    static constexpr int kScaleCols = L / kScaleBlock;
+    static constexpr int kSfAtomGroups = (kScaleCols + 3) / 4 * 4;
+    static constexpr int kStageLd = Lg;
+    static constexpr bool kSfBulk = Lg == L;
 
-    // Shared-memory layout of one tail CTA: byte offsets from the scratch base.
+    // Shared-memory layout.
+    static constexpr int kMaxStageSmemBytes = Config::kTailMaxStageSmemBytes;
+    static constexpr std::uint32_t kPrefetchChunk = Config::kTailPrefetchChunk;
     static constexpr std::uint32_t align_up(std::uint32_t v, std::uint32_t a) {
         return (v + a - 1) / a * a;
     }
     static constexpr std::uint32_t kSmemWStage = 0;
     static constexpr std::uint32_t kStageBufBytes = static_cast<std::uint32_t>(
-        tail::stage_smem_bytes<kBlockRows, Dims::kLatentSize, kWStagePad>());
+        tail::stage_smem_bytes<kHiddenTileRows, kStageLd, kWStagePad>());
     static constexpr std::uint32_t kSmemWStageBytes =
         kStage == 0 ? 0u : kStageBufs * kStageBufBytes;
-    // One barrier per staging buffer.
     static constexpr std::uint32_t kSmemWBar =
         align_up(kSmemWStage + kSmemWStageBytes, 16);
-    // MXFP8 stages this CTA's rows of fc2 scales after the barriers.
     static constexpr std::uint32_t kSmemSf =
         align_up(kSmemWBar + 8u * kStageBufs, 16);
     static constexpr std::uint32_t kSmemSfBytes =
-        kMxfp8 ? static_cast<std::uint32_t>(kRows) * (Dims::kLatentSize / 32)
-               : 0u;
+        kMxfp8 ? static_cast<std::uint32_t>(kHiddenRows) * (Lg / 32) : 0u;
     static constexpr std::uint32_t kSmemX =
         align_up(kSmemSf + kSmemSfBytes, 16);
     static constexpr std::uint32_t kSmemWarp =
         align_up(kSmemX + std::uint32_t(kTpg * kXStride) * 2, 16);
     static constexpr std::uint32_t kSmemPart =
         align_up(kSmemWarp + kWarps * 4, 16);
-    static constexpr std::uint32_t kSmemCol =
-        align_up(kSmemPart + std::uint32_t(kKSplit * kTpg * kRows) * 4, 16);
+    static constexpr std::uint32_t kSmemCol = align_up(
+        kSmemPart + std::uint32_t(kKSplitCount * kTpg * kHiddenRows) * 4, 16);
     static constexpr std::uint32_t kSmemBytes =
-        align_up(kSmemCol + std::uint32_t(kTpg * kRows) * 4, 128);
+        align_up(kSmemCol + std::uint32_t(kTpg * kHiddenRows) * 4, 128);
 
-    static constexpr std::int64_t kSlotRegionBytes =
-        std::int64_t(2) * 2 * kWorld * kMaxM * Dims::kHiddenSize * 2;
-    static constexpr std::int64_t kXbufRegionBytes =
-        std::int64_t(2) * kMaxM * Dims::kLatentSize * 2;
+    static_assert(
+        H % tail::kElementsPerVector == 0 && (kMxfp8 || H % kScaleBlock == 0),
+        "H must be 16B-vector aligned and, for block-wise FP8, a multiple "
+        "of the scale block");
+    static_assert(L <= H && L % kScaleBlock == 0,
+                  "L must fit in H-wide mailbox slots and be a multiple of the "
+                  "fc2 scale block (block-wise FP8: 128, MXFP8: 32)");
+    static_assert(
+        kMxfp8
+            ? (kScaleBlock == 32 && kKSuperBlockSize % kScaleBlock == 0)
+            : (kScaleBlock == 128 &&
+               kSuperBlocksPerKChunk % (kScaleBlock / kKSuperBlockSize) == 0),
+        "K splits must satisfy the quantization scale alignment");
+    static_assert(kHiddenRows % kHiddenTileRows == 0 &&
+                      kHiddenTileRows % 16 == 0,
+                  "passes must tile the CTA's rows in mma M tiles");
+    static_assert(kMaxM % kTpg == 0, "tail groups tile the token capacity");
+    static_assert(kThreads == static_cast<int>(WarpRole::kCalcWarpCount *
+                                               WarpRole::kThreadsPerWarp),
+                  "the tail runs on exactly the calc warps");
 };
 
 template <typename Dims>
