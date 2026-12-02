@@ -28,7 +28,6 @@ struct CollectiveMainloop {
     using TiledMma = typename KernelTraits::TiledMma;
     using TiledMma_SF = typename KernelTraits::TiledMma_SF;
     using TiledMmaForSF = typename KernelTraits::TiledMmaForSF;
-    // BF16 (kind::f16) has no block-scale factors; SF paths compile out.
     static constexpr bool KIsBF16 = KernelTraits::KIsBF16;
     using AtomThrID = typename TiledMma::AtomThrID;
     using UtccpOp = cute::conditional_t<KernelTraits::KNumCTA == 1,
@@ -37,7 +36,6 @@ struct CollectiveMainloop {
 
     using TileShape = typename KernelTraits::TileShape;
     using TileShape_SF = typename KernelTraits::TileShape_SF;
-    // Stand-in tile shape for the dummy BF16 SF atom; == TileShape for FP8/FP4.
     using SFTileShape = typename KernelTraits::SFTileShape;
     using ClusterShape_MNK = typename KernelTraits::ClusterShape_MNK;
     using EpilogueTile = typename KernelTraits::EpilogueTile;
@@ -358,21 +356,23 @@ struct CollectiveMainloop {
             const auto row_box_desc = [&](cute::TmaDescriptor& desc,
                                           const void* ptr, auto layout,
                                           int box_rows, const char* what) {
-                EncodeTmaDesc<2>(&desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr,
-                                 {static_cast<cuuint64_t>(k),
-                                  static_cast<cuuint64_t>(cute::size<0>(layout))},
-                                 {static_cast<cuuint64_t>(cute::stride<0>(layout))},
-                                 {static_cast<cuuint32_t>(KernelTraits::KBlockK),
-                                  static_cast<cuuint32_t>(box_rows)},
-                                 CU_TENSOR_MAP_SWIZZLE_128B, what);
+                EncodeTmaDesc<2>(
+                    &desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, ptr,
+                    {static_cast<cuuint64_t>(k),
+                     static_cast<cuuint64_t>(cute::size<0>(layout))},
+                    {static_cast<cuuint64_t>(cute::stride<0>(layout))},
+                    {static_cast<cuuint32_t>(KernelTraits::KBlockK),
+                     static_cast<cuuint32_t>(box_rows)},
+                    CU_TENSOR_MAP_SWIZZLE_128B, what);
             };
             cute::TmaDescriptor a_run_desc{};
             if constexpr (KernelTraits::KNarrowA) {
                 const int rows = NarrowARows(args.m, args.num_experts);
                 row_box_desc(a_run_desc, args.ptr_a, args.layout_A,
-                             rows > 0 ? rows
-                                      : std::min<int>(cute::size<0>(args.layout_A),
-                                                      KernelTraits::KBlockM),
+                             rows > 0
+                                 ? rows
+                                 : std::min<int>(cute::size<0>(args.layout_A),
+                                                 KernelTraits::KBlockM),
                              "narrow A");
             }
             cute::TmaDescriptor act_row_desc{};
@@ -385,8 +385,8 @@ struct CollectiveMainloop {
             if constexpr (IsSfbUnaligned) {
                 // tile_atom_to_shape_SFB orders atoms K-block first, then N.
                 const uint64_t k_blks = cute::size<1, 1>(args.layout_SFB);
-                // Grouped modes lay the experts out after the N atoms, so they fold
-                // into the same run dimension (one stride per atom).
+                // Grouped modes lay the experts out after the N atoms, so they
+                // fold into the same run dimension (one stride per atom).
                 const uint64_t n_atoms = static_cast<uint64_t>(
                     cute::ceil_div(cute::size<0>(args.layout_B), 128));
                 EncodeTmaDesc<3>(
@@ -395,8 +395,8 @@ struct CollectiveMainloop {
                      n_atoms *
                          static_cast<uint64_t>(SwapAB ? 1 : args.num_experts)},
                     {kSfbAtomBytes, k_blks * kSfbAtomBytes},
-                    {kSfbAtomBytes / 2, 1, KSfbAtoms}, CU_TENSOR_MAP_SWIZZLE_NONE,
-                    "SFB atom run");
+                    {kSfbAtomBytes / 2, 1, KSfbAtoms},
+                    CU_TENSOR_MAP_SWIZZLE_NONE, "SFB atom run");
             }
 
             return {args.layout_A,
@@ -433,7 +433,6 @@ struct CollectiveMainloop {
         TileScheduler<KernelTraits>& scheduler) {
         bool select_thr = cute::elect_one_sync();
 
-        // Unused: the per-work-item K range comes from the scheduler.
         [[maybe_unused]] uint32_t tile_num_k =
             cute::ceil_div(mainloop_params.k, cute::size<2>(TileShape{}));
 
@@ -487,8 +486,7 @@ struct CollectiveMainloop {
         }();
         cute::Tensor cta_sA = shared_storage.tensor_sA();
         cute::Tensor cta_sB = shared_storage.tensor_sB();
-        // Slice by the atom's thread coord, not the flat cluster rank: extra
-        // CTAs of a multi-CTA cluster would index past the atom layout.
+        // Use atom-local CTA rank, not flat cluster rank.
         cute::ThrMMA cta_mma = tiled_mma.get_slice(
             block_rank_in_cluster % cute::size(typename TiledMma::AtomThrID{}));
 
@@ -584,9 +582,7 @@ struct CollectiveMainloop {
             block_rank_in_cluster %
             cute::size(typename TiledMma_SF::AtomThrID{}));
 
-        // SFTileShape and TiledMmaForSF must be used together: for BF16 they
-        // are dummy stand-ins, and mixing them with the real ones breaks
-        // tma_partition's mode-0 sizes.
+        // SF partitioning requires the matching dummy BF16 shape and MMA.
         cute::ThrMMA cta_mma_sfa = TiledMmaForSF{}.get_slice(
             block_rank_in_cluster %
             cute::size(typename TiledMmaForSF::AtomThrID{}));
@@ -703,8 +699,7 @@ struct CollectiveMainloop {
                     lo + KernelTraits::KBlockM - narrow_rows);
                 narrow_smem_row = narrow_row - lo;
             }
-            // Stream-K: a work item may cover only a K-slice; producer and
-            // consumer take the range from the scheduler, so stages match.
+            // Producer and consumer must use the same scheduler K slice.
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
@@ -713,7 +708,6 @@ struct CollectiveMainloop {
                     mainloop_pipe_producer_state);
                 prologue_stage_idx = mainloop_pipe_producer_state.index();
 
-                // A, B (+ SFA, SFB unless BF16) TMA copies share one barrier.
                 if (select_thr) {
                     if constexpr (IsSfbRowShift) {
                         cutlass::arch::ClusterTransactionBarrier::
@@ -759,14 +753,14 @@ struct CollectiveMainloop {
                                                     prologue_stage_idx)));
                     }
                     if constexpr (!KIsBF16) {
-                        cute::copy(mainloop_params.tma_load_SFA.with(
-                                       *tma_barrier, mcast_mask_sfa),
-                                   a_tile(tma_gSFA, m_idx, k_tile_id, expert_idx),
-                                   tma_sSFA(cute::_,
-                                            (cute::Int<0>{}, prologue_stage_idx)));
+                        cute::copy(
+                            mainloop_params.tma_load_SFA.with(*tma_barrier,
+                                                              mcast_mask_sfa),
+                            a_tile(tma_gSFA, m_idx, k_tile_id, expert_idx),
+                            tma_sSFA(cute::_,
+                                     (cute::Int<0>{}, prologue_stage_idx)));
                     }
                     if constexpr (KIsBF16) {
-                        // No scale factors.
                     } else if constexpr (!IsSfbUnaligned) {
                         cute::copy(
                             mainloop_params.tma_load_SFB.with(*tma_barrier,
@@ -873,13 +867,11 @@ struct CollectiveMainloop {
                             TileScheduler<KernelTraits>& scheduler) {
         bool select_thr = cute::elect_one_sync();
 
-        // Unused: the per-work-item K range comes from the scheduler.
         [[maybe_unused]] uint32_t tile_num_k =
             cute::ceil_div(mainloop_params.k, cute::size<2>(TileShape{}));
         uint32_t iter_k = KernelTraits::kItersK;
 
         int block_rank_in_cluster = cute::block_rank_in_cluster();
-        // Same atom-rank rule as tma_loadAB_impl (see there).
         int cta_atom_rank =
             block_rank_in_cluster % cute::size(typename TiledMma::AtomThrID{});
 
@@ -933,9 +925,7 @@ struct CollectiveMainloop {
         AccumulatorPipelineState accumulator_pipe_producer_state =
             cutlass::make_producer_start_state<AccumulatorPipeline>();
 
-        // KStreamK=false only: prefetch the next tile's accumulator stage and
-        // first k-stage right after the MMAs are issued, hiding producer
-        // latency. With stream-K the K ranges differ, so every k-tile waits.
+        // Stream-K disables next-tile prefetch because K ranges vary.
         [[maybe_unused]] bool next_tile_ready = false;
 
         while (scheduler.is_valid()) {
@@ -979,13 +969,10 @@ struct CollectiveMainloop {
 
             tiled_mma.accumulate_ = cute::UMMA::ScaleOut::Zero;
 
-            // Stream-K: same K range the producer used (see tma_loadAB).
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
                 prologue_stage_idx = mainloop_pipe_consumer_state.index();
-                // Data-parallel: the prefetched first k-stage was already
-                // waited on.
                 if constexpr (KStreamK) {
                     mainloop_pipeline.consumer_wait(
                         mainloop_pipe_consumer_state);
@@ -995,7 +982,6 @@ struct CollectiveMainloop {
                             mainloop_pipe_consumer_state);
                     }
                 }
-                // UTCCP copy of scale factors into TMEM (block-scaled only).
                 if constexpr (!KIsBF16) {
                     if (select_thr) {
                         copy(tiled_copy_s2t_SFA,
@@ -1014,8 +1000,6 @@ struct CollectiveMainloop {
                 for (uint32_t k_block_id = 0; k_block_id < iter_k;
                      ++k_block_id) {
                     if constexpr (KIsBF16) {
-                        // kind::f16 MMA: no scale factors, only the
-                        // accumulate flag.
                         gemm(tiled_mma,
                              tile_rA(cute::_, cute::_, k_block_id,
                                      prologue_stage_idx),
@@ -1051,8 +1035,6 @@ struct CollectiveMainloop {
             scheduler.advance();
 
             if constexpr (!KStreamK) {
-                // Prefetch: acquire the next accumulator stage and wait on
-                // its first k-stage now.
                 next_tile_ready = scheduler.is_valid();
                 if (next_tile_ready) {
                     accumulator_pipeline.producer_acquire(

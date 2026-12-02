@@ -73,7 +73,6 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                                : 0.0f};
 
     if (mode == "bf16") {
-        // Native BF16: sfa/sfb/bias/alpha are ignored.
         TORCH_CHECK(input.dtype() == torch::kBFloat16,
                     "bf16 dense GEMM: input must be bfloat16");
         TORCH_CHECK(weight.dtype() == torch::kBFloat16,
@@ -95,7 +94,6 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
         params.ptr_c = nullptr;
         params.ptr_alpha = nullptr;
 
-        // Entry guards per tier (friendlier messages than the per-tile checks).
         if (m >= 128 && m < 4096) {
             CheckDivisible(m, 128, "BF16 GEMM mid M M");
             CheckDivisible(n, 32, "BF16 GEMM mid M N");
@@ -105,15 +103,14 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
             CheckDivisible(m, 64, "BF16 GEMM SwapAB M");
             CheckDivisible(k, 64, "BF16 GEMM SwapAB K");
         }
-        LaunchCfg<KernelMode::Dense, MmaKind::BF16>(
-            params,
-            {.m = m,
-             .n = n,
-             .k = k,
-             .m_grid = m,
-             .sm_count = sm,
-             .has_bias = false},
-            stream);
+        LaunchCfg<KernelMode::Dense, MmaKind::BF16>(params,
+                                                    {.m = m,
+                                                     .n = n,
+                                                     .k = k,
+                                                     .m_grid = m,
+                                                     .sm_count = sm,
+                                                     .has_bias = false},
+                                                    stream);
     } else if (mode == "w8a8-mxfp8") {
         TORCH_CHECK(sfa.has_value() && sfb.has_value(),
                     "w8a8-mxfp8 dense GEMM requires sfa/sfb scale factors "

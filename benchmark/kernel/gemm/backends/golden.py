@@ -94,7 +94,6 @@ def run_dense_golden(inp: dict) -> torch.Tensor:
     """
     mode = inp.get("mode", "w8a8-mxfp8")
     if mode == "bf16":
-        # Native BF16: the kernel consumes bf16 directly, no quantization noise.
         x = inp["x_bf16"]
         w = inp["w_bf16"]
     else:
@@ -124,13 +123,12 @@ def run_grouped_golden(inp: dict) -> torch.Tensor:
     """
     mode = inp.get("mode", "w8a8-mxfp8")
     if mode == "bf16":
-        # Native BF16: the kernel consumes bf16 directly, no quantization noise.
-        x = inp["x_bf16"]  # [M, K]
+        x = inp["x_bf16"]
         w_src = inp["w_bf16"]
         w = w_src
     else:
-        x = _dequant_to_bf16(inp["x_bf16"], mode)  # [M, K]
-        w_src = inp["w_bf16"]  # [E, N, K]
+        x = _dequant_to_bf16(inp["x_bf16"], mode)
+        w_src = inp["w_bf16"]
         num_groups, n, k = w_src.shape
         w = _dequant_to_bf16(w_src.reshape(num_groups * n, k), mode).reshape(
             num_groups, n, k

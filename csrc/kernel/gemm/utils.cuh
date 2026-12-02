@@ -73,11 +73,9 @@ struct GemmKernelConfig {
     static constexpr bool SkipTmemFence = false;
     static constexpr EpilogueOp KEpiOp = EpilogueOp::Identity;
     static constexpr bool KSwapSfbRun = false;
-    // Epilogue warp groups; 0 = auto (SwapAB ? 1 : 2). KEpiComputeN must be
-    // >= 32 when CtaM == 64, so narrow tiles (e.g. 64x32) need 1.
+    // 0 selects automatically; CtaM=64 requires KEpiComputeN >= 32.
     static constexpr int KEpilogueWarpGroupsOverride = 0;
-    // Force N predication even for power-of-two KBlockN (e.g. N=1600 on a
-    // 128-wide tile).
+    // Predicate N tails even for power-of-two tiles.
     static constexpr bool KForceEpiNPredicate = false;
 };
 

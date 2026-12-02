@@ -135,10 +135,7 @@ def ref_group_contiguous_gemm_w4a4(x_fp4_float, w_fp4_float, expert_ids, num_exp
 
 
 def ref_group_contiguous_gemm_bf16(x, w, expert_ids, num_experts):
-    """
-    Reference implementation of BF16 grouped contiguous GEMM.
-    x: (M, K) bfloat16, w: (num_experts, N, K) bfloat16, expert_ids: (M,) int32
-    """
+    """Per-expert FP32 matmul rounded to BF16, routed by expert_ids."""
     ref_out = torch.zeros([x.shape[0], w.shape[1]], dtype=torch.bfloat16)
     for expert_id in range(num_experts):
         rows = expert_ids == expert_id
@@ -499,11 +496,6 @@ def test_group_contiguous_w4a8_mxfp4(m, n, k, num_experts, tile_m):
         mode=inp.mode,
     )
     assert_close_per_expert(output, ref_out, inp.token_nums, W4A4_TOL)
-
-
-# =====================================================================
-# BF16 accuracy tests
-# =====================================================================
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,6 @@
 scenario: dense_gemm
 mode: bf16
 
-# CI regression subset for native BF16 dense GEMM, mirroring the routine
-# 10-shape preset in benchmark/configs/gemm/dense_bf16.yaml.
-# halops-only + refcheck off, per the ci_configs convention (baseline
-# comparison is halops-vs-baseline).
 shapes:
   - [64, 4096, 4096]
   - [64, 32768, 1024]

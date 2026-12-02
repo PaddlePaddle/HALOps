@@ -100,8 +100,6 @@ def _make_grouped_tensors(num_experts: int, max_m: int, n: int, k: int, mode: st
     is_nvfp4 = mode == "w4a4-nvfp4"
 
     if mode == "bf16":
-        # Native BF16: no quantization, no scale factors, no alpha. x/w double
-        # as the golden source (returned as x_bf16 / w_bf16).
         assert k % 64 == 0, f"k={k} must be divisible by 64 for bf16"
         x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
         w_bf16_stacked = torch.randn(

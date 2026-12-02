@@ -102,9 +102,7 @@ def ref_batch_gemm_fp4(x_fp4_float, w_fp4_float):
 
 
 def ref_batch_gemm_bf16(x, w):
-    """BF16 Batch GEMM reference: fp32 x[b] @ w[b]^T rounded to bf16, [B, M, N].
-    x: [B, M, K] bfloat16, w: [B, N, K] bfloat16
-    """
+    """FP32 batch matmul rounded to BF16, with [B, M, N] output."""
     return torch.matmul(x.to(torch.float32), w.to(torch.float32).transpose(1, 2)).to(
         torch.bfloat16
     )
@@ -725,11 +723,6 @@ def test_batch_gemm_mxfp4_determinism():
     assert torch.equal(out1, out2), "MXFP4 batch_gemm output is not deterministic"
 
 
-# =====================================================================
-# BF16 correctness tests
-# =====================================================================
-
-
 def make_bf16_inputs(B, M, N, K):
     x = torch.randn([B, M, K], dtype=torch.bfloat16)
     w = torch.randn([B, N, K], dtype=torch.bfloat16)
@@ -760,7 +753,6 @@ def test_batch_gemm_bf16(B, M, N, K):
     ],
 )
 def test_batch_gemm_bf16_batch_major_output(B, M, N, K):
-    """mode="bf16" also accepts a contiguous [B, M, N] output."""
     x, w, ref_out = make_bf16_inputs(B, M, N, K)
     output = torch.zeros([B, M, N], dtype=torch.bfloat16)
     batch_gemm(x, w, None, None, output, mode="bf16")

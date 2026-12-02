@@ -82,8 +82,6 @@ def _build_inputs(
     is_nvfp4 = mode == "w4a4-nvfp4"
 
     if mode == "bf16":
-        # Native BF16: no quantization, no scale factors, no alpha. The kernel
-        # consumes the bf16 source directly; x/w double as the golden source.
         assert k % 64 == 0, f"k={k} must be divisible by 64 for bf16"
         x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
         w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device=dev)
@@ -302,8 +300,6 @@ def run_scenario(cfg: dict) -> None:
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    # Bytes per operand element for the bandwidth metric: FP8 = 1, FP4 = 0.5,
-    # BF16 = 2.
     if mode == "bf16":
         dtype_bytes = 2
         dtype_str = "bf16"

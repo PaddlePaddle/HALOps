@@ -38,8 +38,6 @@ void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
                 "input must be a 3D tensor of shape [B, M, K]");
     TORCH_CHECK(weight.dim() == 3,
                 "weight must be a 3D tensor of shape [B, N, K]");
-    // mode="bf16" also takes the batch-major [B, M, N]; every other mode keeps
-    // the 2D contract the quantized store assumes.
     TORCH_CHECK(output.dim() == 2 || (output.dim() == 3 && mode == "bf16"),
                 "output must be a 2D tensor of shape [M, B * N]");
 
@@ -49,9 +47,7 @@ void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
     TORCH_CHECK(weight.size(0) == batches,
                 "weight batch dim must match input batch dim, got ",
                 weight.size(0));
-    // Native BF16 also accepts the batch-major [B, M, N] output: contiguous
-    // per item, which writes faster at large B. Every other mode keeps the
-    // default [M, B * N] (the quantized store's TMA descriptor assumes it).
+    // Quantized stores require [M, B * N]; BF16 also accepts [B, M, N].
     const bool bmn_out = output.dim() == 3;
     if (bmn_out) {
         TORCH_CHECK(output.is_contiguous(),
@@ -89,7 +85,6 @@ void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
     params.batch_out_bmn = bmn_out;
 
     if (mode == "bf16") {
-        // Native BF16: sfa/sfb/bias/alpha are ignored.
         const int k = weight.size(2);
         TORCH_CHECK(input.size(2) == k,
                     "input K must match weight K, got input K=", input.size(2),
@@ -109,15 +104,14 @@ void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
         params.ptr_sfa = nullptr;
         params.ptr_sfb = nullptr;
         params.ptr_alpha = nullptr;
-        LaunchCfg<KernelMode::Batch, MmaKind::BF16>(
-            params,
-            {.m = m,
-             .n = n,
-             .k = k,
-             .m_grid = m * batches,
-             .sm_count = sm,
-             .has_bias = false},
-            stream);
+        LaunchCfg<KernelMode::Batch, MmaKind::BF16>(params,
+                                                    {.m = m,
+                                                     .n = n,
+                                                     .k = k,
+                                                     .m_grid = m * batches,
+                                                     .sm_count = sm,
+                                                     .has_bias = false},
+                                                    stream);
     } else if (mode == "w8a8-mxfp8") {
         TORCH_CHECK(sfa.has_value() && sfb.has_value(),
                     "w8a8-mxfp8 batch GEMM requires sfa/sfb scale factors "

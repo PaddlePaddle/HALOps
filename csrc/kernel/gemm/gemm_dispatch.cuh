@@ -357,12 +357,8 @@ inline int PickTile(const TileSpec* tiles, int count, MmaKind kind,
 // Dispatch
 using TileLauncher = void (*)(GemmParams&, const GemmShape&, cudaStream_t);
 
-// Candidates is any type exposing `static constexpr tiles`; every kind
-// resolves through CandidateTiles<Kind> (gemm_tile.cuh).
-// Divisibility contract of a selected tile: the output M/N tile multiples
-// (N relaxes to %64 for predicated tails and %32 for non-power-of-2 widths),
-// K a KBlockK multiple. SwapAB swaps the roles: KBlockM tiles the weight
-// (output N), KBlockN the activation (output M).
+// Predicated N tails require 64/32 alignment.
+// SwapAB exchanges the output M/N divisibility rules.
 inline void CheckBF16TileShape(const char* what, const TileSpec& t, int m,
                                int n, int k) {
     const int n_mod =
@@ -420,8 +416,6 @@ inline bool GemmTraceEnabled() {
     return on;
 }
 
-// BF16 picks from its rule ladder instead of the cost model; defined with the
-// ladder below.
 namespace bf16 {
 int PickBf16Tile(KernelMode mode, const GemmShape& shape);
 }  // namespace bf16
@@ -454,33 +448,24 @@ void LaunchCfg(GemmParams& params, GemmShape shape, cudaStream_t stream) {
     kTileLaunchers<Kind, Mode, Op>[pick](params, shape, stream);
 }
 
-// ===========================================================================
-// BF16 dispatch. Rule-based rather than cost-model based: the ladder below
-// encodes measured launch-shape bands (pair-UMMA gates, wave-fill judgements,
-// K-tile depth gates). A selector returns an index into the per-mode tile
-// tables in gemm_tile.cuh, or -1 when no tile supports the shape;
-// PickBf16Tile feeds that index to the shared LaunchCfg.
-// ===========================================================================
+// BF16 dispatch uses empirically tuned shape and wave-fill thresholds.
 namespace bf16 {
 
-// KBlockK of every BF16 tile.
+// K quantum used by the ladder's depth gates.
 inline constexpr int kBlockK = 64;
 
-// Deep-pipeline tiles (14/18 stages) only pay off from this many K-tiles.
+// Tuned K-tile minimum for deep pipelines.
 inline constexpr int kDeepPipelineMinKTiles = 32;
 
 // The 64x96 / 128x64-pair deep tiles need at least this many K-tiles.
 inline constexpr int kMidMDeepMinKTiles = 54;
 
-// 256x128 re-reads A twice as often as 256x256; beyond this many K-tiles the
-// re-read outweighs any wave-packing gain.
+// Tuned K-tile cap for 256x128 A rereads.
 inline constexpr int kNarrowPairMaxKTiles = 64;
 
-// A 64-row tile has no multicast, so every extra N-tile re-reads A; cap the
-// re-read volume (k_tiles * n_tiles) before stepping down to one.
+// Tuned A-reread cap: k_tiles * n_tiles for 64-row tiles.
 inline constexpr int kRereadsCap = 2048;
 
-// True if the deep (14/18-stage) pipeline variant pays off at this K.
 inline bool UseDeepPipeline(int k) {
     return k / kBlockK >= kDeepPipelineMinKTiles;
 }
@@ -490,8 +475,7 @@ inline int64_t Count128x64PairCtas(int m, int n) {
     return 2 * int64_t(CeilDiv(m, 128)) * CeilDiv(n, 64);
 }
 
-// For m < 128: a plain (non-SwapAB) 64-row tile beats SwapAB when even
-// SwapAB's smallest tile leaves SMs idle.
+// Avoid SwapAB when its finest grid underfills.
 inline bool SkipSwapForThinM(int m, int n, int k, int sm_count) {
     if (m % 64 != 0 || k % 64 != 0) {
         return false;
@@ -514,16 +498,13 @@ inline bool FillsLastWaveBetter(int64_t coarse_ctas, int64_t fine_ctas,
     return fine_ctas * coarse_waves > coarse_ctas * fine_waves;
 }
 
-// 256x128 instead of 256x256 when K is short, the grid is not too deep, and
-// 256x128 keeps more SMs busy.
+// Tuned grid cap for the narrow pair tile: four waves.
 inline bool UseNarrowPairTile(int n, int k, int64_t coarse_ctas,
                               int64_t fine_ctas, int64_t target) {
     return (n % 128 == 0) && (k / kBlockK <= kNarrowPairMaxKTiles) &&
            (coarse_ctas <= 4 * target) &&
            FillsLastWaveBetter(coarse_ctas, fine_ctas, target);
 }
-
-// ---- Small-N (N <= 128) tiles ----------------------------------------------
 
 inline constexpr int kSmallNMaxN = 128;
 inline constexpr int kSmallNAlignN = 64;
@@ -541,8 +522,7 @@ inline bool FillsOneWave(int64_t ctas, int64_t target) {
     return ctas <= target && 2 * ctas > target;
 }
 
-// N fits one tile, so all CTAs come from splitting M: pick the largest tile
-// whose CTA count lands in (0.5, 1.0] of one wave.
+// Tuned one-wave band: 0.5 < CTAs / target <= 1.
 inline SmallNTile PickSmallNTile(int m, int n, int64_t target) {
     if (n > kSmallNMaxN || n % kSmallNAlignN != 0) {
         return SmallNTile::kNone;
@@ -563,8 +543,6 @@ inline SmallNTile PickSmallNTile(int m, int n, int64_t target) {
     return SmallNTile::kNone;
 }
 
-// ---- Dense -----------------------------------------------------------------
-// Ids into kBF16Tiles (gemm_tile.cuh), derived from the tile itself.
 enum DenseTile : int {
     kPair256x256 = Bf16TileId(kBF16_256x256_pair),
     kPair256x256P7 = Bf16TileId(kBF16_256x256_pair_p7),
@@ -610,7 +588,6 @@ inline int SelectLargeMTile(int m, int n, int k, int target) {
             break;
     }
     const int64_t tiles_256 = int64_t(CeilDiv(m, 256)) * CeilDiv(n, 256);
-    // 256x128 (deeper pipeline) when it keeps more SMs busy on a short K.
     if (UseNarrowPairTile(n, k, 2 * tiles_256,
                           2 * int64_t(CeilDiv(m, 256)) * CeilDiv(n, 128),
                           target)) {
@@ -622,15 +599,12 @@ inline int SelectLargeMTile(int m, int n, int k, int target) {
     if (n % 128 == 0) {
         return kPair256x128;
     }
-    // n % 128 != 0 (e.g. 1600): predicated-tail 128-wide tile, else 256x64.
     if (n % 64 == 0) {
         return kPair256x128Ntail;
     }
     return kPair256x64;
 }
 
-// Halve the 128-row tile's N (256 -> 128 -> 64 -> 32) while the current width
-// leaves SMs idle. Returns the chosen N width.
 inline int Pick128xNWidth(int m, int n, int target) {
     auto tiles = [&](int tm, int tn) {
         return CeilDiv(m, tm) * CeilDiv(n, tn);
@@ -652,8 +626,6 @@ inline int Pick128xNWidth(int m, int n, int target) {
     return pick == 0 ? 256 : (pick == 1 ? 128 : (pick == 2 ? 64 : 32));
 }
 
-// 256xN pair-UMMA ladder for m % 256 == 0; returns -1 when its gates reject
-// the shape and the 128xN ladder should decide instead.
 inline int SelectPair256xNTile(int m, int n, int k, int target) {
     if (n % 64 != 0) {
         return -1;
@@ -661,27 +633,23 @@ inline int SelectPair256xNTile(int m, int n, int k, int target) {
     auto pair_ctas = [&](int tn) {
         return int64_t(m / 256) * CeilDiv(n, tn) * 2;
     };
-    // Halve N only while the grid is under one wave, and never from >= half
-    // a wave into more than one wave.
+    // Do not cross one wave from a grid above half a wave.
     auto step_ok = [&](int coarse, int fine) {
         return pair_ctas(coarse) < target &&
                !(pair_ctas(fine) > target && 2 * pair_ctas(coarse) > target);
     };
     int pair_tn = (n % 256 == 0) ? 256 : ((n % 128 == 0) ? 128 : 64);
-    // n % 128 != 0 (e.g. 1600): the 128-wide predicated-tail tile instead of
-    // 64 if it fills at least half a wave.
+    // Predicated 128-wide tails require at least half a wave.
     bool pair_n_tail = false;
     if (pair_tn == 64 && (n % 128 != 0) && 2 * pair_ctas(128) >= target) {
         pair_tn = 128;
         pair_n_tail = true;
     }
-    // Also 128 when the narrow-pair rule says so (multi-wave).
     if (pair_tn == 256 && (n % 128 == 0) &&
         (step_ok(256, 128) ||
          UseNarrowPairTile(n, k, pair_ctas(256), pair_ctas(128), target))) {
         pair_tn = 128;
     }
-    // 192 if it fits one wave and keeps more SMs busy than both 256 and 128.
     if (pair_tn != 64 && (n % 32 == 0) && pair_ctas(192) <= target &&
         FillsLastWaveBetter(pair_ctas(256), pair_ctas(192), target) &&
         FillsLastWaveBetter(pair_ctas(128), pair_ctas(192), target)) {
@@ -693,15 +661,13 @@ inline int SelectPair256xNTile(int m, int n, int k, int target) {
     }
     const int64_t cta_count = pair_ctas(pair_tn);
     const int k_tiles = k / kBlockK;
-    // Prologue amortization: enough K-tiles to fill three pipelines, or a
-    // full wave of tiles.
+    // Tuned gate: 3*stages or a full wave.
     const int stages =
         pair_tn == 256 ? 6 : (pair_tn == 192 ? 8 : (pair_tn == 128 ? 8 : 10));
     const bool amortizes = k_tiles >= 3 * stages || cta_count >= target;
     // The 64-wide arm needs at least 0.8 of a wave.
     const bool narrow_arm_fills = pair_tn != 64 || 5 * cta_count >= 4 * target;
-    // If n % 128 != 0 forced 256x64 and it spills past one wave, defer to the
-    // 64x96 / 64x224 tiles below.
+    // Defer oversubscribed 256x64 to the 64-row fill tiles.
     const int ctas96 = CeilDiv(m, 64) * CeilDiv(n, 96);
     const int ctas224 = CeilDiv(m, 64) * CeilDiv(n, 224);
     const bool narrow_arm_overshoots =
@@ -719,8 +685,7 @@ inline int SelectPair256xNTile(int m, int n, int k, int target) {
         case 128:
             return pair_n_tail ? kPair256x128P9Ntail : kPair256x128P9;
         default:
-            // With <= 32 K-tiles the 1-CTA 128x64 tile (same CTA count) is
-            // faster than the 256x64 pair.
+            // Tuned: prefer 1-CTA 128x64 for <=32 K-tiles.
             return k_tiles <= 32 ? kM128x64 : kPair256x64;
     }
 }
@@ -731,15 +696,11 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         return -1;
     }
 
-    // ---- 64-row tiles (64x64 / 64x32) ----------------------------------
-    // Smaller tiles add CTAs but, with no multicast, every extra N-tile
-    // re-reads A; use them only on a one-wave grid with bounded re-reads.
     if (m % 64 == 0 && n % 64 == 0) {
         const int tiles64 = CeilDiv(m, 64) * CeilDiv(n, 64);
         const int64_t rereads = int64_t(k / kBlockK) * CeilDiv(n, 64);
         if (tiles64 <= target && rereads <= kRereadsCap) {
-            // 1 epilogue warp group: required for 64x32, and it skips the
-            // inter-warp-group barrier on 64x64.
+            // 64x32 requires one epilogue warp group.
             if (2 * tiles64 <= target && n % 32 == 0) {
                 return UseDeepPipeline(k) ? kM64x32_1wgP18 : kM64x32_1wg;
             }
@@ -747,7 +708,6 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         }
     }
 
-    // ---- 256xN pair-UMMA tiles (m % 256 == 0) --------------------------
     if (m % 256 == 0) {
         const int pair = SelectPair256xNTile(m, n, k, target);
         if (pair >= 0) {
@@ -755,19 +715,14 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         }
     }
 
-    // ---- 128xN width ----------------------------------------------------
     const int pick_tn = Pick128xNWidth(m, n, target);
     auto tiles = [&](int tm, int tn) {
         return CeilDiv(m, tm) * CeilDiv(n, tn);
     };
 
-    // ---- 64x96 / 64x224 fill tiles --------------------------------------
-    // Power-of-2 N widths can miss one wave entirely (n=7168: 112 or 224 CTAs
-    // on 152 SMs); 96/224 land in between.
     const int ctas96 = CeilDiv(m, 64) * CeilDiv(n, 96);
     const int ctas224 = CeilDiv(m, 64) * CeilDiv(n, 224);
-    // The incumbent is the 128xN choice, adjusted for the 64x128 wave fix
-    // below when that applies.
+    // Baseline CTA count includes the 64x128 fallback below.
     const int incumbent_ctas = (n % 128 == 0 && tiles(128, pick_tn) > target &&
                                 tiles(64, 128) <= target)
                                    ? tiles(64, 128)
@@ -776,8 +731,7 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         return c <= target && 2 * c > target &&
                (incumbent_ctas > target || c > incumbent_ctas);
     };
-    // The 256x64 pair arm deferred here in favour of 64x96; take it even
-    // though it exceeds one wave.
+    // A deferred pair arm may use 64x96 beyond one wave.
     const bool pair_deferred_to_96 =
         (m % 256 == 0) && (n % 64 == 0) && (n % 128 != 0) &&
         (int64_t(m / 256) * CeilDiv(n, 64) * 2 > target);
@@ -790,14 +744,11 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         return kM64x224;
     }
 
-    // ---- 64x128 when the 128xN tile spills past one wave -----------------
     if ((m % 64 == 0) && (n % 128 == 0) && tiles(128, pick_tn) > target &&
         tiles(64, 128) <= target) {
         return kM64x128;
     }
 
-    // ---- 128x64 pair, 18 stages ------------------------------------------
-    // One wave with enough K-tiles, or the 128x128 incumbent (only 4 stages).
     if ((m % 128 == 0) && (n % 128 == 0)) {
         const int64_t pair_ctas = Count128x64PairCtas(m, n);
         const int k_tiles = k / kBlockK;
@@ -805,7 +756,7 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         const bool deep_enough = k_tiles >= kMidMDeepMinKTiles;
         const bool shallow_incumbent = (pick_tn == 128);
         if ((one_wave && deep_enough) || shallow_incumbent) {
-            // With <= 64 K-tiles the 64x64 1WG deep tile is faster.
+            // Tuned: prefer deep 64x64 1WG for <=64 K-tiles.
             if (one_wave && deep_enough && k_tiles <= 64 && (m % 64 == 0) &&
                 (n % 64 == 0)) {
                 return kM64x64_1wgP14;
@@ -814,15 +765,12 @@ inline int SelectMidMTile(int m, int n, int k, int target) {
         }
     }
 
-    // ---- 128xN base ------------------------------------------------------
     return pick_tn == 256
                ? kM128x256
                : (pick_tn == 128 ? kM128x128
                                  : (pick_tn == 64 ? kM128x64 : kM128x32));
 }
 
-// m < 128 without SwapAB (SkipSwapForThinM): KBlockM=64 tiles give ceil(n/32)
-// CTAs; 64x32 if it fits one wave, else 64x64.
 inline int SelectThinMTile(int m, int n, int k, int target) {
     const int nt32 = CeilDiv(n, 32);
     const int mt = CeilDiv(m, 64);
@@ -832,8 +780,6 @@ inline int SelectThinMTile(int m, int n, int k, int target) {
     return UseDeepPipeline(k) ? kM64x64_1wgP14 : kM64x64_1wg;
 }
 
-// m < 128 with SwapAB: the weight (N x K) becomes the MMA's A (M-dim 128),
-// the activation (M x K) the MMA's B (N-dim).
 inline int SelectSwapABTile(int m, int n, int k, int target) {
     if (n % 128 != 0 || m % 64 != 0 || k % 64 != 0) {
         return -1;
@@ -847,7 +793,6 @@ inline int SelectSwapABTile(int m, int n, int k, int target) {
     if ((n % 256 == 0) && tiles128 > 2 * target) {
         return kSwap256x64Pair;
     }
-    // KBlockN=32 if that still fits one wave.
     if (CeilDiv(n, 128) * CeilDiv(m, 32) <= target) {
         return kSwap128x32;
     }
@@ -869,9 +814,6 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     return SelectSwapABTile(m, n, k, target);
 }
 
-// ---- Grouped / batch -------------------------------------------------------
-
-// Ids into kBF16Tiles (gemm_tile.cuh), derived from the tile itself.
 enum ContiguousTile : int {
     kContPair256x256 = Bf16TileId(kBF16_256x256_pair_p7),
     kContPair256x128 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -890,24 +832,20 @@ inline int SelectBF16ContiguousCfg(int m, int n, int k, int sm_count) {
         return kContPair256x256;
     }
     if (m >= 128) {
-        // M stays 128 (the 1-CTA MMA requires M == 128); step finer on N
-        // only while the coarser tile underfills the grid.
+        // The 1-CTA MMA keeps M=128; refine N only.
         const int target = sm_count > 0 ? sm_count : GetSmCount();
         auto tiles = [&](int tm, int tn) {
             return CeilDiv(m, tm) * CeilDiv(n, tn);
         };
-        // 2-CTA pair-UMMA first: weight TMA-multicast across the pair. Each
-        // cluster spans 2 SMs, so require clusters * 2 >= target.
+        // Pair-UMMA weight multicast spans two SMs per cluster.
         const int clusters = CeilDiv(m, 256) * CeilDiv(n, 256);
         if (m % 256 == 0 && n % 256 == 0 && k % 64 == 0 &&
             clusters * 2 >= target) {
-            // 256x128 frees a deeper pipeline; it pays only when 256x256 is
-            // lightly oversubscribed (<= ~2 waves).
+            // Tuned 256x128 cluster-count cap: 2 * target.
             const bool square_like = (n % 128 == 0) && (clusters <= 2 * target);
             return square_like ? kContPair256x128 : kContPair256x256;
         }
-        // 128x64 only on a <= 1-wave fit: halving N doubles the M*K panel
-        // reloads (costly on DRAM-bound mid-M).
+        // Halving N doubles A-panel reloads; keep 128x64 within one wave.
         if (tiles(128, 256) < target && (n % 128 == 0)) {
             if (tiles(128, 64) <= target && (n % 64 == 0)) {
                 return kContM128x64;
@@ -919,7 +857,6 @@ inline int SelectBF16ContiguousCfg(int m, int n, int k, int sm_count) {
     return kContSwap128x64;
 }
 
-// Ids into kBF16Tiles (gemm_tile.cuh), derived from the tile itself.
 enum MaskedTile : int {
     kMaskM128x256 = Bf16TileId(kBF16_128x256_ovlp16),
     kMaskSwap128x64 = Bf16TileId(kBF16_128x64_swap),
@@ -932,8 +869,7 @@ static_assert(kMaskPair256x128 >= 0 &&
                   kMaskPair256x128 < static_cast<int>(kBF16Tiles.size()),
               "BF16 masked tile id outside kBF16Tiles");
 
-// Masked pads every expert to max_m_per_expert, so the grid scales with
-// num_experts * ceil(max_m / tm) * ceil(n / tn).
+// mm is padded rows per expert.
 inline int SelectBF16MaskedCfg(int num_experts, int mm, int n, int k,
                                int sm_count) {
     if (mm >= 4096) {
@@ -950,8 +886,7 @@ inline int SelectBF16MaskedCfg(int num_experts, int mm, int n, int k,
             const bool square_like = (n % 128 == 0) && (clusters <= 2 * target);
             return square_like ? kMaskPair256x128 : kMaskPair256x256;
         }
-        // Keep 128x256 (best B-reuse) unless it underfills the grid; a
-        // blanket 128x128 preference regresses oversubscribed mid-M.
+        // Keep wide N for reuse unless the grid underfills.
         if (tiles(128, 256) < target && (n % 128 == 0)) {
             if (tiles(128, 64) <= target && (n % 64 == 0)) {
                 return kMaskM128x64;
@@ -963,7 +898,6 @@ inline int SelectBF16MaskedCfg(int num_experts, int mm, int n, int k,
     return kMaskSwap128x64;
 }
 
-// Ids into kBF16Tiles (gemm_tile.cuh), derived from the tile itself.
 enum BatchTile : int {
     kBatchPair256x256 = Bf16TileId(kBF16_256x256_pair),
     kBatchM128x256 = Bf16TileId(kBF16_128x256_ovlp16),
@@ -973,7 +907,7 @@ static_assert(kBatchSwap128x64 >= 0 &&
                   kBatchSwap128x64 < static_cast<int>(kBF16Tiles.size()),
               "BF16 batch tile id outside kBF16Tiles");
 
-// Pure alignment ladder (no runtime SM reasoning); m is one item's rows.
+// m is one batch item's row count.
 inline int SelectBF16BatchCfg(int m, int n, int k) {
     if (m % 256 == 0 && n % 256 == 0) {
         return kBatchPair256x256;
@@ -987,7 +921,6 @@ inline int SelectBF16BatchCfg(int m, int n, int k) {
     return -1;
 }
 
-// BF16 picks from the rule ladder above, one table per mode.
 inline int PickBf16Tile(KernelMode mode, const GemmShape& shape) {
     switch (mode) {
         case KernelMode::Dense:

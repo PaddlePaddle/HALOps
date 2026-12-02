@@ -57,11 +57,8 @@ struct TileScheduler {
     static constexpr int kExpertClusterRows =
         kExpertTileSize * kExpertClusterTiles;
 
-    // Preamble specializations: the constructor runs in every warp and is
-    // pure per-CTA preamble. Without swizzle only the compact path is
-    // reachable (S > 1 implies UseTileSwizzle).
+    // Without swizzle, S=1 and only the compact path is reachable.
     static constexpr bool kAlwaysCompact = !UseTileSwizzle;
-    // cluster == CTA: use gridDim/blockIdx directly.
     static constexpr bool kIsSingleCtaCluster =
         (KernelTraits::KNumCTA == 1) && (cute::size(ClusterShape_MNK{}) == 1);
 
@@ -76,14 +73,12 @@ struct TileScheduler {
         int expert_ctm;    // per-expert cluster-tiles in M
         int expert_ctn;    // per-expert cluster-tiles in N
         int total_tiles;   // num_logical_experts * tiles_per_expert
-        // Host-precomputed fast divmod (avoid runtime division).
         cutlass::FastDivmod divmod_tiles;   // ÷ tiles_per_expert
         cutlass::FastDivmod divmod_ss;      // ÷ S*S
         cutlass::FastDivmod divmod_blocks;  // ÷ blocks_fast
         cutlass::FastDivmod divmod_s;       // ÷ S
 
-        // Compact scheduling flag; the rest of the state is derived on device.
-        bool use_compact_sched;  // true for Masked with the linear path (S=1)
+        bool use_compact_sched;
         int batch_own_tiles;
         cutlass::FastDivmod divmod_batch_period;
         cutlass::FastDivmod divmod_slow_tiles;
@@ -91,21 +86,14 @@ struct TileScheduler {
         int batch_valid_tiles;
         float batch_per_tile;
 
-        // Linear-path traversal orientation (Naive only; see
-        // to_underlying_arguments).
-        //   false → N-fast (tile_id ÷ expert_ctn): consecutive tiles sweep N.
-        //   true  → M-fast (tile_id ÷ expert_ctm): consecutive tiles sweep M.
+        // M-fast override for linear, non-SwapAB dense tiles.
         bool traverse_m_fast;
 
         // Contiguous-range tile assignment instead of strided (Batch SwapAB).
         bool chunked_assign;
 
-        // Tail-only stream-K (streamk_rem == 0 disables). Over C clusters and
-        // W tiles, the first (W/C)*C tiles stay data-parallel; each remaining
-        // tile is split into streamk_splits K-chunks, so the makespan drops
-        // from ceil(W/C) to W/C + 1/splits and only the tail needs fp32
-        // partials. Work-id space: [0, tail_base) whole tiles, then
-        // (tail tile, K-chunk) pairs.
+        // Work IDs: [0, tail_base) whole tiles, then (tail tile, K-chunk).
+        // streamk_rem == 0 disables splitting.
         int streamk_tail_base;
         int streamk_rem;
         int streamk_splits;
@@ -173,10 +161,8 @@ struct TileScheduler {
         int tiles_per_expert = blocks_m * blocks_n * S * S;
         int total_tiles = num_logical_experts * tiles_per_expert;
 
-        // The operand indexed by the fast dimension stays L2-resident, so
-        // keep the smaller one: N-fast for N <= M, M-fast for M < N. Naive
-        // non-SwapAB picks M-fast when m < n (N-fast re-reads a large B every
-        // wave). HALOPS_TRAVERSE_MFAST=0 forces N-fast.
+        // Prefer the smaller operand in L2; HALOPS_TRAVERSE_MFAST=0 forces
+        // N-fast.
         bool traverse_m_fast = false;
         if constexpr (KernelTraits::KernelType == KernelMode::Dense &&
                       !SwapAB) {
@@ -198,24 +184,18 @@ struct TileScheduler {
         cutlass::FastDivmod divmod_blocks(divmod_blocks_divisor);
         cutlass::FastDivmod divmod_s(S);
 
-        // Tail-only stream-K (see Params). splits must divide k_tiles.
         int streamk_tail_base = total_tiles;
         int streamk_rem = 0;
         int streamk_splits = 1;
-        // KSupportsStreamK limits this to BF16 dense without bias/alpha or
-        // SwapAB.
         if constexpr (KernelTraits::KSupportsStreamK) {
-            // Default on; rejected shapes keep streamk_rem == 0 (no
-            // workspace, no reduce launch). HALOPS_STREAMK=0 forces off.
+            // HALOPS_STREAMK=0 disables stream-K.
             static const bool streamk_enabled = [] {
                 const char* e = std::getenv("HALOPS_STREAMK");
                 return e == nullptr || e[0] != '0';
             }();
             const int C = num_clusters;
-            // Underfill extension: total_tiles > 0 also admits whole == 0
-            // (thin M), where every tile is split to occupy more SMs. p_cap
-            // keeps near-full grids at p = 1 and bounds the workspace at C
-            // slots. HALOPS_STREAMK_FILL=0 restores the tail-only gate.
+            // Split underfilled grids too; HALOPS_STREAMK_FILL=0 keeps
+            // tail-only splitting.
             static const bool streamk_fill = [] {
                 const char* e = std::getenv("HALOPS_STREAMK_FILL");
                 return e == nullptr || e[0] != '0';
@@ -225,14 +205,11 @@ struct TileScheduler {
             if (streamk_enabled && S == 1 && C > 0 && k_tiles > 0 && size_ok) {
                 const int whole = total_tiles / C;
                 const int rem = total_tiles - whole * C;
-                // Split only when the remainder idles >= 5% of SM-time
-                // (break-even for the partial-tile reduction).
+                // Tuned break-even: >=5% idle SM-time.
                 const bool worth_it =
                     rem > 0 && (C - rem) * 20 >= (whole + 1) * C;
                 if (worth_it) {
-                    // Largest p <= min(C / rem, 8) dividing k_tiles; the
-                    // overhead is fixed, not per split. HALOPS_STREAMK_P
-                    // overrides the cap.
+                    // Tuned split cap: 8; HALOPS_STREAMK_P overrides.
                     int p_cap = C / rem < 8 ? C / rem : 8;
                     static const int p_forced = [] {
                         const char* e = std::getenv("HALOPS_STREAMK_P");
@@ -249,8 +226,7 @@ struct TileScheduler {
                         }
                     }
                     if (p >= 2 && (whole > 0 || p >= 4)) {
-                        // With whole == 0 only p >= 4 repays the fp32
-                        // workspace round-trip and reduce launch.
+                        // Tuned underfill minimum: 4 splits.
 
                         streamk_tail_base = whole * C;
                         streamk_rem = rem;
@@ -261,8 +237,6 @@ struct TileScheduler {
             }
         }
 
-        // Compact scheduling for Masked/Contiguous with S=1; all state is
-        // computed on device (no D2H copy, no host masked_m access).
         bool use_compact_sched = false;
         if (S == 1) {
             use_compact_sched = true;
@@ -294,11 +268,8 @@ struct TileScheduler {
                                              kExpertClusterRows)
                     : 0.f;
 
-        // Chunked assignment (Batch SwapAB): SwapAB numbering keeps one
-        // item's N segments consecutive, but the persistent stride spreads
-        // them across CTAs, so the shared activation's L2 reuse becomes a
-        // race. Give CTA i the range [i*chunk, (i+1)*chunk). Only when
-        // expert_ctm > 1. HALOPS_BATCH_CHUNK=0 restores the stride.
+        // Keep each batch item's segments together for activation reuse.
+        // HALOPS_BATCH_CHUNK=0 restores strided assignment.
         bool chunked_assign = false;
         if constexpr (KernelTraits::KernelType == KernelMode::Batch && SwapAB &&
                       KernelTraits::KIsBF16) {
@@ -348,8 +319,6 @@ struct TileScheduler {
 
     uint32_t cluster_num_;      // stride = number of clusters
     uint32_t current_tile_id_;  // current position in global tile space
-    // Chunked assignment: step 1, range ends at tile_end_; otherwise step is
-    // cluster_num_ and the range ends at the total tile count.
     uint32_t advance_step_;
     uint32_t tile_end_;
 
@@ -377,12 +346,10 @@ struct TileScheduler {
     bool traverse_m_fast_;
     bool chunked_assign_;
 
-    // Tail-only stream-K state (see Params). streamk_rem_ == 0 disables.
     uint32_t streamk_tail_base_;
     uint32_t streamk_rem_;
     uint32_t streamk_splits_;
     uint32_t k_tiles_;
-    // Set per work item by find_next_valid_tile().
     uint32_t k_begin_;
     uint32_t k_end_;
     int partial_slot_;  // -1 writes straight to D, else an fp32 ws slot
@@ -474,7 +441,6 @@ struct TileScheduler {
           streamk_rem_(params.streamk_rem),
           streamk_splits_(params.streamk_splits),
           k_tiles_(params.k_tiles) {
-        // Only the non-compact bounds check reads these.
         if constexpr (!kAlwaysCompact) {
             tile_num_m_ = ceil_div(params.m, size<0>(TileShape{}));
             tile_num_n_ = ceil_div(params.n, size<1>(TileShape{}));
@@ -482,10 +448,8 @@ struct TileScheduler {
 
         int cluster_idx;
         if constexpr (kIsSingleCtaCluster) {
-            // cluster == CTA: use gridDim/blockIdx directly.
             cluster_num_ = gridDim.x * gridDim.y;
             cluster_idx = blockIdx.x * gridDim.y + blockIdx.y;
-            // Single-CTA cluster: block_rank 0, flat coord (0,0,0).
             cluster_m_tiles_ = kClusterMTiles;
             cluster_n_tiles_ = kClusterNTiles;
             cta_m_offset_ = 0;
@@ -526,8 +490,7 @@ struct TileScheduler {
                 total_valid_tiles_ = total_tiles_;
                 cached_expert_ = 0;
                 cached_expert_start_ = 0;
-                // Single expert: the cache fast path must always hit (the
-                // slow path dereferences masked_m, which is nullptr here).
+                // Force a cache hit: the slow path would read null masked_m.
                 cached_expert_end_ = 0xFFFFFFFFu;
             } else {
                 total_valid_tiles_ = 0;
@@ -545,17 +508,14 @@ struct TileScheduler {
             cached_expert_end_ = 0;
         }
 
-        // Defaults for the non-compact path (stream-K is compact/Naive-only).
         k_begin_ = 0;
         k_end_ = k_tiles_;
         partial_slot_ = -1;
 
         current_tile_id_ = cluster_idx;
         advance_step_ = cluster_num_;
-        // Strided default; stream-K tail ids lie inside total_valid_tiles_.
         tile_end_ = total_valid_tiles_;
         if (chunked_assign_) {
-            // Range [cluster_idx*chunk, +chunk), clamped to the tile count.
             uint32_t chunk =
                 (total_valid_tiles_ + cluster_num_ - 1) / cluster_num_;
             uint32_t base = cluster_idx * chunk;
@@ -584,7 +544,6 @@ struct TileScheduler {
     // K-tile range of this work item; producer and consumer must agree.
     CUTLASS_DEVICE uint32_t k_begin() const { return k_begin_; }
     CUTLASS_DEVICE uint32_t k_end() const { return k_end_; }
-    // >= 0 when this item computed only a K-slice and deposits an fp32 partial.
     CUTLASS_DEVICE int partial_slot() const { return partial_slot_; }
 
     CUTLASS_DEVICE void advance() {
@@ -656,8 +615,8 @@ struct TileScheduler {
             cluster_m = local_cluster_m;
             cluster_n = expert_first_cluster_tile(expert) + local_cluster_n;
         } else if (traverse_m_fast_) {
-            // M-fast: divisor was expert_ctm_, so r indexes M and q indexes N.
-            cluster_m = expert_first_cluster_tile(expert) + static_cast<uint32_t>(r);
+            cluster_m =
+                expert_first_cluster_tile(expert) + static_cast<uint32_t>(r);
             cluster_n = static_cast<uint32_t>(q);
         } else {
             uint32_t local_cluster_m = q;
@@ -730,10 +689,7 @@ struct TileScheduler {
     // Scan forward from current_tile_id_ to find the next valid tile,
     // caching its coordinates in m_idx_/n_idx_/expert_idx_/is_valid_.
     CUTLASS_DEVICE void find_next_valid_tile() {
-        // Quantized dense fast path: every tile is valid, so a plain divmod
-        // resolves it without the compact scan. Guarded to !KIsBF16 (BF16
-        // needs the stream-K fold and M-fast path) and !traverse_m_fast_
-        // (the divmod below assumes N-fast).
+        // This fast path excludes stream-K folding and M-fast traversal.
         if constexpr (KDenseW8A8MXFP8 && !UseTileSwizzle &&
                       !KernelTraits::KIsBF16) {
             if (!traverse_m_fast_) {
@@ -757,15 +713,9 @@ struct TileScheduler {
             }
         }
         if (kAlwaysCompact || use_compact_sched_) {
-            // The tile space only holds valid cluster-tiles, so jump straight
-            // to the current one; a per-CTA check covers the last expert row
-            // whose CTAs run past masked_m. Chunked assignment ends at
-            // tile_end_.
+            // Valid cluster tiles may still contain rows beyond masked_m.
             while (current_tile_id_ < tile_end_) {
                 uint32_t cluster_m, cluster_n, expert;
-                // Stream-K: ids past streamk_tail_base_ are (tail tile,
-                // K-chunk) pairs; resolve base tile, K range and slot once so
-                // all roles agree.
                 uint32_t base_tile_id = current_tile_id_;
                 k_begin_ = 0;
                 k_end_ = k_tiles_;

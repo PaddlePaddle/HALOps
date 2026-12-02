@@ -48,9 +48,6 @@ def run_fi_dense_gemm(inp: dict):
     mode = inp.get("mode", "w8a8-mxfp8")
     backend = _fi_backend(inp)
     if mode == "bf16":
-        # flashinfer's CUTLASS bf16 kernel is not sm100-tuned (~18% roofline);
-        # its documented default backend "cudnn" is ~2x faster on large shapes.
-        # Keep it overridable via inp["backend"] for per-shape experiments.
         return flashinfer.mm_bf16(
             inp["x"],
             inp["w"].T,
@@ -86,13 +83,7 @@ def run_fi_dense_gemm(inp: dict):
 
 
 def run_fi_batch_gemm(inp: dict):
-    """Run FlashInfer batched BF16 GEMM (bmm_bf16).
-
-    This is FlashInfer's counterpart to torch.bmm for the per-token / per-expert
-    batched shapes. Like the dense bf16 path, its default "cudnn" backend is the
-    fast one; the CUTLASS one is offered separately so the gap between
-    FlashInfer's own kernels and its cuDNN fallback stays visible.
-    """
+    """Run FlashInfer batched BF16 GEMM."""
     _check()
     import flashinfer
 

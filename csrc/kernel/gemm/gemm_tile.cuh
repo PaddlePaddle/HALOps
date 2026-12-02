@@ -27,26 +27,8 @@ namespace halops {
 inline constexpr int kSwapEpiChunk = 2 * kMatRows;
 inline constexpr int kSfbRowShiftAlign = 64;
 
-// Dense GEMM tile parameters.
-//
-//   BM, BN, BK    KBlockM/N/K; for SwapAB, BM is the weight's M and BN the
-//                 activation extent.
-//   PST, EST      prologue (mainloop) / epilogue pipeline depth.
-//   CM, CN        cluster shape; IsPairUmma = CM*CN > 1.
-//   OVLP          KTmemOverlapCols.
-//   REG           KNumRegsEpilogue; 160 is the Reg160 occupancy variant.
-//   SWZ           UseTileSwizzle.
-//   FENCE         SkipTmemFence.
-//   SWAP, FP4     SwapAB, KIsFP4.
-//   SFVS          KSfVecSize: 16 = NVFP4, 32 = MXFP4.
-//   ALPHA, BIAS   HasAlpha, AddBias.
-//   MODE          KernelType.
-//   OP            KEpiOp (epilogue op).
-//   EWGO          KEpilogueWarpGroupsOverride; 0 = auto (SwapAB ? 1 : 2).
-//   NTAIL         KForceEpiNPredicate (predicated store on power-of-2 N).
-//   BF16          KIsBF16 (native BF16 GEMM, no scale factors).
-//   ATOM          CTAs per MMA atom: 0 = auto (CM*CN > 1 ? 2 : 1), 1 = 1SM,
-//                 2 = 2x1SM.
+// SwapAB: BM tiles weights, BN activations.
+// SFVS: 16 = NVFP4, 32 = MXFP4.
 template <int BM, int BN, int BK, int PST, int EST, int CM = 1, int CN = 1,
           int OVLP = 0, int REG = 208, bool SWZ = false, bool FENCE = false,
           bool SWAP = false, bool FP4 = false, int SFVS = 16,
@@ -72,7 +54,7 @@ struct GemmTile : GemmKernelConfig {
     static constexpr bool HasAlpha = ALPHA;
     static constexpr bool AddBias = BIAS;
     static constexpr KernelMode KernelType = MODE;
-    // CTAs per MMA atom (0 = legacy: any cluster > 1 implies pair-UMMA).
+    // ATOM=0 selects 2 CTAs for a multi-CTA cluster, otherwise 1.
     static constexpr int KAtomCtas = ATOM == 0 ? ((CM * CN) > 1 ? 2 : 1) : ATOM;
     static constexpr bool IsPairUmma = KAtomCtas == 2;
     static constexpr int KEpilogueWarpGroupsOverride = EWGO;
@@ -98,12 +80,12 @@ struct TileSpec {
     bool bias = false;        // AddBias
 
     // Dispatch policy, not kernel parameters.
-    bool dense_only = false;   // only tuned/allowed for the dense launcher
-    bool batch = false;        // a dense_only tile also tuned for batch
-    bool searchable = true;    // may the cost model pick it?
+    bool dense_only = false;  // only tuned/allowed for the dense launcher
+    bool batch = false;       // a dense_only tile also tuned for batch
+    bool searchable = true;   // may the cost model pick it?
     int quant_stages = 0;
-    int epi_warp_groups = 0;   // KEpilogueWarpGroupsOverride; 0 = auto
-    bool force_ntail = false;  // KForceEpiNPredicate (predicated N-tail store)
+    int epi_warp_groups = 0;   // 0 = auto
+    bool force_ntail = false;  // Predicate stores even for power-of-2 N tiles.
 
     constexpr bool pair() const { return cluster_m * cluster_n > 1; }
     // Activation-tile rows/cols; SwapAB swaps the two MMA dimensions.
@@ -193,8 +175,7 @@ struct MmaTraits<MmaKind::BF16> {
     using OperandA = Operand;
     using OperandB = Operand;
     using Output = cutlass::bfloat16_t;
-    // Placeholder only: BF16 has no scale factors and never dereferences
-    // the SF pointer.
+    // Unused placeholder: BF16 has no scale factors.
     using Scale = cutlass::float_ue8m0_t;
     static constexpr bool kFp4 = false;
     static constexpr int kSfVecSize = 16;
@@ -209,8 +190,7 @@ using MakeTile =
              S.cluster_m, S.cluster_n, S.tmem_overlap, S.epi_regs, S.swizzle,
              S.skip_fence, S.swap_ab, MmaTraits<Kind>::kFp4,
              MmaTraits<Kind>::kSfVecSize, MmaTraits<Kind>::kHasAlpha, S.bias,
-             Mode, Op, S.epi_warp_groups, S.force_ntail,
-             Kind == MmaKind::BF16>;
+             Mode, Op, S.epi_warp_groups, S.force_ntail, Kind == MmaKind::BF16>;
 
 // Fp8
 constexpr TileSpec kFp8_128x256 = {.block_m = 128,
@@ -474,17 +454,7 @@ struct CandidateTiles<MmaKind::MXFP8FP4> {
     static constexpr const auto& tiles = kW4a8Tiles;
 };
 
-// ===========================================================================
-// BF16 tiles — no block-scale, no alpha. KBlockK=64 gives the same per-stage
-// A/B smem as FP8@KBlockK=128 and there is no SFA/SFB smem, so stage counts
-// can mirror the FP8 configs. epi_warp_groups=1 marks the 1-epilogue-warp-
-// group layouts (narrow tiles, 2SM "2x2" TMEM layout); force_ntail marks the
-// predicated N-tail store (N only has to divide 64, or 32 for non-power-of-2
-// widths). dense_only stays false on every BF16 tile: the mode selectors in
-// gemm_dispatch.cuh pick the tile, so the flag is never consulted.
-//
-// One tile table serves all four modes; ids are derived from it below.
-// ---------------------------------------------------------------------------
+// BF16 KBlockK=64 matches FP8 KBlockK=128 A/B SMEM per stage.
 constexpr TileSpec kBF16_256x256_pair = {.block_m = 256,
                                          .block_n = 256,
                                          .block_k = 64,
@@ -597,7 +567,6 @@ constexpr TileSpec kBF16_128x64x128_swap = {.block_m = 128,
                                             .main_stages = 4,
                                             .swap_ab = true};
 
-// Grouped/batch tiles: deeper / TMEM-overlapped variants of the dense shapes.
 constexpr TileSpec kBF16_128x256_ovlp16 = {.block_m = 128,
                                            .block_n = 256,
                                            .block_k = 64,
@@ -611,10 +580,6 @@ constexpr TileSpec kBF16_128x64_ovlp16 = {.block_m = 128,
                                           .main_stages = 8,
                                           .tmem_overlap = 16};
 
-// Every BF16 launch draws from this one table; the per-mode ids in
-// gemm_dispatch.cuh index it directly, so a tile several modes share appears
-// once. Order is free apart from keeping the dense block first, which is what
-// the historical id order was.
 inline constexpr std::array<TileSpec, 28> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
@@ -628,15 +593,10 @@ inline constexpr std::array<TileSpec, 28> kBF16Tiles = {
     kBF16_64x64_1wg_p14,   kBF16_64x32_1wg,
     kBF16_64x32_1wg_p18,   kBF16_128x64_swap,
     kBF16_128x32_swap,     kBF16_256x64_swap_pair,
-    kBF16_128x64x128_swap,
-    // Grouped/batch: deeper or TMEM-overlapped variants of the dense shapes.
-    kBF16_128x256_ovlp16,  kBF16_128x128_p6,
-    kBF16_128x64_ovlp16,
+    kBF16_128x64x128_swap, kBF16_128x256_ovlp16,
+    kBF16_128x128_p6,      kBF16_128x64_ovlp16,
 };
 
-// Index of a tile in kBF16Tiles. The per-mode ids in gemm_dispatch.cuh are
-// derived from it, so an id cannot point at the wrong tile and a tile missing
-// from the table fails to compile.
 consteval int Bf16TileId(const TileSpec& t) {
     for (std::size_t i = 0; i < kBF16Tiles.size(); ++i) {
         if (kBF16Tiles[i] == t) {
@@ -650,11 +610,6 @@ template <>
 struct CandidateTiles<MmaKind::BF16> {
     static constexpr const auto& tiles = kBF16Tiles;
 };
-// ---------------------------------------------------------------------------
-// Field-lock asserts: guard the designated-initializer tables above against
-// drift. These tables replaced hand-written GemmTile structs; the locks pin
-// every kernel-facing constant a table entry must produce.
-// ---------------------------------------------------------------------------
 template <MmaKind Kind, KernelMode Mode, TileSpec S, int BM, int BN, int BK,
           int ST, int CM = 1, int CN = 1, int OVLP = 0, int EWGO = 0,
           bool SWAP = false, bool NTAIL = false>

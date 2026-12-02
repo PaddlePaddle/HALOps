@@ -69,8 +69,6 @@ def make_dense_inputs(x_bf16: torch.Tensor, w_bf16: torch.Tensor, mode: str) -> 
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x_bf16.device)
 
     if mode == "bf16":
-        # Native BF16: no quantization / scale factors. bf16_gemm_nt computes
-        # a @ b.T, so pass w_bf16 [N, K] directly as b.
         return {
             "a": x_bf16,
             "b": w_bf16,
@@ -123,8 +121,6 @@ def make_grouped_masked_inputs(
     masked_m = masked_m.to(device=dev, dtype=torch.int32)
 
     if mode == "bf16":
-        # Native BF16: 3D masked layout, no quantization / scale factors.
-        # m_grouped_bf16_gemm_nt_masked computes a @ b.T per group.
         out = torch.empty(num_groups, max_m, n, dtype=torch.bfloat16, device=dev)
         return {
             "a": a_bf16,
@@ -218,9 +214,6 @@ def make_grouped_contiguous_inputs(
     m_indices = m_indices.to(device=dev, dtype=torch.int32)
 
     if mode == "bf16":
-        # Native BF16: 2D contiguous layout, no quantization / scale factors.
-        # m_grouped_bf16_gemm_nt_contiguous computes a @ b.T with per-row expert
-        # routing given by m_indices.
         out = torch.empty(m, n, dtype=torch.bfloat16, device=dev)
         return {
             "a": x_bf16,

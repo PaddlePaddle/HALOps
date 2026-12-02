@@ -18,13 +18,7 @@
 
 #include <cstdint>
 
-// Reduction pass for tail-only stream-K (see tile_scheduler.cuh).
-//
-// The first `tail_base` cluster-tiles are written straight to D; the remaining
-// `rem` tiles are split into `splits` K-chunks, each depositing an fp32 partial
-// to partial[((t * splits + s) * num_cta + v)][cta_m][block_n]. This kernel
-// sums the per-tile partials into D. Cost scales with rem*splits only; a shared
-// buffer with atomicAdd serializes on the address.
+// FP32 partials: [tail tile][split][CTA][CtaM][BlockN].
 template <typename TypeD, int CtaM, int BlockN, int NumCta>
 __global__ void stream_k_reduce_kernel(TypeD* __restrict__ ptr_d,
                                        float const* __restrict__ ptr_partial,
@@ -36,9 +30,7 @@ __global__ void stream_k_reduce_kernel(TypeD* __restrict__ ptr_d,
         return;
     }
 
-    // Unflatten: [t][v][cta_m][block_n], 4 columns per thread (scalar stores
-    // are issue-bound). Slots are CtaM*BlockN floats, so float4 loads and the
-    // 4x TypeD store stay aligned.
+    // Unflatten [tail tile][CTA][row][column / 4] for aligned vector accesses.
     constexpr int kVec = 4;
     constexpr int kColVecs = BlockN / kVec;
     const int col = static_cast<int>(idx % kColVecs) * kVec;

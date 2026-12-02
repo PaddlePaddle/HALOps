@@ -76,7 +76,7 @@ def ref_gemm_w4a4(x_fp4_float, w_fp4_float):
 
 
 def ref_gemm_bf16(x, w):
-    """Reference BF16 GEMM: fp32 matmul of x (m, k) and w (n, k), rounded to bf16."""
+    """FP32 matmul rounded to BF16."""
     return torch.matmul(x.to(torch.float32), w.to(torch.float32).T).to(torch.bfloat16)
 
 
@@ -435,22 +435,15 @@ def test_gemm_mxfp4_bad_scale_shape():
         dense_gemm(x, w, sfa, sfb, out, None, None, -1, "w4a4-mxfp4")
 
 
-# =====================================================================
-# BF16 tests
-# =====================================================================
-
-
 @pytest.mark.parametrize(
     "m, n, k",
     [
         pytest.param(4096, 256, 256, id="large_m-4096x256x256"),
-        # 1600 % 128 == 64: the 256x128 predicated N-tail tile, at every M rung.
         pytest.param(1024, 1600, 4096, id="ntail-1024x1600x4096"),
         pytest.param(2048, 1600, 4096, id="ntail-2048x1600x4096"),
         pytest.param(4096, 1600, 4096, id="ntail-4096x1600x4096"),
         pytest.param(8192, 1600, 4096, id="ntail-8192x1600x4096"),
         pytest.param(16384, 1600, 4096, id="ntail-16384x1600x4096"),
-        # The 256-wide family underfills a wave, so large M steps down to 64xN.
         pytest.param(4096, 128, 4096, id="large_m_n128-4096x128x4096"),
         pytest.param(8192, 128, 4096, id="large_m_n128-8192x128x4096"),
         pytest.param(128, 256, 256, id="mid_m-128x256x256"),

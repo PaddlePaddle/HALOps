@@ -13,26 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-Batch GEMM benchmark scenario for BF16 on SM100.
-
-Mirrors dense_gemm.py's structure. Shapes are [B, M, N, K] where B is the
-batch (expert) count, and each batch item computes output[b] = input[b] @
-weight[b]^T, i.e. [M, K] @ [K, N] -> [M, N].
-
-The batch count B maps to GemmRowResult.num_experts so the existing output
-infrastructure (header, table, CSV) renders it without modification.
-
-Backends:
-  halops     -- our native BF16 batch GEMM (batch_gemm.cu, 3-tier dispatch)
-  fi         -- flashinfer.bmm_bf16, cuDNN backend (same default as the dense
-                bf16 path)
-  fi_cutlass -- flashinfer.bmm_bf16, CUTLASS backend, so flashinfer's own
-                kernels and its cuDNN fallback can be told apart
-  bmm        -- torch.bmm (cuBLAS batch GEMM), the reference the model
-                currently uses in production via aten::bmm
-
-deep_gemm has no batched BF16 entry point (dense/grouped only), so unlike the
-dense scenario there is no deepgemm row here.
+BF16 batch GEMM benchmark. Shapes: [B, M, N, K].
+Reports use num_experts=B and per-item m=M.
 """
 
 from __future__ import annotations
@@ -118,11 +100,7 @@ def adapt_bmm(inp: BatchGemmInput) -> dict:
 
 
 def adapt_fi(inp: BatchGemmInput, backend: str = "cudnn") -> dict:
-    """Inputs for flashinfer.bmm_bf16.
-
-    It wants B as (b, k, n) column-major, which is exactly our (b, n, k) weight
-    transposed -- no copy, just strides on the tensor we already have.
-    """
+    """Transpose weights [B, N, K] to a [B, K, N] view for FlashInfer."""
     return {
         "x": inp.x,
         "bt": inp.w.transpose(-2, -1),
@@ -231,7 +209,6 @@ def _refcheck_entry(
         inp["out"].zero_()
         run_fn(inp)
         torch.cuda.synchronize()
-        # Every backend writes the [B, M, N] layout.
         out = inp["out"]
         diff = (out.float() - ref_out.float()).abs()
         tol = refcheck_atol + refcheck_rtol * ref_out.float().abs()
@@ -301,15 +278,16 @@ def run_scenario(cfg: dict) -> None:
                 print(f"[{status}] {name} b={b},m={m},n={n},k={k}")
                 continue
 
+            # FLOPs use total B*M; bandwidth and reports use B and per-item M.
             metrics = compute_gemm_metrics(
                 timing,
-                b * m,  # total M for FLOPs calculation
+                b * m,
                 n,
                 k,
                 dtype_bytes=dtype_bytes,
                 baseline_us=baseline_us,
                 gpu_type=cfg.get("gpu_type", "b200"),
-                num_experts=b,  # each expert loads [n, k] once
+                num_experts=b,
             )
             if name == "halops":
                 baseline_us = metrics.median_us
@@ -319,7 +297,7 @@ def run_scenario(cfg: dict) -> None:
             row = GemmRowResult(
                 scenario="batch_gemm",
                 backend=name,
-                m=m,  # per-batch-item M (total = b*m shown via num_experts)
+                m=m,
                 n=n,
                 k=k,
                 mode=mode,

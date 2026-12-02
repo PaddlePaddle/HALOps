@@ -184,15 +184,7 @@ def ref_group_masked_gemm_w4a4(
 
 
 def ref_group_masked_gemm_bf16(x, w, masked_m, max_m_per_expert, num_experts):
-    """
-    Reference implementation of BF16 grouped masked GEMM.
-    Each expert's valid rows get an fp32 matmul rounded to bf16; masked rows stay 0.
-
-    Parameters:
-      x: (M_total, K), bfloat16
-      w: (num_experts, N, K), bfloat16
-      masked_m: (num_experts,), int
-    """
+    """Per-expert FP32 matmul rounded to BF16; masked rows stay zero."""
     ref_out = torch.zeros([x.shape[0], w.shape[1]], dtype=torch.bfloat16)
     for expert_id in range(num_experts):
         start = expert_id * max_m_per_expert
@@ -695,11 +687,6 @@ def test_group_masked_w4a8_mxfp4(max_m_per_expert, num_experts, n, k, full_x, ma
     assert_close_per_expert(
         output, ref_out, inp.masked_m, inp.max_m_per_expert, W4A4_TOL
     )
-
-
-# =====================================================================
-# BF16 accuracy tests
-# =====================================================================
 
 
 @pytest.mark.parametrize(

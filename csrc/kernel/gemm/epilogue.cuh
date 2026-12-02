@@ -52,7 +52,6 @@ class CollectiveEpilogue {
     using CopyOpT2R = typename KernelTraits::CopyOpT2R;
     using CopyOpT2R_Sub = typename KernelTraits::CopyOpT2R_Sub;
     using OverlapComputeTile = typename KernelTraits::OverlapComputeTile;
-    // One epilogue compute tile spans the whole per-CTA M.
     static_assert(cute::size<0>(EpilogueTile{}) ==
                   cute::size<0>(EpiComputeTile{}));
     // Bias uses plain TMA (no 2SM multicast); each CTA loads its own copy.
@@ -95,7 +94,6 @@ class CollectiveEpilogue {
         int rows_per_batch = 0;
         SituCoef situ{};
         int64_t gate_ld = 0;
-        // Batch D layout: false = [M, B * N] (default), true = [B, M, N].
         bool batch_out_bmn = false;
         // Stream-K fp32 partial workspace: [slot][CtaShape_M][KBlockN]; null
         // when stream-K is off.
@@ -139,8 +137,6 @@ class CollectiveEpilogue {
         const bool batch = KernelTraits::KernelType == KernelMode::Batch;
         const int64_t q_n = n / KAccColsPerOut;
         const int64_t rows = batch ? args.rows_per_batch : m;
-        // Batch rows are B * N apart in the default layout, N when the caller
-        // asked for [B, M, N].
         const int64_t d_ld =
             batch ? (args.batch_out_bmn ? q_n : num_experts * q_n) : q_n;
         cute::TmaDescriptor d_desc{};
@@ -275,9 +271,8 @@ class CollectiveEpilogue {
             return 0;
         }
     }
-    // Shift from the stacked-row D pointer to the tile's D. The default Batch
-    // layout moves batch b's rows to row 0, columns b * N; [B, M, N] keeps
-    // the stacked row.
+    // Default Batch remaps stacked rows to batch columns;
+    // [B, M, N] needs no shift.
     CUTLASS_DEVICE static int64_t d_shift(
         Params const& p, TileScheduler<KernelTraits> const& scheduler,
         TileRows const& rows) {
@@ -285,7 +280,7 @@ class CollectiveEpilogue {
             const int64_t shift =
                 batch_col0(p, scheduler) - (int64_t)rows.lo * p.d_ld;
             if constexpr (KernelTraits::KIsBF16) {
-                return p.batch_out_bmn ? 0 : shift;  // only BF16 takes it
+                return p.batch_out_bmn ? 0 : shift;
             } else {
                 return shift;
             }
@@ -293,7 +288,6 @@ class CollectiveEpilogue {
             return 0;
         }
     }
-    // Per-expert alpha of the current tile; 1 when the traits carry none.
     CUTLASS_DEVICE static float tile_alpha(
         SharedStorage const& shared_storage,
         TileScheduler<KernelTraits> const& scheduler) {
@@ -750,7 +744,6 @@ class CollectiveEpilogue {
         }
     }
 
-    // KStreamK: tail-only stream-K instantiation (BF16 only).
     template <bool KStreamK = false, class TmemStorage>
     CUTLASS_DEVICE void epilogue(Params const& epilogue_params,
                                  AccumulatorPipeline& acc_pipeline,
@@ -800,13 +793,9 @@ class CollectiveEpilogue {
             constexpr int kN = decltype(cute::size(thr_rd_sub))::value;
             static_assert(decltype(cute::size(tiled_t2r_sub))::value ==
                           cutlass::NumThreadsPerWarpGroup);
-            // The raw unit load assumes N in TMEM columns (32dp, 4x1); BF16
-            // tiles also use the 16dp (64-row CTA) and 2SM "2x2" layouts, so
-            // they load through the partitioned tiled copy instead.
+            // BF16 uses partitioned T2R for 16dp and 2SM 2x2 layouts.
             constexpr bool kPartitionedLoad = KernelTraits::KIsBF16;
-            // BF16 tiles never straddle a batch (the host requires whole
-            // tiles), so they clip against the stacked D; a per-batch bound
-            // keeps the batch range live across the store loop and spills.
+            // BF16 tiles cannot cross batches; clip against whole D.
             constexpr bool kClipWholeD = KernelTraits::KIsBF16;
             cute::Tensor thr_tacc_src_sub =
                 tiled_t2r_sub.get_slice(tx).partition_S(acc_sub_tile);
@@ -845,12 +834,12 @@ class CollectiveEpilogue {
                     shared_storage.tensor_sC(), OverlapComputeTile{}));
             cute::Tensor thr_rC_sub =
                 cute::make_tensor<TypeC>(cute::shape(thr_rd_sub));
-            const TileRows whole_d{
-                0, out_m, 0,
-                out_m % (SwapAB ? KernelTraits::KBlockN
-                                : KernelTraits::KBlockM) ==
-                    0};
-            const auto clip_rows = [&](const TileRows& rows) -> const TileRows& {
+            const TileRows whole_d{0, out_m, 0,
+                                   out_m % (SwapAB ? KernelTraits::KBlockN
+                                                   : KernelTraits::KBlockM) ==
+                                       0};
+            const auto clip_rows =
+                [&](const TileRows& rows) -> const TileRows& {
                 if constexpr (kClipWholeD) {
                     return whole_d;
                 } else {
@@ -858,9 +847,7 @@ class CollectiveEpilogue {
                 }
             };
 
-            // Stream-K partials go to a compact per-CTA [CtaShape_M][KBlockN]
-            // slot, through the D store's thread layout. Built once: building
-            // it per sub-tile spills. Empty when !KStreamK.
+            // Compact per-CTA FP32 partials use D's thread layout.
             constexpr int kPartialM = cute::size<0>(CtaShape_MNK{});
             constexpr int kPartialN = cute::size<1>(CtaShape_MNK{});
             auto partial_store = [&]() {
@@ -875,7 +862,8 @@ class CollectiveEpilogue {
                         tiled_p, thr_p.retile_S(thr_racc_sub),
                         thr_p.partition_D(cute::flat_divide(
                             cute::make_tensor(
-                                cute::make_gmem_ptr(epilogue_params.ptr_partial),
+                                cute::make_gmem_ptr(
+                                    epilogue_params.ptr_partial),
                                 cute::make_layout(
                                     cute::make_shape(cute::Int<kPartialM>{},
                                                      cute::Int<kPartialN>{}),
@@ -898,9 +886,6 @@ class CollectiveEpilogue {
             }
 
             int buf_i = 0;
-            // Quantized D: one UE8M0 scale per kGroup columns, e4m3 data via
-            // the SMEM stage and TMA (direct stores for rows above the box),
-            // then the row's scale word.
             const auto store_quant = [&](const __nv_bfloat162* vals,
                                          const TileRows& rows, int64_t row,
                                          bool row_ok, int64_t bcol0, int col0,
@@ -937,11 +922,10 @@ class CollectiveEpilogue {
                         }
                         continue;
                     }
-                    uint8_t* buf =
-                        stage + buf_i * KernelTraits::KEpiBufBytes;
+                    uint8_t* buf = stage + buf_i * KernelTraits::KEpiBufBytes;
                     *reinterpret_cast<uint4*>(buf + st_off + st_x) = lo;
-                    *reinterpret_cast<uint4*>(buf + st_off +
-                                              (st_x ^ KVec)) = hi;
+                    *reinterpret_cast<uint4*>(buf + st_off + (st_x ^ KVec)) =
+                        hi;
                     cutlass::arch::fence_view_async_shared();
                     if (issuer) {
                         cute::tma_store_wait<0>();
@@ -962,8 +946,8 @@ class CollectiveEpilogue {
                 if (row_ok) {
                     *reinterpret_cast<SfWord*>(
                         epilogue_params.ptr_sfd +
-                        sf_offset(epilogue_params, rows, row,
-                                  bcol0 + col0)) = sf_word;
+                        sf_offset(epilogue_params, rows, row, bcol0 + col0)) =
+                        sf_word;
                 }
             };
 
@@ -1085,9 +1069,7 @@ class CollectiveEpilogue {
                         }
                     } else {
                         const int sub_idx = wg * kUnits + u;
-                        // The last N tile overhangs N (unaligned-SFB pair
-                        // tiles, BF16 N-tails); a sub-tile is all in or all
-                        // out because N is a multiple of the sub-tile width.
+                        // N alignment makes each sub-tile wholly in or out.
                         if constexpr ((KernelTraits::IsSfbUnaligned &&
                                        !SwapAB) ||
                                       KernelTraits::KEpiNeedsNPredicate) {
@@ -1097,17 +1079,16 @@ class CollectiveEpilogue {
                                 return;
                             }
                         }
-                        // Stream-K tail chunk: store the raw fp32
-                        // accumulator; the reduce kernel sums and casts.
+                        // FP32 partials are summed before casting.
                         if constexpr (KStreamK) {
                             if (partial_slot >= 0) {
                                 auto dst_p = cute::get<2>(partial_store);
                                 dst_p.data() = dst_p.data() + partial_off;
-                                cute::copy(cute::get<0>(partial_store),
-                                           cute::get<1>(partial_store),
-                                           dst_p((cute::_, cute::_), cute::_,
-                                                 cute::_, cute::Int<0>{},
-                                                 sub_idx));
+                                cute::copy(
+                                    cute::get<0>(partial_store),
+                                    cute::get<1>(partial_store),
+                                    dst_p((cute::_, cute::_), cute::_, cute::_,
+                                          cute::Int<0>{}, sub_idx));
                                 return;
                             }
                         }

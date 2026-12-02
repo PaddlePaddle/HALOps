@@ -85,8 +85,6 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
 
     bool is_load_ab_warp = (warp_idx == KernelTraits::KLoadABWarpId);
 
-    // Prefetch TMA descriptors: the AB warp handles A and B (plus SFA/SFB for
-    // block-scaled modes).
     if (is_load_ab_warp && lane_predicate) {
         cute::prefetch_tma_descriptor(
             mainloop_params.tma_load_A.get_tma_descriptor());
@@ -199,10 +197,9 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     BiasPipeline bias_pipeline(shared_storage.bias_pipeline,
                                bias_pipeline_params);
 
-    // TMEM allocation, issued right before the barrier that waits on it.
+    // The CTA/cluster sync below publishes tmem_base_ptr.
     TmemAllocator tmem_allocator{};
     if (warp_idx == KernelTraits::KMmaWarpId) {
-        // Right-sized (KTmemColumns), not the full 512 columns.
         tmem_allocator.allocate(KernelTraits::KTmemColumns,
                                 &shared_storage.tmem_base_ptr);
     }
@@ -228,14 +225,12 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     }
     TmemStorage tmem_storage = main_loop.init_tmem_tensors();
 
-    // The load warp skips set_tmem_offsets and the first tmem_base_ptr read
-    // (where alloc latency surfaces).
+    // The AB load warp does not use TMEM.
     if (!is_load_ab_warp) {
         main_loop.set_tmem_offsets(tmem_storage, shared_storage.tmem_base_ptr);
     }
 
     if (is_load_ab_warp) {
-        // Prologue warps release registers to the pool.
         if constexpr (KernelTraits::KRedistributeRegs) {
             cutlass::arch::warpgroup_reg_dealloc<KernelTraits::KNumRegsOther>();
         }
@@ -244,9 +239,8 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         if constexpr (KernelTraits::KUsePdl) {
             pdl_trigger();
         }
-    } else if (warp_idx == KernelTraits::KMmaWarpId &&
-               is_mma_leader_cta) {  // mma
-        // MMA warp uses TMEM for accumulators, needs few GP registers.
+    } else if (warp_idx == KernelTraits::KMmaWarpId && is_mma_leader_cta) {
+        // MMA accumulators live in TMEM.
         if constexpr (KernelTraits::KRedistributeRegs) {
             cutlass::arch::warpgroup_reg_dealloc<KernelTraits::KNumRegsOther>();
         }
@@ -259,15 +253,13 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         if constexpr (KernelTraits::KRedistributeRegs) {
             cutlass::arch::warpgroup_reg_dealloc<KernelTraits::KNumRegsOther>();
         }
-        // Guarded so the rewriter (static_asserts IsSfbRowShift) is not
-        // instantiated elsewhere.
+        // Compile-time guard for the rewriter's IsSfbRowShift assertion.
         if constexpr (KernelTraits::IsSfbRowShift) {
             main_loop.sfb_shift_rows(
                 mainloop_params, shared_storage, scheduler,
                 warp_idx - KernelTraits::KSfbTransposeWarpId);
         }
     } else if (warp_idx <= KernelTraits::KEpilogueWarpEndId) {
-        // Epilogue warps need the most registers.
         if constexpr (KernelTraits::KRedistributeRegs) {
             cutlass::arch::warpgroup_reg_alloc<
                 KernelTraits::KNumRegsEpilogue>();
@@ -283,7 +275,6 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         epilogue_loop.load_c(epilogue_params, bias_pipeline, shared_storage,
                              scheduler);
     } else {
-        // Any non-participant warp releases registers.
         if constexpr (KernelTraits::KRedistributeRegs) {
             cutlass::arch::warpgroup_reg_dealloc<KernelTraits::KNumRegsOther>();
         }
@@ -297,7 +288,6 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         __syncthreads();
     }
 
-    // Deallocate TMEM (must match the allocated column count).
     if (warp_idx == KernelTraits::KMmaWarpId) {
         tmem_allocator.release_allocation_lock();
         tmem_allocator.free(shared_storage.tmem_base_ptr,
@@ -446,15 +436,13 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
                         "gemm_impl requires M to be divisible by KBlockM=",
                         KernelTraits::KBlockM, ", got ", params.m);
             if constexpr (KernelTraits::IsSfbUnaligned) {
-                // Unpacked 224-pair tiles load whole 128-row SF atoms, so n
-                // must tile at 128.
+                // 224-pair SF loads require whole 128-row atoms.
                 TORCH_CHECK(params.n % 128 == 0 && params.n >= 384,
                             "gemm_impl requires N to be a multiple of 128 and "
                             ">= 384 for KBlockN=",
                             KernelTraits::KBlockN, ", got ", params.n);
             } else if constexpr (KernelTraits::KEpiNeedsNPredicate) {
-                // Non-power-of-2 KBlockN (96/112/224) need not divide n; the
-                // overhang is predicated per sub-tile.
+                // Predicated N tails require KSubTileN alignment.
                 TORCH_CHECK(params.n % KernelTraits::KSubTileN == 0,
                             "gemm_impl with KBlockN=", KernelTraits::KBlockN,
                             " predicates the N overhang per ",
@@ -479,7 +467,6 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
     }
 }
 
-// Kernel-pointer launch: the caller picks data-parallel or stream-K.
 template <typename KernelTraits, typename MainloopParams,
           typename EpilogueParams, typename SchedulerParams>
 void LaunchGemmKernel(void const* kernel_ptr, dim3 dim_grid, dim3 dim_cluster,
@@ -517,9 +504,8 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
 
     using ClusterShape_MNK = typename KernelTraits::ClusterShape_MNK;
     static constexpr int KCTAsPerCluster = cute::size(ClusterShape_MNK{});
-    // Same SM-count resolution as the dispatch-site tile heuristics.
     const int raw_sm_count = sm_count > 0 ? sm_count : GetSmCount();
-    // Round down to a multiple of KCTAsPerCluster.
+    // Launch only full clusters.
     const int runtime_sm_count =
         (raw_sm_count / KCTAsPerCluster) * KCTAsPerCluster;
     int M = params.m;
@@ -555,8 +541,7 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
     cute::Layout layout_C = cute::make_layout(
         cute::make_shape(M, N), cute::make_stride(N, cute::Int<1>{}));
 
-    // Scale tensors cover whole 128-row SfAtom atoms even for M < 128 rows
-    // (unused for BF16).
+    // SF layouts require 128-row padding, even for M < 128.
     const int M_sf = AlignSfM(M);
     typename KernelTraits::LayoutSFA layout_SFA =
         SwapAB ? KernelTraits::Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(
@@ -584,7 +569,6 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
 
     int scheduler_m = SwapAB ? N : M;
     int scheduler_n = SwapAB ? M : N;
-    // The scheduler sizes the stream-K tail against the persistent grid.
     const int num_clusters_planned = runtime_sm_count / KCTAsPerCluster;
     const int k_tiles_planned =
         cutlass::ceil_div(K, cute::size<2>(typename KernelTraits::TileShape{}));
@@ -593,8 +577,6 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
         params.masked_m, params.expert_ids, num_clusters_planned,
         k_tiles_planned);
 
-    // Stream-K fp32 workspace, allocated only when a tail was split:
-    // rem * splits * KNumCTA slots of CtaShape_M x KBlockN.
     static constexpr int KPartM = KernelTraits::KBlockM / KernelTraits::KNumCTA;
     static constexpr int KPartN = KernelTraits::KBlockN;
     at::Tensor streamk_ws;
@@ -621,8 +603,7 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
              params.situ, params.gate_ld, params.batch_out_bmn,
              streamk_active ? streamk_ws.data_ptr<float>() : nullptr});
 
-    // The launch reserves the whole SMEM capacity, which also keeps multiple
-    // concurrent streams from fitting two blocks on one SM.
+    // Reserve full SMEM capacity to enforce one CTA per SM.
     static_assert(sizeof(typename KernelTraits::SharedStorage) <=
                       cutlass::arch::sm100_smem_capacity_bytes,
                   "SMEM usage exceeded capacity");
@@ -632,9 +613,6 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
 
     int smem_size = cutlass::arch::sm100_smem_capacity_bytes;
 
-    // Two instantiations picked by pointer: data-parallel and fused
-    // stream-K; `if constexpr` keeps other traits from instantiating a dead
-    // stream-K copy.
     auto* kernel_ptr_dp = &gemm_kernel<KernelTraits, MainloopParams,
                                        EpilogueParams, SchedulerParams, false>;
     void const* kernel_ptr = (void const*)kernel_ptr_dp;
@@ -663,7 +641,6 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
     }
 
     if (streamk_active) {
-        // Reduce tail partials into D; whole tiles were already stored.
         launch_stream_k_reduce<TypeD, KPartM, KPartN, KernelTraits::KNumCTA>(
             static_cast<TypeD*>(params.ptr_d), streamk_ws.data_ptr<float>(),
             scheduler_params.streamk_tail_base, scheduler_params.streamk_rem,
