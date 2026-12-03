@@ -47,6 +47,13 @@ def run_fi_dense_gemm(inp: dict):
     # scales (M_padded * K_padded,).
     mode = inp.get("mode", "w8a8-mxfp8")
     backend = _fi_backend(inp)
+    if mode == "bf16":
+        return flashinfer.mm_bf16(
+            inp["x"],
+            inp["w"].T,
+            out=inp["out"],
+            backend=backend,
+        )
     if mode == "w4a4-mxfp4":
         raise ValueError("flashinfer backend does not support mode 'w4a4-mxfp4' yet")
     if mode == "w4a4-nvfp4":
@@ -75,6 +82,19 @@ def run_fi_dense_gemm(inp: dict):
         )
 
 
+def run_fi_batch_gemm(inp: dict):
+    """Run FlashInfer batched BF16 GEMM."""
+    _check()
+    import flashinfer
+
+    return flashinfer.bmm_bf16(
+        inp["x"],
+        inp["bt"],
+        out=inp["out"],
+        backend=inp.get("backend", "cudnn"),
+    )
+
+
 def run_fi_group_masked_gemm(inp: dict):
     """Run FlashInfer grouped masked GEMM (W8A8-MXFP8 via grouped_mm_mxfp8, W4A4 via grouped_mm_fp4)."""
     _check()
@@ -83,6 +103,13 @@ def run_fi_group_masked_gemm(inp: dict):
     mode = inp.get("mode", "w8a8-mxfp8")
     m_indptr = inp["m_indptr"]
 
+    if mode == "bf16":
+        return flashinfer.grouped_mm_bf16(
+            inp["x"],
+            inp["w"],
+            m_indptr,
+            out=inp["out"],
+        )
     if mode == "w4a4-mxfp4":
         raise ValueError("flashinfer backend does not support mode 'w4a4-mxfp4' yet")
     if mode == "w4a4-nvfp4":
