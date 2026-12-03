@@ -72,8 +72,9 @@ void DecoderAttention(
     const int mtp_steps, const std::string& cache_quant_type_str);
 
 void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const torch::Tensor& sfa, const torch::Tensor& sfb,
-               torch::Tensor& output, const std::optional<torch::Tensor>& bias,
+               const std::optional<torch::Tensor>& sfa,
+               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+               const std::optional<torch::Tensor>& bias,
                const std::optional<torch::Tensor>& alpha, const int sm_count,
                const std::string& mode, const bool use_pdl,
                const EpilogueOp epilogue,
@@ -82,7 +83,8 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                const std::optional<double> situ_linear_beta);
 
 void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
-                     const torch::Tensor& sfa, const torch::Tensor& sfb,
+                     const std::optional<torch::Tensor>& sfa,
+                     const std::optional<torch::Tensor>& sfb,
                      const torch::Tensor& masked_m, torch::Tensor& output,
                      const std::optional<torch::Tensor>& bias,
                      const std::optional<torch::Tensor>& alpha,
@@ -90,16 +92,18 @@ void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
                      const std::string& mode);
 
 void GroupContiguousGemm(const torch::Tensor& input,
-                         const torch::Tensor& weight, const torch::Tensor& sfa,
-                         const torch::Tensor& sfb,
+                         const torch::Tensor& weight,
+                         const std::optional<torch::Tensor>& sfa,
+                         const std::optional<torch::Tensor>& sfb,
                          const torch::Tensor& expert_ids, torch::Tensor& output,
                          const std::optional<torch::Tensor>& bias,
                          const std::optional<torch::Tensor>& alpha,
                          const int sm_count, const std::string& mode);
 
 void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const torch::Tensor& sfa, const torch::Tensor& sfb,
-               torch::Tensor& output, const std::optional<torch::Tensor>& bias,
+               const std::optional<torch::Tensor>& sfa,
+               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+               const std::optional<torch::Tensor>& bias,
                const std::optional<torch::Tensor>& alpha, const int sm_count,
                const std::string& mode, const EpilogueOp epilogue,
                const std::optional<torch::Tensor>& output_sf,
@@ -146,6 +150,17 @@ std::vector<torch::Tensor> MegaLlMhc(
     double hc_post_mult_value, int64_t sinkhorn_repeat, double norm_eps,
     bool mhc_align_fleet, const std::optional<torch::Tensor>& shared,
     bool use_pdl, bool use_swizzle, int64_t token_tiles);
+
+torch::Tensor PrefillPairMla(
+    const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+    const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
+    const torch::Tensor& c128_k_cache, const torch::Tensor& c128_indices,
+    const torch::Tensor& c128_lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
+    const bool use_pdl, const int64_t swa_shift,
+    const std::optional<torch::Tensor>& q_positions,
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
 
 std::vector<torch::Tensor> PrefillPermuteToMaskedGemm(
     const torch::Tensor& x, const torch::Tensor& scale,
@@ -247,6 +262,33 @@ int64_t GetWorkspaceSize(std::uint32_t max_tokens, std::uint32_t hidden_size,
 
 void PrintMoEKernelInfo(const std::string& quant_mode);
 
+#if 0  // the other kernels' sources are not part of this build
+std::vector<torch::Tensor> SigmoidGateMulGroupQuant(const torch::Tensor& o,
+                                                    const torch::Tensor& gate,
+                                                    const bool use_pdl);
+
+std::vector<torch::Tensor> FusedAllReduceMhc(
+    const torch::Tensor& x, const torch::Tensor& residual,
+    const torch::Tensor& post, const torch::Tensor& comb,
+    const torch::Tensor& fn, const torch::Tensor& hc_scale,
+    const torch::Tensor& hc_base, const torch::Tensor& norm_weight,
+    const double rms_eps, const double hc_pre_eps, const double hc_sinkhorn_eps,
+    const double hc_post_mult, const int64_t sinkhorn_repeat,
+    const double norm_eps, const bool comb_is_logits, const bool return_logits,
+    const std::optional<torch::Tensor>& peer_ptrs,
+    const std::optional<torch::Tensor>& counters, const int64_t slot_bytes,
+    const int64_t tp_rank, const bool use_pdl);
+
+void MhcSinkhorn(const torch::Tensor& logits, torch::Tensor& out,
+                 const double eps, const int64_t repeat,
+                 const std::vector<torch::Tensor>& prefetch);
+
+torch::Tensor MhcPostHcMean(const torch::Tensor& x,
+                            const torch::Tensor& residual,
+                            const torch::Tensor& post,
+                            const torch::Tensor& comb, const bool use_pdl);
+#endif
+
 }  // namespace halops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -311,6 +353,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("groups"), py::arg("group_major") = true,
           py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
           py::arg("output_sf") = py::none());
+    m.def("prefill_pair_mla", &halops::PrefillPairMla, py::arg("q"),
+          py::arg("swa_k_cache"), py::arg("swa_indices"),
+          py::arg("swa_lengths"), py::arg("c128_k_cache"),
+          py::arg("c128_indices"), py::arg("c128_lengths"),
+          py::arg("attn_sink"), py::arg("softmax_scale"), py::arg("cu_seqlens"),
+          py::arg("cu_pairs"), py::arg("use_pdl") = true,
+          py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
+          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
 
     m.def("megallmhc", &halops::MegaLlMhc, py::arg("x"), py::arg("residual"),
           py::arg("post"), py::arg("comb"), py::arg("fn"), py::arg("hc_scale"),
@@ -331,4 +381,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("num_experts") = 512, py::arg("num_router_gates") = 2);
     m.def("print_moe_kernel_info", &halops::PrintMoEKernelInfo,
           py::arg("quant_mode") = "");
+
+#if 0  // the other kernels' sources are not part of this build
+    m.def("sigmoid_gate_mul_group_quant", &halops::SigmoidGateMulGroupQuant);
+    m.def("fused_all_reduce_mhc", &halops::FusedAllReduceMhc);
+    m.def("mhc_sinkhorn", &halops::MhcSinkhorn);
+    m.def("mhc_post_hc_mean", &halops::MhcPostHcMean);
+#endif
 }

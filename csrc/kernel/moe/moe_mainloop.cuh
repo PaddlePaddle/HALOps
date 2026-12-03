@@ -81,7 +81,7 @@ struct CollectiveMainloopMoE {
         const typename TailGeometry::ElementWeight* tail_fc2_w8;
         const typename TailGeometry::ElementScale* tail_fc2_scale;
         const DataType::ElementA* tail_norm_weight;
-        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kWorld];
+        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* tail_out;
@@ -97,7 +97,6 @@ struct CollectiveMainloopMoE {
         float situ_linear_beta;
         MoELayouts layouts;
         MoERuntime runtime;
-        std::uint32_t l2_cached_bytes;
         float tail_eps;
     };
 
@@ -129,7 +128,7 @@ struct CollectiveMainloopMoE {
         const typename TailGeometry::ElementWeight* tail_fc2_w8;
         const typename TailGeometry::ElementScale* tail_fc2_scale;
         const DataType::ElementA* tail_norm_weight;
-        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kWorld];
+        std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* tail_out;
@@ -142,8 +141,6 @@ struct CollectiveMainloopMoE {
         Activation activation;
         float situ_beta;
         float situ_linear_beta;
-        // Evict weights first when their working set exceeds L2 capacity.
-        std::uint32_t l2_expert_capacity;
         MoELayouts layouts;
         float tail_eps;
         std::uint32_t tail_shared_ctas;
@@ -182,7 +179,7 @@ struct CollectiveMainloopMoE {
         params.tail_norm_weight = args.tail_norm_weight;
         params.workspace = args.workspace;
         params.tail_out = args.tail_out;
-        for (int r = 0; r < TailGeometryT<Dims>::kWorld; ++r) {
+        for (int r = 0; r < TailGeometryT<Dims>::kTpSize; ++r) {
             params.tail_uc_base[r] = args.tail_uc_base[r];
         }
         params.tail_mc_base = args.tail_mc_base;
@@ -202,19 +199,6 @@ struct CollectiveMainloopMoE {
         params.tail_rank = args.tail_rank;
 
         const std::uint64_t expert_width = problem.input_size();
-        const std::uint64_t expert_weight_bytes =
-            (2ull * problem.intermediate_size * expert_width *
-                 Traits::RoutedUpGemm::MmaCore::kElementABits +
-             static_cast<std::uint64_t>(problem.intermediate_size) *
-                 expert_width *
-                 Traits::RoutedDownGemm::MmaCore::kElementABits) /
-            8u;
-        const auto expert_cache_bytes = args.l2_cached_bytes / 2u;
-        params.l2_expert_capacity =
-            args.l2_cached_bytes > 0u && expert_weight_bytes > 0u
-                ? static_cast<std::uint32_t>(expert_cache_bytes /
-                                             expert_weight_bytes)
-                : 0xFFFFFFFFu;
 
         constexpr std::uint64_t kInputBytes = sizeof(DataType::ElementA);
         constexpr std::uint32_t kChunkElems =
@@ -272,7 +256,7 @@ struct CollectiveMainloopMoE {
                                            : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
             params.tma_up_weights_desc = CreateTmaDesc<3>(
                 "routed_up weights", args.expert_up_weights, up_w_shape,
-                up_w_strides, up_w_box, true, promotion);
+                up_w_strides, up_w_box, /*use_swizzle=*/true, promotion);
         }
 
         const std::uint64_t kDownBytes =
@@ -610,12 +594,11 @@ struct CollectiveMainloopMoE {
                 fence_proxy_async_global();
             }
         }
-        std::uint64_t cache_hint = get_tma_cache_hint(
-            smem->routing.active_expert_count > params.l2_expert_capacity);
         RoutedUpProjection<KernelTraits>::run(
             params.expert_scales_up, params.activation, params.situ_beta,
             params.situ_linear_beta, workspace, smem,
-            params.tma_up_weights_desc, sched, params.problem_size, cache_hint);
+            params.tma_up_weights_desc, sched, params.problem_size,
+            get_tma_cache_hint(true));
     }
 
     // Run scheduled down-projection tasks and combine their outputs.
@@ -625,13 +608,12 @@ struct CollectiveMainloopMoE {
         TaskScheduler<KernelTraits>& sched, MTilesPerTask m_tiles_per_task) {
         const auto num_k_tiles = params.problem_size.intermediate_size /
                                  Traits::RoutedDownGemm::kTileShapeK;
-        std::uint64_t cache_hint = get_tma_cache_hint(
-            smem->routing.active_expert_count > params.l2_expert_capacity);
         RoutedDownProjection<KernelTraits>::run(
             params.expert_scales_down, &params.workspace, smem,
             params.layouts.routed_down_scale, params.tma_down_weights_desc,
             params.tma_down_scale_desc, params.tma_down_activations_desc, sched,
-            params.problem_size, m_tiles_per_task, num_k_tiles, cache_hint);
+            params.problem_size, m_tiles_per_task, num_k_tiles,
+            get_tma_cache_hint(true));
         prefetch_tail_weights(params);
         combine(params, smem, sched.cta_group(), m_tiles_per_task);
     }

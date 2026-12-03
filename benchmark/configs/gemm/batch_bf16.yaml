@@ -1,0 +1,21 @@
+# Shapes: [B, M, N, K].
+scenario: batch_gemm
+mode: bf16
+
+shapes:
+  - [8, 8192, 1024, 4096]
+  - [8192, 64, 128, 4096]
+  - [8192, 64, 512, 576]
+  - [8192, 64, 512, 64]
+  - [8192, 64, 256, 64]
+  - [8, 1024, 4096, 4096]
+  - [8, 128, 4096, 4096]
+  - [4, 256, 7168, 4096]
+  - [1, 8192, 4096, 4096]
+
+sm_count: -1
+
+backends: [halops, fi, fi_cutlass, bmm]
+cold_l2_cache: true
+refcheck: true
+refcheck_reference: golden

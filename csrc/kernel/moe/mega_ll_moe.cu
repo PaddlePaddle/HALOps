@@ -387,15 +387,11 @@ void MoEImpl(
     args.workspace.bind(workspace.data_ptr(), problem);
 
     const int device = input.get_device();
-    int l2_cached_bytes = 0;
-    cudaDeviceGetAttribute(&l2_cached_bytes, cudaDevAttrL2CacheSize, device);
-    args.l2_cached_bytes =
-        l2_cached_bytes > 0 ? static_cast<uint32_t>(l2_cached_bytes) : 0u;
 
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device).stream();
     const std::uint32_t grid_cap = static_cast<std::uint32_t>(tail_grid_cap);
     const int64_t* uc_bases = tail_uc_bases.const_data_ptr<int64_t>();
-    for (int r = 0; r < MoEDims::KernelConfig::kTailWorld; ++r) {
+    for (int r = 0; r < MoEDims::KernelConfig::kTpSize; ++r) {
         args.tail_uc_base[r] = reinterpret_cast<std::uint8_t*>(uc_bases[r]);
     }
     args.tail_mc_base = reinterpret_cast<std::uint8_t*>(
@@ -532,7 +528,7 @@ struct MoEKernelDispatcher {
                                            int64_t tp_size) {
         int64_t bytes = 0;
         ((bytes = (is_wide<Dims>() == wide &&
-                           Dims::KernelConfig::kTailWorld == tp_size &&
+                           Dims::KernelConfig::kTpSize == tp_size &&
                            recipe_of<Dims>() == QuantRecipe::kBWFP8
                        ? moe::tail_region_bytes<Dims>()
                        : bytes)),
@@ -550,7 +546,7 @@ struct MoEKernelDispatcher {
             return mode.empty() ||
                    std::string(name).find(mode) != std::string::npos;
         };
-        ((wanted(tag<Dims>()) && Dims::KernelConfig::kTailWorld == 1
+        ((wanted(tag<Dims>()) && Dims::KernelConfig::kTpSize == 1
               ? (moe::PrintDimsKernelInfo<Dims>(tag<Dims>()), 0)
               : 0),
          ...);
@@ -565,7 +561,7 @@ struct MoEKernelDispatcher {
     static bool launch_matching(TypeList<Dims...>, int64_t tp_size, bool wide,
                                 QuantRecipe recipe, Launch&& launch) {
         return ((is_wide<Dims>() == wide &&
-                         Dims::KernelConfig::kTailWorld == tp_size &&
+                         Dims::KernelConfig::kTpSize == tp_size &&
                          recipe_of<Dims>() == recipe
                      ? (launch(Dims{}), true)
                      : false) ||

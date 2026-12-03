@@ -139,7 +139,7 @@ struct QuantConfig {
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
-template <QuantConfig Config, std::uint32_t NumTokens, int TailWorld = 4>
+template <QuantConfig Config, std::uint32_t NumTokens, int TpSize = 4>
 struct MoEDims_E512_N512_K2048 {
     static constexpr uint32_t kHiddenSize = 4096;
     static constexpr std::uint32_t kLatentSize = 2048;
@@ -166,13 +166,13 @@ struct MoEDims_E512_N512_K2048 {
         // SharedExpert configs.
         static constexpr std::uint32_t kNumCtasForShared = 32;
         // Tail configs.
-        static constexpr int kTailWorld = TailWorld;
+        static constexpr int kTpSize = TpSize;
         static constexpr int kTailTpg = NumTokens <= 8u ? 2 : 4;
         static constexpr int kTailGsize = 32;
         static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailBlockRows = 32;
-        static constexpr int kTailBlkB = 4;
+        static constexpr int kTailHiddenTileRows = 32;
+        static constexpr int kTailSuperBlocksPerKChunk = 4;
         static constexpr int kTailWStagePad = 64;
         static constexpr int kTailXPad = 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
