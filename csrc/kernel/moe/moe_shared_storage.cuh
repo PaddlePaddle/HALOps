@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cutlass/arch/barrier.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cute/arch/copy_sm90_desc.hpp>
@@ -369,6 +370,16 @@ struct MoESharedStorage {
                           typename Traits::RoutedDownGemm>
             routed_experts;
     };
+
+    static constexpr std::size_t kPhaseSmemBytes = std::max({
+        sizeof(RouterSmem<Dims, typename Traits::RouterGemm>),
+        sizeof(LatentDownSmem<Dims, typename Traits::LatentDownGemm>),
+        sizeof(RoutingSmem<Dims>),
+        sizeof(SharedExpertSmem<Dims, typename Traits::SharedUpGemm,
+                                typename Traits::SharedDownGemm>),
+        sizeof(RoutedExpertsSmem<Dims, typename Traits::RoutedUpGemm,
+                                 typename Traits::RoutedDownGemm>),
+    });
 
     uint32_t tmem_ptr;
 

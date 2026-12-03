@@ -76,9 +76,12 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-template <int WORLD, int H, int MAXM>
-__device__ __forceinline__ int64_t slot_elems(int round, int parity, int src) {
-    return (int64_t((round * 2 + parity) * WORLD + src)) * MAXM * H;
+template <int WORLD, int MAXM>
+__device__ __forceinline__ int64_t slot_elems(int round, int parity, int src,
+                                              uint32_t hidden_size) {
+    const uint32_t slot_rows =
+        static_cast<uint32_t>((round * 2 + parity) * WORLD + src) * MAXM;
+    return static_cast<int64_t>(slot_rows) * hidden_size;
 }
 
 constexpr uint32_t kNegZeroPair =
@@ -92,15 +95,16 @@ __device__ __forceinline__ void sanitize(Vec16& v) {
     if (b.w == 0) b.w = kNegZeroPair;
 }
 
-template <int WORLD, int L, int H, int MAXM, class P>
+template <int WORLD, int MAXM, class P>
 __device__ __forceinline__ void push_only(const P& p, const Vec16& mine,
                                           int round, int parity, int t,
-                                          int Wround, uint32_t vid) {
-    const int64_t tok = int64_t(t) * Wround;
+                                          uint32_t Wround, uint32_t vid) {
+    const int64_t tok = static_cast<int64_t>(static_cast<uint32_t>(t)) * Wround;
     Vec16 v = mine;
     sanitize(v);
-    const int64_t base =
-        slot_elems<WORLD, H, MAXM>(round, parity, p.tail_rank) + tok;
+    const int64_t base = slot_elems<WORLD, MAXM>(round, parity, p.tail_rank,
+                                                 p.problem_size.hidden_size) +
+                         tok;
     if constexpr (WORLD == 1) {
         st_global_16B(v, p.tail_mc_base + base * 2, vid);
     } else {
@@ -108,18 +112,22 @@ __device__ __forceinline__ void push_only(const P& p, const Vec16& mine,
     }
 }
 
-template <int WORLD, int L, int H, int MAXM, class P>
+template <int WORLD, int MAXM, class P>
 __device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
-                                             int t, int Wround, uint32_t vid) {
-    const int64_t tok = int64_t(t) * Wround;
+                                             int t, uint32_t Wround,
+                                             uint32_t vid) {
+    const int64_t tok = static_cast<int64_t>(static_cast<uint32_t>(t)) * Wround;
+    const int64_t stride = p.tail_runtime.mailbox_rank_stride;
+    const int64_t base0 =
+        slot_elems<WORLD, MAXM>(round, parity, 0, p.problem_size.hidden_size) +
+        tok;
     Vec16 acc[WORLD];
     uint8_t* local = p.tail_uc_base[p.tail_rank];
     do {
         bool has_zero = false;
 #pragma unroll
         for (int s = 0; s < WORLD; ++s) {
-            const int64_t base =
-                slot_elems<WORLD, H, MAXM>(round, parity, s) + tok;
+            const int64_t base = base0 + s * stride;
             ld_relaxed_16B(acc[s], local + base * 2, vid);
             const auto b = *reinterpret_cast<const uint4*>(&acc[s]);
             has_zero |= (b.x == 0) | (b.y == 0) | (b.z == 0) | (b.w == 0);
@@ -131,7 +139,7 @@ __device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
                              get_pos_zero<__nv_bfloat16>()});
 #pragma unroll
     for (int s = 0; s < WORLD; ++s) {
-        const int64_t base = slot_elems<WORLD, H, MAXM>(round, parity, s) + tok;
+        const int64_t base = base0 + s * stride;
         st_global_16B(zero, local + base * 2, vid);
     }
     Vec16 r;
@@ -150,12 +158,12 @@ __device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
 }
 
 // One-shot push AllReduce
-template <int WORLD, int L, int H, int MAXM, class P>
+template <int WORLD, int MAXM, class P>
 __device__ __forceinline__ Vec16 push_reduce(const P& p, const Vec16& mine,
                                              int round, int parity, int t,
-                                             int Wround, uint32_t vid) {
-    push_only<WORLD, L, H, MAXM>(p, mine, round, parity, t, Wround, vid);
-    return poll_reduce<WORLD, L, H, MAXM>(p, round, parity, t, Wround, vid);
+                                             uint32_t Wround, uint32_t vid) {
+    push_only<WORLD, MAXM>(p, mine, round, parity, t, Wround, vid);
+    return poll_reduce<WORLD, MAXM>(p, round, parity, t, Wround, vid);
 }
 
 }  // namespace tail

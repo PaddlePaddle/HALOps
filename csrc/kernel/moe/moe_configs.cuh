@@ -141,8 +141,6 @@ struct QuantConfig {
 
 template <QuantConfig Config, std::uint32_t NumTokens, int TpSize = 4>
 struct MoEDims_E512_N512_K2048 {
-    static constexpr uint32_t kHiddenSize = 4096;
-    static constexpr std::uint32_t kLatentSize = 2048;
     static constexpr uint32_t kNumTokens = NumTokens;
     static constexpr uint32_t kNumExperts = 512;
     static constexpr uint32_t kMaxTopk = 10;
@@ -169,7 +167,6 @@ struct MoEDims_E512_N512_K2048 {
         static constexpr int kTpSize = TpSize;
         static constexpr int kTailTpg = NumTokens <= 8u ? 2 : 4;
         static constexpr int kTailGsize = 32;
-        static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
         static constexpr int kTailHiddenTileRows = 32;
         static constexpr int kTailSuperBlocksPerKChunk = 4;

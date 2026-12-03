@@ -73,13 +73,26 @@ void CheckRouterWeightShape(const torch::Tensor& router_weight,
         problem_size.hidden_size, "].");
 }
 
-void CheckLatentDownShape(const torch::Tensor& latent_down_weight,
-                          moe::MoEProblemSize const& problem_size) {
+template <typename MoEDims>
+void CheckLatentShape(const torch::Tensor& latent_down_weight,
+                      const torch::Tensor& latent_up_weight,
+                      moe::MoEProblemSize const& problem_size) {
+    using TailGeometry = moe::TailGeometryT<MoEDims>;
+    const std::int64_t hidden_size = problem_size.hidden_size;
+    const std::int64_t latent_size = problem_size.latent_size;
     TORCH_CHECK(latent_down_weight.dim() == 2 &&
-                    latent_down_weight.size(0) == problem_size.latent_size &&
-                    latent_down_weight.size(1) == problem_size.hidden_size,
+                    latent_down_weight.size(0) == latent_size &&
+                    latent_down_weight.size(1) == hidden_size,
                 "latent_down_weight must be [latent_size, hidden_size] = [",
                 problem_size.latent_size, ", ", problem_size.hidden_size, "].");
+    TORCH_CHECK(hidden_size % TailGeometry::Chunks::kChunkRowGran == 0,
+                "hidden_size (", hidden_size, ") must be a multiple of 16.");
+    TORCH_CHECK(latent_size <= TailGeometry::kKTileCols &&
+                    latent_size % TailGeometry::kScaleBlock == 0,
+                "latent_size (", latent_size, ") must fit the tail K tile (",
+                TailGeometry::kKTileCols,
+                " columns) and must be a multiple of the tail scale block (",
+                TailGeometry::kScaleBlock, ").");
 }
 
 template <typename MoEDims>
@@ -131,25 +144,6 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
             "correction_bias and per_expert_scale must have "
             "num_experts elements, or be None.");
     }
-}
-
-template <typename MoEDims>
-void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
-                       const torch::Tensor& tail_fc2_scale,
-                       moe::MoEProblemSize const& problem_size) {
-    constexpr std::int64_t kBlock =
-        moe::TailGeometryT<MoEDims>::WeightQuant::kBlockSize;
-    const std::int64_t scale_rows = moe::TailGeometryT<MoEDims>::kMxfp8
-                                        ? problem_size.hidden_size
-                                        : problem_size.hidden_size / kBlock;
-    const std::int64_t scale_cols = problem_size.input_size() / kBlock;
-    TORCH_CHECK(
-        tail_fc2_weight.sizes() ==
-                at::IntArrayRef(
-                    {problem_size.hidden_size, problem_size.input_size()}) &&
-            tail_fc2_scale.sizes() == at::IntArrayRef({scale_rows, scale_cols}),
-        "fc2_weight must be [H, input_size] and fc2_scale must be [",
-        scale_rows, ", ", scale_cols, "].");
 }
 
 template <typename MoEDims>
@@ -283,28 +277,31 @@ uint32_t CalculateGridSize(int device, cudaStream_t stream,
 }
 
 template <typename MoEDims>
-void MoEImpl(
-    const torch::Tensor& input, const torch::Tensor& router_weight,
-    moe::MoEProblemSize const& problem, const torch::Tensor& expert_up_weights,
-    const torch::Tensor& expert_up_weights_scale,
-    const torch::Tensor& expert_down_weights,
-    const torch::Tensor& expert_down_weights_scale,
-    const torch::Tensor& shared_up_weight,
-    const torch::Tensor& shared_up_weight_scale,
-    const torch::Tensor& shared_down_weight,
-    const torch::Tensor& shared_down_weight_scale,
-    const torch::Tensor& latent_down_weight,
-    const torch::Tensor& latent_down_weight_scale,
-    const torch::Tensor& tail_fc2_weight, const torch::Tensor& tail_fc2_scale,
-    const torch::Tensor& tail_norm_weight,
-    const std::optional<torch::Tensor>& correction_bias,
-    const std::optional<torch::Tensor>& per_expert_scale,
-    const torch::Tensor& tail_epochs, const torch::Tensor& tail_uc_bases,
-    const torch::Tensor& workspace, const torch::Tensor& tail_out,
-    int64_t top_k, int64_t scoring_func, int64_t activation, int64_t tp_rank,
-    int64_t tail_mc_base, int64_t tail_grid_cap, bool renormalize,
-    double situ_beta, double situ_linear_beta, double tail_eps, bool use_pdl,
-    bool routed_use_swizzle, bool shared_use_swizzle, bool latent_use_swizzle) {
+void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
+             moe::MoEProblemSize const& problem,
+             const torch::Tensor& expert_up_weights,
+             const torch::Tensor& expert_up_weights_scale,
+             const torch::Tensor& expert_down_weights,
+             const torch::Tensor& expert_down_weights_scale,
+             const torch::Tensor& shared_up_weight,
+             const torch::Tensor& shared_up_weight_scale,
+             const torch::Tensor& shared_down_weight,
+             const torch::Tensor& shared_down_weight_scale,
+             const torch::Tensor& latent_down_weight,
+             const torch::Tensor& latent_down_weight_scale,
+             const torch::Tensor& latent_up_weight,
+             const torch::Tensor& latent_up_weight_scale,
+             const torch::Tensor& tail_norm_weight,
+             const std::optional<torch::Tensor>& correction_bias,
+             const std::optional<torch::Tensor>& per_expert_scale,
+             const torch::Tensor& tail_epochs,
+             const torch::Tensor& tail_uc_bases, const torch::Tensor& workspace,
+             const torch::Tensor& tail_out, int64_t top_k, int64_t scoring_func,
+             int64_t activation, int64_t tp_rank, int64_t tail_mc_base,
+             int64_t tail_grid_cap, bool renormalize, double situ_beta,
+             double situ_linear_beta, double tail_eps, bool use_pdl,
+             bool routed_use_swizzle, bool shared_use_swizzle,
+             bool latent_use_swizzle) {
     TORCH_CHECK(
         top_k >= 1 && top_k <= static_cast<std::int64_t>(MoEDims::kMaxTopk),
         "top_k must be between 1 and ", MoEDims::kMaxTopk, ".");
@@ -312,11 +309,11 @@ void MoEImpl(
     CheckRouterWeightShape(router_weight, problem);
     CheckRoutedExpertShape<MoEDims>(expert_up_weights, expert_down_weights,
                                     problem);
-    if (latent_down_weight.defined()) {
-        CheckLatentDownShape(latent_down_weight, problem);
+    if (latent_down_weight.defined() && latent_up_weight.defined()) {
+        CheckLatentShape<MoEDims>(latent_down_weight, latent_up_weight,
+                                  problem);
     }
     CheckSharedExpertShape(shared_up_weight, shared_down_weight, problem);
-    CheckTailFc2Shape<MoEDims>(tail_fc2_weight, tail_fc2_scale, problem);
     CheckRoutingVectors(correction_bias, per_expert_scale, problem);
 
     using Traits = moe::MoEKernelTraits<MoEDims>;
@@ -398,10 +395,10 @@ void MoEImpl(
         static_cast<std::uintptr_t>(tail_mc_base));
     args.tail_epochs = static_cast<std::uint32_t*>(tail_epochs.data_ptr());
     args.tail_fc2_w8 = static_cast<const typename TailGeometry::ElementWeight*>(
-        tail_fc2_weight.const_data_ptr());
+        latent_up_weight.const_data_ptr());
     args.tail_fc2_scale =
         static_cast<const typename TailGeometry::ElementScale*>(
-            tail_fc2_scale.const_data_ptr());
+            latent_up_weight_scale.const_data_ptr());
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(
         tail_norm_weight.const_data_ptr());
     args.tail_out = static_cast<DataType::ElementOut*>(tail_out.data_ptr());
@@ -525,19 +522,24 @@ struct MoEKernelDispatcher {
 
     template <typename... Dims>
     static constexpr int64_t tail_bytes_of(TypeList<Dims...>, bool wide,
-                                           int64_t tp_size) {
+                                           int64_t tp_size,
+                                           std::uint32_t hidden_size,
+                                           std::uint32_t latent_size) {
         int64_t bytes = 0;
         ((bytes = (is_wide<Dims>() == wide &&
                            Dims::KernelConfig::kTpSize == tp_size &&
                            recipe_of<Dims>() == QuantRecipe::kBWFP8
-                       ? moe::tail_region_bytes<Dims>()
+                       ? moe::tail_region_bytes<Dims>(hidden_size, latent_size)
                        : bytes)),
          ...);
         return bytes;
     }
 
-    static int64_t tail_region_bytes(bool wide, int64_t tp_size) {
-        return tail_bytes_of(DimsAll{}, wide, tp_size);
+    static int64_t tail_region_bytes(bool wide, int64_t tp_size,
+                                     std::uint32_t hidden_size,
+                                     std::uint32_t latent_size) {
+        return tail_bytes_of(DimsAll{}, wide, tp_size, hidden_size,
+                             latent_size);
     }
 
     template <typename... Dims>
@@ -610,8 +612,8 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
                const torch::Tensor& latent_down_weight_scale,
-               const torch::Tensor& tail_fc2_weight,
-               const torch::Tensor& tail_fc2_scale,
+               const torch::Tensor& latent_up_weight,
+               const torch::Tensor& latent_up_weight_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -660,7 +662,7 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
             expert_up_weights_scale, expert_down_weights,
             expert_down_weights_scale, shared_up_weight, shared_up_weight_scale,
             shared_down_weight, shared_down_weight_scale, latent_down_weight,
-            latent_down_weight_scale, tail_fc2_weight, tail_fc2_scale,
+            latent_down_weight_scale, latent_up_weight, latent_up_weight_scale,
             tail_norm_weight, correction_bias, per_expert_scale, tail_epochs,
             tail_uc_bases, workspace, tail_out, top_k, scoring_type,
             activation_type, tp_rank, tail_mc_base, tail_grid_cap, renormalize,
@@ -675,9 +677,12 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                 ", tp_size=", tp_size, ".");
 }
 
-int64_t MoETailRegionBytes(bool wide, int64_t tp_size) {
+int64_t MoETailRegionBytes(bool wide, int64_t tp_size,
+                           std::uint32_t hidden_size,
+                           std::uint32_t latent_size) {
     TORCH_CHECK(tp_size == 1 || tp_size == 4, "tp_size must be 1 or 4.");
-    return MoEKernelDispatcher::tail_region_bytes(wide, tp_size);
+    return MoEKernelDispatcher::tail_region_bytes(wide, tp_size, hidden_size,
+                                                  latent_size);
 }
 
 }  // namespace halops

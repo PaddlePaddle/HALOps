@@ -288,7 +288,7 @@ __device__ static __forceinline__ void unpack_packed_score(
     uint32_t packed_score, float& logit, uint32_t& expert_id) {
     const uint32_t moe = packed_score >> 16;
     const uint32_t bits = (moe & 0x8000u) ? (moe & 0x7FFFu) : (moe ^ 0xFFFFu);
-    logit = __bfloat162float(__ushort_as_bfloat16((uint16_t)bits));
+    logit = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(bits)));
     expert_id = (packed_score ^ 0xFFFFu) & 0xFFFFu;
 }
 
@@ -307,7 +307,8 @@ __device__ static void topk_weights_from_softmax_probs(
         select_next_candidate<kExpertsPerThread>(
             scores, expert_id, selected_score, selected_expert);
         if (lane_idx == 0u) {
-            topk_ids[token * kMaxTopk + k] = (uint16_t)selected_expert;
+            topk_ids[token * kMaxTopk + k] =
+                static_cast<uint16_t>(selected_expert);
             topk_weights[token * kMaxTopk + k] = selected_score;
         }
     }
@@ -374,7 +375,7 @@ __device__ static void topk_weights_from_logits(
     }
 
     if (lane_idx < top_k) {
-        topk_ids[token * kMaxTopk + lane_idx] = (uint16_t)expert;
+        topk_ids[token * kMaxTopk + lane_idx] = static_cast<uint16_t>(expert);
         topk_weights[token * kMaxTopk + lane_idx] = weight * inv;
     }
 }

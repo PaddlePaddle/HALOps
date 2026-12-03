@@ -253,7 +253,9 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                bool use_pdl, bool routed_use_swizzle, bool shared_use_swizzle,
                bool latent_use_swizzle);
 
-int64_t MoETailRegionBytes(bool wide, int64_t tp_size);
+int64_t MoETailRegionBytes(bool wide, int64_t tp_size,
+                           std::uint32_t hidden_size,
+                           std::uint32_t latent_size);
 
 int64_t GetWorkspaceSize(std::uint32_t max_tokens, std::uint32_t hidden_size,
                          std::uint32_t intermediate_size,
@@ -374,7 +376,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.def("mega_ll_moe", &halops::MegaLLMoE);
     m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes, py::arg("wide"),
-          py::arg("tp_size") = 1);
+          py::arg("tp_size") = 1, py::arg("hidden_size") = 4096,
+          py::arg("latent_size") = 2048);
     m.def("moe_get_workspace_size", &halops::GetWorkspaceSize,
           py::arg("max_tokens") = 0, py::arg("hidden_size") = 4096,
           py::arg("intermediate_size") = 512, py::arg("latent_size") = 2048,

@@ -203,6 +203,7 @@ class MoEParams:
         latent_use_swizzle=False,
         intermediate_size=512,
         *,
+        latent_size=2048,
         routing="",
         seed=0,
         common_seed=None,
@@ -210,7 +211,7 @@ class MoEParams:
     ):
         self.hidden_size = 4096
         self.intermediate_size = intermediate_size
-        self.latent_size = 2048
+        self.latent_size = latent_size
         self.num_experts = 512
         self.num_router_gates = 2
         self.use_latent = use_latent
@@ -748,15 +749,16 @@ def _tail_worker():
 
     params = {}
 
-    def get_params(activation, quant_mode, routing, intermediate_size):
+    def get_params(activation, quant_mode, routing, intermediate_size, latent_size):
         # Both activations share the same weights for this shape and routing.
-        key = (quant_mode, routing, intermediate_size)
+        key = (quant_mode, routing, intermediate_size, latent_size)
         if key not in params:
             p = MoEParams(
                 use_latent=True,
                 activation=activation,
                 quant_mode=quant_mode,
                 intermediate_size=intermediate_size,
+                latent_size=latent_size,
                 routing=routing,
                 # The MXFP8 accuracy cases also cover the SfAtom latent tables.
                 latent_use_swizzle=quant_mode == "w8a8-mxfp8",
@@ -774,13 +776,15 @@ def _tail_worker():
     ok = True
     for case in os.environ["MOE_CASES"].split(","):
         kind, m_field, k_field, activation, mode_field = case.split("-", 4)
-        mode_field, _, width = mode_field.partition(":")
-        intermediate_size = int(width) if width else 512
+        mode_field, _, shape = mode_field.partition(":")
+        dimensions = shape.split(":") if shape else []
+        intermediate_size = int(dimensions[0]) if dimensions else 512
+        latent_size = int(dimensions[1]) if len(dimensions) > 1 else 2048
         quant_mode, _, routing = mode_field.partition("@")
         m, top_k = int(m_field[1:]), int(k_field[1:])
         run = _run_accuracy if kind == "accuracy" else _run_graph
         seed = zlib.crc32(case.encode())
-        p = get_params(activation, quant_mode, routing, intermediate_size)
+        p = get_params(activation, quant_mode, routing, intermediate_size, latent_size)
         good, text = run(p, tp, grid_cap, m, top_k, seed)
         ok &= good
         print(f"[rank {rank}] {case}: {text} -> {'OK' if good else 'FAIL'}", flush=True)

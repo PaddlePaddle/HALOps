@@ -82,11 +82,18 @@ def _workspace_layout(
     offset = -(-scratch // _TAIL_ALIGN) * _TAIL_ALIGN
     if max_tokens is None:
         tail = max(
-            int(halops_kernel.moe_tail_region_bytes(w, tp_size)) for w in (False, True)
+            int(
+                halops_kernel.moe_tail_region_bytes(
+                    w, tp_size, hidden_size, latent_size
+                )
+            )
+            for w in (False, True)
         )
     else:
         tail = int(
-            halops_kernel.moe_tail_region_bytes(max_tokens > _NARROW_TOKENS, tp_size)
+            halops_kernel.moe_tail_region_bytes(
+                max_tokens > _NARROW_TOKENS, tp_size, hidden_size, latent_size
+            )
         )
     return scratch, offset, offset + tail
 

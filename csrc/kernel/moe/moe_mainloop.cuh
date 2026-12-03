@@ -47,6 +47,7 @@ struct CollectiveMainloopMoE {
     using Latent = LatentDownProjection<KernelTraits>;
     using Tail = TailPhase<KernelTraits>;
     using TailGeometry = TailGeometryT<Dims>;
+    using TailRuntimeParams = TailRuntime<TailGeometry>;
 
     // Routing tables are copied as 4-byte words.
     static constexpr std::uint32_t kRoutingTableWords =
@@ -145,6 +146,7 @@ struct CollectiveMainloopMoE {
         float tail_eps;
         std::uint32_t tail_shared_ctas;
         std::uint32_t tail_rank;
+        TailRuntimeParams tail_runtime;
         alignas(128) CUtensorMap tma_up_weights_desc;
         alignas(128) CUtensorMap tma_input_desc;
         alignas(128) CUtensorMap tma_router_input_desc;
@@ -197,6 +199,9 @@ struct CollectiveMainloopMoE {
         params.runtime = args.runtime;
         params.tail_shared_ctas = args.runtime.num_shared_ctas;
         params.tail_rank = args.tail_rank;
+        params.tail_runtime =
+            TailRuntimeParams(problem.hidden_size, args.tail_rank,
+                              args.tail_uc_base[args.tail_rank]);
 
         const std::uint64_t expert_width = problem.input_size();
 
