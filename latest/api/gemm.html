@@ -340,7 +340,7 @@ mapping between input batch index and weight batch index (no separate
 </ul>
 </p></li>
 <li><p><strong>weight</strong> (<em>torch.Tensor</em>) – [B, N, K] CUDA tensor. Same dtype/packing rules as input.</p></li>
-<li><p><strong>sfa</strong> (<em>torch.Tensor</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
+<li><p><strong>sfa</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
 layout. Shape: <code class="docutils literal notranslate"><span class="pre">[ceil(B</span> <span class="pre">*</span> <span class="pre">M</span> <span class="pre">/</span> <span class="pre">128)</span> <span class="pre">*</span> <span class="pre">128,</span> <span class="pre">sf_k]</span></code>, where
 <code class="docutils literal notranslate"><span class="pre">sf_k</span> <span class="pre">=</span> <span class="pre">K</span> <span class="pre">//</span> <span class="pre">32</span></code> (w8a8-mxfp8, w4a4-mxfp4) or <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">//</span> <span class="pre">16</span></code> (w4a4-nvfp4).</p>
 <ul>
@@ -348,15 +348,18 @@ layout. Shape: <code class="docutils literal notranslate"><span class="pre">[cei
 <li><p><code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>: UE4M3 encoding.</p></li>
 </ul>
 </p></li>
-<li><p><strong>sfb</strong> (<em>torch.Tensor</em>) – [B, N, sf_k] scale factor for B, dtype uint8, same SfAtom layout as sfa.</p></li>
+<li><p><strong>sfb</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – [B, N, sf_k] scale factor for B, dtype uint8, same SfAtom layout as sfa.</p></li>
 <li><p><strong>output</strong> (<em>torch.Tensor</em>) – [M, B * N] pre-allocated output tensor, dtype bfloat16, or
-float8_e4m3fn (<code class="docutils literal notranslate"><span class="pre">w8a8-mxfp8</span></code>) for an MXFP8-quantized output.</p></li>
+float8_e4m3fn (<code class="docutils literal notranslate"><span class="pre">w8a8-mxfp8</span></code>) for an MXFP8-quantized output.
+<code class="docutils literal notranslate"><span class="pre">mode=&quot;bf16&quot;</span></code> also accepts contiguous <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">M,</span> <span class="pre">N]</span></code> output.</p></li>
 <li><p><strong>bias</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional [B, N] bfloat16 bias vector. Only supported in w8a8-mxfp8 mode.</p></li>
 <li><p><strong>alpha</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional float32 per-batch scaling factor with shape [B], one
 value per batch item. Required for <code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>; not accepted for
 <code class="docutils literal notranslate"><span class="pre">w4a4-mxfp4</span></code>.</p></li>
 <li><p><strong>sm_count</strong> (<em>int</em>) – Number of SMs to use (-1 for all available).</p></li>
-<li><p><strong>mode</strong> (<em>str</em>) – <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code>.</p></li>
+<li><p><strong>mode</strong> (<em>str</em>) – <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code> for
+quantized GEMM, or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> for native BF16 GEMM (no
+quantization; pass <code class="docutils literal notranslate"><span class="pre">sfa=None,</span> <span class="pre">sfb=None</span></code>).</p></li>
 <li><p><strong>epilogue</strong> (<em>halops.halops_kernel.EpilogueOp</em>) – <code class="docutils literal notranslate"><span class="pre">EpilogueOp.Identity</span></code>, <code class="docutils literal notranslate"><span class="pre">EpilogueOp.Quant</span></code>,
 <code class="docutils literal notranslate"><span class="pre">EpilogueOp.GateMulQuant</span></code> or <code class="docutils literal notranslate"><span class="pre">EpilogueOp.SigmoidGateMulQuant</span></code>
 (<code class="docutils literal notranslate"><span class="pre">w8a8-mxfp8</span></code>: float8_e4m3fn output, the result (times <code class="docutils literal notranslate"><span class="pre">gate</span></code>,
@@ -429,7 +432,7 @@ explicitly by <code class="docutils literal notranslate"><span class="pre">mode<
 </ul>
 </p></li>
 <li><p><strong>weight</strong> (<em>torch.Tensor</em>) – [N, K] CUDA tensor. Same dtype and packing rules as input.</p></li>
-<li><p><strong>sfa</strong> (<em>torch.Tensor</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
+<li><p><strong>sfa</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
 layout.  The layout covers whole 128-row atoms, so the shape is
 <code class="docutils literal notranslate"><span class="pre">[ceil(M</span> <span class="pre">/</span> <span class="pre">128)</span> <span class="pre">*</span> <span class="pre">128,</span> <span class="pre">K</span> <span class="pre">//</span> <span class="pre">32]</span></code> (w8a8-mxfp8, w4a4-mxfp4) or
 <code class="docutils literal notranslate"><span class="pre">[ceil(M</span> <span class="pre">/</span> <span class="pre">128)</span> <span class="pre">*</span> <span class="pre">128,</span> <span class="pre">K</span> <span class="pre">//</span> <span class="pre">16]</span></code> (w4a4-nvfp4) – exactly what
@@ -439,7 +442,7 @@ layout.  The layout covers whole 128-row atoms, so the shape is
 <li><p><code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>: UE4M3 encoding.</p></li>
 </ul>
 </p></li>
-<li><p><strong>sfb</strong> (<em>torch.Tensor</em>) – Scale factor for B, dtype uint8, in the same ordinary SfAtom
+<li><p><strong>sfb</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Scale factor for B, dtype uint8, in the same ordinary SfAtom
 layout as sfa. Shape [N, K // 32] (w8a8-mxfp8, w4a4-mxfp4) or
 [N, K // 16] (w4a4-nvfp4).</p></li>
 <li><p><strong>output</strong> (<em>torch.Tensor</em>) – [M, N] pre-allocated output tensor, dtype bfloat16. Written in-place.</p></li>
@@ -447,8 +450,9 @@ layout as sfa. Shape [N, K // 32] (w8a8-mxfp8, w4a4-mxfp4) or
 <li><p><strong>alpha</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional float32 scaling factor with shape [1]. Required for
 <code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>; not accepted for <code class="docutils literal notranslate"><span class="pre">w4a4-mxfp4</span></code>.</p></li>
 <li><p><strong>sm_count</strong> (<em>int</em>) – Number of SMs to use (-1 for all available).</p></li>
-<li><p><strong>mode</strong> (<em>str</em>) – Quantization mode: <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code> or
-<code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code>.</p></li>
+<li><p><strong>mode</strong> (<em>str</em>) – <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code> for
+quantized GEMM, or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> for native BF16 GEMM (no
+quantization; pass <code class="docutils literal notranslate"><span class="pre">sfa=None,</span> <span class="pre">sfb=None</span></code>).</p></li>
 <li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
 <li><p><strong>epilogue</strong> (<em>halops.halops_kernel.EpilogueOp</em>) – <code class="docutils literal notranslate"><span class="pre">EpilogueOp.Identity</span></code>, <code class="docutils literal notranslate"><span class="pre">EpilogueOp.Sigmoid</span></code> (bfloat16
 <code class="docutils literal notranslate"><span class="pre">sigmoid(input</span> <span class="pre">&#64;</span> <span class="pre">weight^T</span> <span class="pre">+</span> <span class="pre">bias)</span></code>) or <code class="docutils literal notranslate"><span class="pre">EpilogueOp.SituQuant</span></code>
@@ -604,7 +608,7 @@ corresponding expert weight.</p>
 <li><p><strong>weight</strong> (<em>torch.Tensor</em>) – [num_experts, N, K] 3D CUDA tensor. Per-expert weights.
 <code class="docutils literal notranslate"><span class="pre">w4a8-mxfp4</span></code> takes packed E2M1 (uint8, 2 values per byte) of
 shape [num_experts, N, K // 2].</p></li>
-<li><p><strong>sfa</strong> (<em>torch.Tensor</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
+<li><p><strong>sfa</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
 layout. Shape: <code class="docutils literal notranslate"><span class="pre">[ceil(M</span> <span class="pre">/</span> <span class="pre">128)</span> <span class="pre">*</span> <span class="pre">128,</span> <span class="pre">sf_k]</span></code>, where
 <code class="docutils literal notranslate"><span class="pre">sf_k</span> <span class="pre">=</span> <span class="pre">K</span> <span class="pre">//</span> <span class="pre">32</span></code> (w8a8-mxfp8, w4a4-mxfp4, w4a8-mxfp4) or
 <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">//</span> <span class="pre">16</span></code> (w4a4-nvfp4).</p>
@@ -613,7 +617,7 @@ layout. Shape: <code class="docutils literal notranslate"><span class="pre">[cei
 <li><p><code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>: UE4M3 encoding.</p></li>
 </ul>
 </p></li>
-<li><p><strong>sfb</strong> (<em>torch.Tensor</em>) – Scale factor for B, dtype uint8, same SfAtom layout as sfa.
+<li><p><strong>sfb</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Scale factor for B, dtype uint8, same SfAtom layout as sfa.
 shape: [num_experts, N, K // 32] (w8a8-mxfp8, w4a4-mxfp4,
 w4a8-mxfp4) or [num_experts, N, K // 16] (w4a4-nvfp4).</p></li>
 <li><p><strong>expert_ids</strong> (<em>torch.Tensor</em>) – [M] int32. Maps each row to an expert index in
@@ -626,8 +630,9 @@ Required for <code class="docutils literal notranslate"><span class="pre">w4a4-n
 <code class="docutils literal notranslate"><span class="pre">w4a8-mxfp4</span></code>.</p></li>
 <li><p><strong>sm_count</strong> (<em>int</em>) – Number of SMs to use (-1 for all available).</p></li>
 <li><p><strong>mode</strong> (<em>str</em>) – <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code> or
-<code class="docutils literal notranslate"><span class="pre">&quot;w4a8-mxfp4&quot;</span></code> (FP8 activation x MXFP4 weight). For
-<code class="docutils literal notranslate"><span class="pre">w4a8-mxfp4</span></code> the per-expert M <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">//</span> <span class="pre">num_experts</span></code> must be 64
+<code class="docutils literal notranslate"><span class="pre">&quot;w4a8-mxfp4&quot;</span></code> (FP8 activation x MXFP4 weight), or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> for
+native BF16 GEMM (no quantization; pass <code class="docutils literal notranslate"><span class="pre">sfa=None,</span> <span class="pre">sfb=None</span></code>).
+For <code class="docutils literal notranslate"><span class="pre">w4a8-mxfp4</span></code> the per-expert M <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">//</span> <span class="pre">num_experts</span></code> must be 64
 or a multiple of 128; N must be a multiple of 128 when that M is
 at most 128, else a multiple of 256, and K a multiple of 256.</p></li>
 </ul>
@@ -693,7 +698,7 @@ early-exit for padded rows.</p>
 <li><p><strong>weight</strong> (<em>torch.Tensor</em>) – [num_experts, N, K] 3D CUDA tensor. Per-expert weights.
 <code class="docutils literal notranslate"><span class="pre">w4a8-mxfp4</span></code> takes packed E2M1 (uint8, 2 values per byte) of
 shape [num_experts, N, K // 2].</p></li>
-<li><p><strong>sfa</strong> (<em>torch.Tensor</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
+<li><p><strong>sfa</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – <p>Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
 layout. Shape: <code class="docutils literal notranslate"><span class="pre">[num_experts</span> <span class="pre">*</span> <span class="pre">max_m_per_expert,</span> <span class="pre">sf_k]</span></code>, where
 <code class="docutils literal notranslate"><span class="pre">sf_k</span> <span class="pre">=</span> <span class="pre">K</span> <span class="pre">//</span> <span class="pre">32</span></code> (w8a8-mxfp8, w4a4-mxfp4, w4a8-mxfp4) or
 <code class="docutils literal notranslate"><span class="pre">K</span> <span class="pre">//</span> <span class="pre">16</span></code> (w4a4-nvfp4).</p>
@@ -702,7 +707,7 @@ layout. Shape: <code class="docutils literal notranslate"><span class="pre">[num
 <li><p><code class="docutils literal notranslate"><span class="pre">w4a4-nvfp4</span></code>: UE4M3 encoding.</p></li>
 </ul>
 </p></li>
-<li><p><strong>sfb</strong> (<em>torch.Tensor</em>) – Scale factor for B, dtype uint8, same SfAtom layout as sfa,
+<li><p><strong>sfb</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Scale factor for B, dtype uint8, same SfAtom layout as sfa,
 shape [num_experts, N, sf_k].</p></li>
 <li><p><strong>masked_m</strong> (<em>torch.Tensor</em>) – [num_experts] int32. Actual valid token count per expert.</p></li>
 <li><p><strong>output</strong> (<em>torch.Tensor</em>) – [num_experts * max_m_per_expert, N] bfloat16 output. Written in-place.</p></li>
@@ -716,7 +721,9 @@ multiple of 128 when it is at most 128, else a multiple of 256,
 and K a multiple of 256.</p></li>
 <li><p><strong>sm_count</strong> (<em>int</em>) – Number of SMs to use (-1 for all available).</p></li>
 <li><p><strong>mode</strong> (<em>str</em>) – <code class="docutils literal notranslate"><span class="pre">&quot;w8a8-mxfp8&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-mxfp4&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;w4a4-nvfp4&quot;</span></code> or
-<code class="docutils literal notranslate"><span class="pre">&quot;w4a8-mxfp4&quot;</span></code> (FP8 activation x MXFP4 weight).</p></li>
+<code class="docutils literal notranslate"><span class="pre">&quot;w4a8-mxfp4&quot;</span></code> for quantized GEMM, or <code class="docutils literal notranslate"><span class="pre">&quot;bf16&quot;</span></code> for
+native BF16 GEMM (no quantization; pass <code class="docutils literal notranslate"><span class="pre">sfa=None,</span>
+<span class="pre">sfb=None</span></code>).</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
