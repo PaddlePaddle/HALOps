@@ -60,10 +60,7 @@ struct CollectiveMainloopMoE {
 
     // Runtime tensors and launch scalars.
     struct Arguments {
-        std::uint32_t num_tokens;
-        std::uint32_t hidden_size;
-        std::uint32_t latent_size;
-        std::uint32_t intermediate_size;
+        MoEProblemSize problem_size;
         const DataType::ElementA* input;
         const typename Traits::RouterGemm::MmaElement* router_weight;
         const typename Traits::RoutedUpGemm::MmaElement* expert_up_weights;
@@ -88,7 +85,7 @@ struct CollectiveMainloopMoE {
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* tail_out;
-        void* workspace;
+        Workspace workspace;
         std::uint32_t top_k;
         std::uint32_t tail_rank;
         ScoringFunc scoring_func;
@@ -99,15 +96,14 @@ struct CollectiveMainloopMoE {
         float situ_beta;
         float situ_linear_beta;
         MoELayouts layouts;
+        MoERuntime runtime;
         float tail_eps;
     };
 
     // Device-side launch parameters.
     struct Params {
-        std::uint32_t num_tokens;
-        std::uint32_t hidden_size;
-        std::uint32_t latent_size;
-        std::uint32_t intermediate_size;
+        MoEProblemSize problem_size;
+        MoERuntime runtime;
         const DataType::ElementA* __restrict__ input;
         const typename Traits::RoutedUpGemm::
             MmaElement* __restrict__ expert_weights_up;
@@ -135,9 +131,8 @@ struct CollectiveMainloopMoE {
         std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
         std::uint32_t* tail_epochs;
-        DataType::ElementOut* __restrict__ shared_out;
         DataType::ElementOut* tail_out;
-        void* __restrict__ scratchpad;
+        Workspace workspace;
         std::uint32_t top_k;
         ScoringFunc scoring_func;
         bool renormalize;
@@ -166,10 +161,8 @@ struct CollectiveMainloopMoE {
     // Builds the device parameters, including the TMA descriptors.
     static Params to_underlying_arguments(Arguments const& args) {
         Params params{};
-        params.num_tokens = args.num_tokens;
-        params.hidden_size = args.hidden_size;
-        params.latent_size = args.latent_size;
-        params.intermediate_size = args.intermediate_size;
+        auto const& problem = args.problem_size;
+        params.problem_size = problem;
         params.input = args.input;
         params.expert_weights_up = args.expert_up_weights;
         params.expert_scales_up = args.expert_up_weights_scale;
@@ -184,12 +177,8 @@ struct CollectiveMainloopMoE {
         params.tail_fc2_w8 = args.tail_fc2_w8;
         params.tail_fc2_scale = args.tail_fc2_scale;
         params.tail_norm_weight = args.tail_norm_weight;
-        // The shared expert's partial output lives in the workspace.
-        params.shared_out = reinterpret_cast<DataType::ElementOut*>(
-            static_cast<char*>(args.workspace) +
-            offsetof(Workspace, shared_down_out));
+        params.workspace = args.workspace;
         params.tail_out = args.tail_out;
-        params.scratchpad = args.workspace;
         for (int r = 0; r < TailGeometryT<Dims>::kTpSize; ++r) {
             params.tail_uc_base[r] = args.tail_uc_base[r];
         }
@@ -205,8 +194,11 @@ struct CollectiveMainloopMoE {
         params.situ_linear_beta = args.situ_linear_beta;
         params.tail_eps = args.tail_eps;
         params.layouts = args.layouts;
-        params.tail_shared_ctas = SharedDownGemmTraits<Dims>::kNumCtas;
+        params.runtime = args.runtime;
+        params.tail_shared_ctas = args.runtime.num_shared_ctas;
         params.tail_rank = args.tail_rank;
+
+        const std::uint64_t expert_width = problem.input_size();
 
         constexpr std::uint64_t kInputBytes = sizeof(DataType::ElementA);
         constexpr std::uint32_t kChunkElems =
@@ -216,20 +208,24 @@ struct CollectiveMainloopMoE {
         static_assert(
             kInputTileChunks * kChunkElems == Traits::SharedUpGemm::kTileShapeK,
             "the latent and shared up loads share one input box");
-        std::uint64_t input_shape[3] = {kChunkElems, args.num_tokens,
-                                        args.hidden_size / kChunkElems};
-        std::uint64_t input_strides[2] = {args.hidden_size * kInputBytes, 128u};
-        params.tma_input_desc =
-            CreateTmaDesc<3>("input", args.input, input_shape, input_strides,
-                             {kChunkElems, Dims::kNumTokens, kInputTileChunks});
-        params.tma_router_input_desc =
-            CreateTmaDesc<3>("router input", args.input, input_shape,
-                             input_strides, {kChunkElems, 8u, 4u});
+        std::uint64_t input_shape[3] = {kChunkElems, problem.num_tokens,
+                                        problem.hidden_size / kChunkElems};
+        std::uint64_t input_strides[2] = {problem.hidden_size * kInputBytes,
+                                          128u};
+        params.tma_input_desc = CreateTmaDesc<3>(
+            "input", args.input, input_shape, input_strides,
+            {kChunkElems, Traits::SharedUpGemm::kTileShapeN, kInputTileChunks});
+        params.tma_router_input_desc = CreateTmaDesc<3>(
+            "router input", args.input, input_shape, input_strides,
+            {kChunkElems, Traits::RouterGemm::kTileShapeN,
+             Traits::RouterGemm::MmaCore::kNumSwizzleBoxKs});
 
         std::uint64_t router_w_shape[3] = {
-            kChunkElems, Dims::kNumRouterGates * Dims::kNumExperts,
-            args.hidden_size / kChunkElems};
-        std::uint64_t router_w_strides[2] = {args.hidden_size * kInputBytes,
+            kChunkElems,
+            static_cast<std::uint64_t>(problem.num_router_gates) *
+                problem.num_experts,
+            problem.hidden_size / kChunkElems};
+        std::uint64_t router_w_strides[2] = {problem.hidden_size * kInputBytes,
                                              128u};
         std::uint32_t router_w_box[3] = {
             kChunkElems, Traits::RouterGemm::kTileShapeM,
@@ -245,14 +241,13 @@ struct CollectiveMainloopMoE {
             using UpGemm = typename Traits::RoutedUpGemm;
             constexpr std::uint64_t kUpBits =
                 cute::sizeof_bits_v<typename UpGemm::MmaElement>;
-            constexpr std::uint64_t kK = MoEInputSize<Dims>::value;
             constexpr std::uint32_t kSwizzleBoxK =
                 UpGemm::MmaCore::kSwizzleBoxK;
-            std::uint64_t up_w_shape[3] = {
-                kSwizzleBoxK,
-                std::uint64_t{Dims::kNumExperts} * 2u * Dims::kIntermediateSize,
-                kK / kSwizzleBoxK};
-            std::uint64_t up_w_strides[2] = {kK * kUpBits / 8u,
+            std::uint64_t up_w_shape[3] = {kSwizzleBoxK,
+                                           std::uint64_t{problem.num_experts} *
+                                               2u * problem.intermediate_size,
+                                           expert_width / kSwizzleBoxK};
+            std::uint64_t up_w_strides[2] = {expert_width * kUpBits / 8u,
                                              kSwizzleBoxK * kUpBits / 8u};
             std::uint32_t up_w_box[3] = {kSwizzleBoxK, UpGemm::kTileShapeM,
                                          UpGemm::MmaCore::kNumSwizzleBoxKs};
@@ -264,26 +259,29 @@ struct CollectiveMainloopMoE {
                 up_w_strides, up_w_box, /*use_swizzle=*/true, promotion);
         }
 
-        constexpr std::uint64_t kDownBytes =
-            std::uint64_t{Dims::kIntermediateSize} *
+        const std::uint64_t kDownBytes =
+            std::uint64_t{problem.intermediate_size} *
             cute::sizeof_bits_v<typename Traits::RoutedDownGemm::MmaElement> /
             8u;
         std::uint64_t down_w_shape[2] = {
-            Dims::kIntermediateSize,
-            Dims::kNumExperts * MoEInputSize<Dims>::value};
-        params.tma_down_weights_desc = CreateTmaDesc<2>(
-            "routed_down weights", args.expert_down_weights, down_w_shape,
-            {kDownBytes}, {128u, Traits::RoutedDownGemm::kTileShapeM});
+            problem.intermediate_size,
+            std::uint64_t{problem.num_experts} * expert_width};
+        using Down = typename Traits::RoutedDownGemm;
+        const auto tiles_per_load =
+            Down::tiles_per_load(args.runtime.down_m_tiles_per_task);
+        params.tma_down_weights_desc =
+            CreateTmaDesc<2>("routed_down weights", args.expert_down_weights,
+                             down_w_shape, {kDownBytes},
+                             {Traits::RoutedDownGemm::kTileShapeK,
+                              Down::kTileShapeM * tiles_per_load});
         if constexpr (Traits::RoutedDownGemm::MmaCore::kUseBlockscaled) {
             if (args.layouts.routed_down_scale != ScaleLayout::kPlain) {
                 // One box carries every row atom of a K tile: [16-byte words][K
                 // slab][row atom].
-                using DownGemm = typename Traits::RoutedDownGemm;
-                constexpr std::uint64_t kSfKBlocksPerRow =
-                    std::uint64_t{DownGemm::kGemmK} / 128u;
-                constexpr std::uint64_t kAtomRows =
-                    std::uint64_t{Dims::kNumExperts} *
-                    (DownGemm::kGemmM / 128u);
+                const std::uint64_t kSfKBlocksPerRow =
+                    std::uint64_t{problem.intermediate_size} / 128u;
+                const std::uint64_t kAtomRows =
+                    std::uint64_t{problem.num_experts} * (expert_width / 128u);
                 std::uint64_t down_scale_shape[3] = {128u, kSfKBlocksPerRow,
                                                      kAtomRows};
                 std::uint64_t down_scale_strides[2] = {512u,
@@ -293,18 +291,18 @@ struct CollectiveMainloopMoE {
                     reinterpret_cast<const std::uint32_t*>(
                         args.expert_down_weights_scale),
                     down_scale_shape, down_scale_strides,
-                    {128u, 1u, DownGemm::ScaleTraits::kNumSfaAtoms}, false);
+                    {128u, 1u,
+                     Down::ScaleTraits::kNumSfaAtoms * tiles_per_load},
+                    false);
             }
         }
-        std::uint64_t down_x_shape[2] = {Dims::kIntermediateSize,
-                                         Workspace::kMaxRoutedRows};
-        params.tma_down_activations_desc = CreateTmaDesc<2>(
-            "routed_down input",
-            reinterpret_cast<const DataType::ElementQA*>(
-                static_cast<const char*>(args.workspace) +
-                Workspace::kUpOutFp8Offset),
-            down_x_shape, {std::uint64_t{Dims::kIntermediateSize}},
-            {128u, args.num_tokens});
+        const auto& routed_up_out = args.workspace.routed_up_out.values;
+        params.tma_down_activations_desc =
+            CreateTmaDesc<2>("routed_down input", routed_up_out.data,
+                             {routed_up_out.shape[1], routed_up_out.shape[0]},
+                             {std::uint64_t{routed_up_out.shape[1]} *
+                              sizeof(*routed_up_out.data)},
+                             {128u, problem.num_tokens});
 
         using SharedUp = typename Traits::SharedUpGemm;
         constexpr std::uint64_t kSharedUpElemBytes =
@@ -314,10 +312,10 @@ struct CollectiveMainloopMoE {
             constexpr std::uint32_t kSwizzleBoxK =
                 SharedUp::MmaCore::kSwizzleBoxK;
             std::uint64_t shared_up_w_shape[3] = {
-                kSwizzleBoxK, std::uint64_t{Dims::kIntermediateSize} * 2u,
-                Dims::kHiddenSize / kSwizzleBoxK};
+                kSwizzleBoxK, std::uint64_t{problem.intermediate_size} * 2u,
+                std::uint64_t{problem.hidden_size} / kSwizzleBoxK};
             std::uint64_t shared_up_w_strides[2] = {
-                std::uint64_t{Dims::kHiddenSize} * kSharedUpElemBytes,
+                std::uint64_t{problem.hidden_size} * kSharedUpElemBytes,
                 std::uint64_t{kSwizzleBoxK} * kSharedUpElemBytes};
             params.tma_shared_up_desc =
                 CreateTmaDesc<3>("shared_up weights", args.shared_up_weight,
@@ -328,14 +326,14 @@ struct CollectiveMainloopMoE {
         }
         params.tma_shared_down_desc =
             CreateTmaDesc<2>("shared_down weights", args.shared_down_weight,
-                             {Dims::kIntermediateSize, Dims::kHiddenSize},
-                             {std::uint64_t{Dims::kIntermediateSize}},
+                             {problem.intermediate_size, problem.hidden_size},
+                             {std::uint64_t{problem.intermediate_size}},
                              {128u, Traits::SharedDownGemm::kTileShapeM});
         if constexpr (Traits::SharedDownGemm::MmaCore::kUseBlockscaled) {
-            constexpr std::uint64_t kSharedDownSlabs =
-                Dims::kIntermediateSize / 128u;
-            constexpr std::uint64_t kSharedDownAtomRows =
-                Dims::kHiddenSize / 128u;
+            const std::uint64_t kSharedDownSlabs =
+                problem.intermediate_size / 128u;
+            const std::uint64_t kSharedDownAtomRows =
+                problem.hidden_size / 128u;
             if (args.layouts.shared_down_scale == ScaleLayout::kSfAtom) {
                 std::uint64_t shared_down_scale_shape[3] = {
                     128u, kSharedDownSlabs, kSharedDownAtomRows};
@@ -356,13 +354,13 @@ struct CollectiveMainloopMoE {
             using LatentGemm = typename Traits::LatentDownGemm;
             constexpr std::uint64_t kLatentElemBits =
                 cute::sizeof_bits_v<typename LatentGemm::MmaElement>;
-            constexpr std::uint64_t kLatentBytes =
-                std::uint64_t{Dims::kHiddenSize} * kLatentElemBits / 8u;
+            const std::uint64_t kLatentBytes =
+                std::uint64_t{problem.hidden_size} * kLatentElemBits / 8u;
             constexpr std::uint32_t kLatentChunkK =
                 LatentGemm::MmaCore::kSwizzleBoxK;
             std::uint64_t latent_down_w_shape[3] = {
-                kLatentChunkK, Dims::kLatentSize,
-                Dims::kHiddenSize / kLatentChunkK};
+                kLatentChunkK, problem.latent_size,
+                std::uint64_t{problem.hidden_size} / kLatentChunkK};
             std::uint64_t latent_down_w_strides[2] = {
                 kLatentBytes,
                 std::uint64_t{kLatentChunkK} * kLatentElemBits / 8u};
@@ -379,12 +377,12 @@ struct CollectiveMainloopMoE {
     // Run latent down projection on its assigned CTAs.
     __device__ void run_latent_down(Params const& params,
                                     SharedStorage* __restrict__ smem) {
-        if constexpr (Traits::kUseLatent) {
+        if (params.problem_size.use_latent) {
             Latent::run(params.tma_latent_down_weight_desc,
                         params.tma_input_desc, params.latent_down_weight_scale,
-                        reinterpret_cast<Workspace*>(params.scratchpad), smem,
-                        params.layouts.latent_down_scale,
-                        static_cast<std::uint32_t>(params.num_tokens));
+                        &params.workspace, smem,
+                        params.layouts.latent_down_scale, params.problem_size,
+                        params.runtime);
         }
     }
 
@@ -395,44 +393,41 @@ struct CollectiveMainloopMoE {
         using Up = SharedUpProjection<Traits>;
         using Down = SharedDownProjection<Traits>;
 
-        if (!Shared::is_shared_cta()) return;
+        if (!params.runtime.is_shared_cta()) return;
 
-        auto* workspace = reinterpret_cast<Workspace*>(params.scratchpad);
-        const std::uint32_t batch_size =
-            static_cast<std::uint32_t>(params.num_tokens);
-        if (Shared::cta_idx() < Shared::kNumUpCtas) {
-            Up::run(params.tma_shared_up_desc, params.tma_input_desc,
-                    params.shared_up_scale, workspace, smem, batch_size,
-                    params.activation, params.situ_beta,
-                    params.situ_linear_beta);
-        }
+        auto* workspace = &params.workspace;
+        Up::run(params.tma_shared_up_desc, params.tma_input_desc,
+                params.shared_up_scale, workspace, smem, params.problem_size,
+                params.activation, params.situ_beta, params.situ_linear_beta,
+                params.runtime);
         Down::run(params.tma_shared_down_desc,
                   params.tma_shared_down_scale_desc, params.shared_down_scale,
-                  params.shared_out, workspace, smem,
-                  params.layouts.shared_down_scale, batch_size);
+                  workspace, smem, params.layouts.shared_down_scale,
+                  params.problem_size, params.runtime);
         __syncthreads();
         if (threadIdx.x == 0u) {
             __threadfence();
-            workspace->cta_comm.publish_shared_down_done(smem->launch_parity,
-                                                         1u);
+            workspace->cta_comm->publish_shared_down_tasks(smem->launch_parity,
+                                                           1u);
         }
     }
 
     // Compute router logits and build routing tables.
-    __device__ static void run_router_topk(Params const& params,
-                                           Workspace* __restrict__ workspace,
-                                           SharedStorage* __restrict__ smem,
-                                           std::uint32_t lane_idx) {
+    __device__ static void run_router_topk(
+        Params const& params, Workspace const* __restrict__ workspace,
+        SharedStorage* __restrict__ smem, std::uint32_t lane_idx) {
         constexpr std::uint32_t kExpertsPerThread = Dims::kNumExperts / 32u;
 
         // Use one warp per token; cluster pairs divide wider token batches.
-        const bool coop_topk = Traits::kClusterSize >= 2u &&
-                               params.num_tokens > WarpRole::kCalcWarpCount;
+        const bool coop_topk =
+            params.runtime.cluster_size >= 2u &&
+            params.problem_size.num_tokens > WarpRole::kCalcWarpCount;
         const auto correction_bias =
             load_correction_bias<kExpertsPerThread>(params.correction_bias);
         if (threadIdx.x == 0u) {
-            workspace->cta_comm.wait_router_tasks(smem->launch_parity,
-                                                  Traits::RouterGemm::kNumCtas);
+            workspace->cta_comm->wait_router_tasks(
+                smem->launch_parity, params.runtime.num_router_ctas *
+                                         params.runtime.num_router_gates);
         }
         WarpRole::sync_calc_threads();
         const std::uint32_t calc_warp_idx = WarpRole::get_calc_warp_idx();
@@ -443,15 +438,17 @@ struct CollectiveMainloopMoE {
         const std::uint32_t tok_base =
             coop_topk ? (blockIdx.x % 2u) * kTokensPerCta : 0u;
         const std::uint32_t tok_end =
-            coop_topk ? min(tok_base + kTokensPerCta, params.num_tokens)
-                      : params.num_tokens;
+            coop_topk
+                ? min(tok_base + kTokensPerCta, params.problem_size.num_tokens)
+                : params.problem_size.num_tokens;
         // One call site keeps a single copy of the selection code.
 #pragma unroll 1
         for (std::uint32_t tok = tok_base + calc_warp_idx; tok < tok_end;
              tok += WarpRole::kCalcWarpCount) {
             topk_one_token<Dims, kExpertsPerThread>(
                 tok, params.top_k, params.scoring_func, params.renormalize,
-                correction_bias, params.per_expert_scale, workspace, smem);
+                params.runtime.num_router_gates, correction_bias,
+                params.per_expert_scale, workspace, smem);
         }
         WarpRole::sync_calc_threads();
         if (coop_topk) {
@@ -459,7 +456,7 @@ struct CollectiveMainloopMoE {
             if (calc_warp_idx == 0u) {
                 using Coop = decltype(smem->barriers.router_coop);
                 const std::uint32_t peer_rank =
-                    (blockIdx.x % Traits::kClusterSize) ^ 1u;
+                    cute::block_rank_in_cluster() ^ 1u;
                 if (lane_idx == 0u) {
                     smem->barriers.router_coop.arrive();
                     Coop::arrive_remote(
@@ -500,23 +497,22 @@ struct CollectiveMainloopMoE {
 
     __device__ void run_router(Params const& params,
                                SharedStorage* __restrict__ smem) {
-        Workspace* __restrict__ workspace =
-            reinterpret_cast<Workspace*>(params.scratchpad);
-        if (Router::is_router_cta()) {
+        Workspace const* __restrict__ workspace = &params.workspace;
+        if (params.runtime.is_router_cta()) {
             Router::run(params.tma_router_weights_desc,
                         params.tma_router_input_desc, workspace, smem,
-                        params.scoring_func);
+                        params.scoring_func, params.problem_size);
         }
 
         // Router CTAs build their tables; other CTAs copy the tables published
         // by CTA 0.
-        const bool reads_published_tables = !Router::is_router_cta();
+        const bool reads_published_tables = !params.runtime.is_router_cta();
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         if (!reads_published_tables) {
             if (WarpRole::is_calc_warp(WarpRole::get_warp_idx())) {
                 run_router_topk(params, workspace, smem, lane_idx);
-                prepare_routing_tables<Dims>(params.num_tokens, params.top_k,
-                                             smem);
+                prepare_routing_tables<Dims>(params.problem_size.num_tokens,
+                                             params.top_k, smem);
                 // Block 0 hands its finished tables to the other blocks.
                 if (blockIdx.x == 0u && WarpRole::get_calc_warp_idx() == 0u) {
                     publish_routing_tables(workspace, smem, lane_idx);
@@ -530,15 +526,15 @@ struct CollectiveMainloopMoE {
 
     // CTA 0 publishes routing tables in lane-strided word slices.
     __device__ static __forceinline__ void publish_routing_tables(
-        Workspace* __restrict__ workspace, SharedStorage* __restrict__ smem,
-        std::uint32_t lane_idx) {
+        Workspace const* __restrict__ workspace,
+        SharedStorage* __restrict__ smem, std::uint32_t lane_idx) {
         constexpr std::uint32_t kPerLane =
             (kRoutingTableWords + WarpRole::kThreadsPerWarp - 1u) /
             WarpRole::kThreadsPerWarp;
         const std::uint32_t* src =
             reinterpret_cast<const std::uint32_t*>(&smem->routing);
         std::uint32_t* dst =
-            reinterpret_cast<std::uint32_t*>(&workspace->router_tables);
+            reinterpret_cast<std::uint32_t*>(workspace->router_tables);
         // Every lane's build stores land before the copy reads them.
         __syncwarp();
         std::uint32_t words[kPerLane];
@@ -552,8 +548,8 @@ struct CollectiveMainloopMoE {
             const std::uint32_t i = lane_idx + j * WarpRole::kThreadsPerWarp;
             if (i < kRoutingTableWords) dst[i] = words[j];
         }
-        workspace->cta_comm.publish_router_table_slice(smem->launch_parity,
-                                                       lane_idx);
+        workspace->cta_comm->publish_router_table_slice(smem->launch_parity,
+                                                        lane_idx);
     }
 
     // Each lane acquires and copies its routing-table slice before storing it.
@@ -563,10 +559,10 @@ struct CollectiveMainloopMoE {
         constexpr std::uint32_t kPerLane =
             (kRoutingTableWords + WarpRole::kThreadsPerWarp - 1u) /
             WarpRole::kThreadsPerWarp;
-        workspace->cta_comm.wait_router_table_slice(smem->launch_parity,
-                                                    lane_idx);
+        workspace->cta_comm->wait_router_table_slice(smem->launch_parity,
+                                                     lane_idx);
         const std::uint32_t* src =
-            reinterpret_cast<const std::uint32_t*>(&workspace->router_tables);
+            reinterpret_cast<const std::uint32_t*>(workspace->router_tables);
         std::uint32_t* dst = reinterpret_cast<std::uint32_t*>(&smem->routing);
         std::uint32_t words[kPerLane];
 #pragma unroll
@@ -582,55 +578,44 @@ struct CollectiveMainloopMoE {
         __syncwarp();
     }
 
-    // Copy quantized latent output and scales into routed-up staging.
-    __device__ static void load_quantized_activation(
-        Workspace* __restrict__ workspace, SharedStorage* __restrict__ smem) {
-        using Quantized = decltype(smem->routed_experts.quantized_input);
-        constexpr std::uint32_t kFp8Bytes =
-            static_cast<std::uint32_t>(sizeof(Quantized::data));
-        constexpr std::uint32_t kScaleBytes =
-            static_cast<std::uint32_t>(sizeof(Quantized::scale));
-        smem->barriers.routed.up_input_ready.arrive(0u,
-                                                    kFp8Bytes + kScaleBytes);
-        tma_load_1d(workspace->latent_down_out.data_ptr(), kFp8Bytes,
-                    &smem->routed_experts.quantized_input.data[0][0][0][0],
-                    smem->barriers.routed.up_input_ready.raw(0u));
-        tma_load_1d(workspace->latent_down_out.scale_ptr(), kScaleBytes,
-                    &smem->routed_experts.quantized_input.scale[0][0],
-                    smem->barriers.routed.up_input_ready.raw(0u));
-    }
-
     // Phase 2: up-projection over this block's tasks, as enumerated by `sched`.
     __device__ void run_up(Params const& params,
                            SharedStorage* __restrict__ smem,
                            TaskScheduler<KernelTraits>& sched) {
-        Workspace* __restrict__ workspace =
-            reinterpret_cast<Workspace*>(params.scratchpad);
+        Workspace const* __restrict__ workspace = &params.workspace;
         if (WarpRole::is_other_loader_thread()) {
-            if constexpr (Traits::kUseLatent) {
-                workspace->cta_comm.wait_latent_tasks(
-                    smem->launch_parity, Traits::LatentDownGemm::kNumCtas);
+            if (params.problem_size.use_latent) {
+                std::uint32_t num_latent_tasks =
+                    params.problem_size.latent_size /
+                    Traits::LatentDownGemm::kTileShapeM;
+                workspace->cta_comm->wait_latent_tasks(smem->launch_parity,
+                                                       num_latent_tasks);
                 // Order cross-CTA stores before TMA reads.
                 fence_proxy_async_global();
             }
-            load_quantized_activation(workspace, smem);
         }
         RoutedUpProjection<KernelTraits>::run(
-            params.expert_scales_up, params.num_tokens, params.activation,
-            params.situ_beta, params.situ_linear_beta, workspace, smem,
-            params.tma_up_weights_desc, sched, get_tma_cache_hint(true));
+            params.expert_scales_up, params.activation, params.situ_beta,
+            params.situ_linear_beta, workspace, smem,
+            params.tma_up_weights_desc, sched, params.problem_size,
+            get_tma_cache_hint(true));
     }
 
-    // Run scheduled down-projection tasks.
-    __device__ void run_down(Params const& params,
-                             SharedStorage* __restrict__ smem,
-                             TaskScheduler<KernelTraits>& sched) {
+    // Run scheduled down-projection tasks and combine their outputs.
+    template <typename MTilesPerTask>
+    __device__ __forceinline__ void run_down_and_combine(
+        Params const& params, SharedStorage* __restrict__ smem,
+        TaskScheduler<KernelTraits>& sched, MTilesPerTask m_tiles_per_task) {
+        const auto num_k_tiles = params.problem_size.intermediate_size /
+                                 Traits::RoutedDownGemm::kTileShapeK;
         RoutedDownProjection<KernelTraits>::run(
-            params.expert_scales_down,
-            reinterpret_cast<Workspace*>(params.scratchpad), smem,
+            params.expert_scales_down, &params.workspace, smem,
             params.layouts.routed_down_scale, params.tma_down_weights_desc,
-            params.tma_down_scale_desc, params.tma_down_activations_desc,
-            params.num_tokens, sched, get_tma_cache_hint(true));
+            params.tma_down_scale_desc, params.tma_down_activations_desc, sched,
+            params.problem_size, m_tiles_per_task, num_k_tiles,
+            get_tma_cache_hint(true));
+        prefetch_tail_weights(params);
+        combine(params, smem, sched.cta_group(), m_tiles_per_task);
     }
 
     // Prefetch the TMA descriptors.
@@ -651,8 +636,7 @@ struct CollectiveMainloopMoE {
     // Initialize barriers, TMEM, descriptor cache and launch parity.
     __device__ void initialize(Params const& params,
                                SharedStorage* __restrict__ smem) {
-        Workspace* __restrict__ workspace =
-            reinterpret_cast<Workspace*>(params.scratchpad);
+        Workspace const* __restrict__ workspace = &params.workspace;
         const std::uint32_t warp_idx = WarpRole::get_warp_idx();
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
 
@@ -660,14 +644,14 @@ struct CollectiveMainloopMoE {
         // previous kernel writes, so it overlaps that kernel under PDL.
         if (WarpRole::is_tmem_warp(warp_idx)) {
             // TMEM allocation issued by ONE fully-active warp.
-            tmem_alloc(Traits::kTmemColumns, &smem->tmem_ptr);
+            tmem_alloc(MoETmemPlan<Dims>::kTmemColumns, &smem->tmem_ptr);
         } else if (warp_idx == 1 && lane_idx == 0) {
             // Only this block's prologue role's barriers; a router block's
             // loader warp initializes the router ring itself.
-            if (Latent::is_latent_cta()) {
+            if (params.runtime.is_latent_cta()) {
                 smem->barriers.latent_down.init(
                     static_cast<int>(WarpRole::kCalcWarpCount));
-            } else if (SharedUpProjectionBase<Traits>::is_shared_cta()) {
+            } else if (params.runtime.is_shared_cta()) {
                 smem->barriers.init_shared_ring();
             }
             cutlass::arch::fence_barrier_init();
@@ -677,22 +661,22 @@ struct CollectiveMainloopMoE {
             smem->barriers.routed.init();
             cutlass::arch::fence_barrier_init();
         } else if (WarpRole::is_weight_loader_warp(warp_idx) &&
-                   Router::is_router_cta()) {
+                   params.runtime.is_router_cta()) {
             Router::prefetch_first_weight_tiles(params.tma_router_weights_desc,
-                                                smem);
-        } else if (warp_idx == 3 && Router::is_router_cta()) {
+                                                smem, params.problem_size);
+        } else if (warp_idx == 3 && params.runtime.is_router_cta()) {
             prefetch_routing_vectors<Dims>(params.correction_bias,
                                            params.per_expert_scale);
         }
 
         pdl_wait();
         if (WarpRole::is_weight_loader_warp(warp_idx) &&
-            Router::is_router_cta()) {
+            params.runtime.is_router_cta()) {
             Router::prefetch_first_input_tiles(params.tma_router_input_desc,
-                                               smem);
+                                               smem, params.problem_size);
         }
         if (warp_idx == 3 && lane_idx == 0) {
-            smem->launch_parity = workspace->cta_comm.claim_parity();
+            smem->launch_parity = workspace->cta_comm->claim_parity();
             smem->down_tasks_claimed = 0u;
             smem->down_task_stores = 0u;
         }
@@ -704,43 +688,43 @@ struct CollectiveMainloopMoE {
             for (std::uint32_t rank = lane_idx;
                  rank < Workspace::kMaxRoutedRows;
                  rank += WarpRole::kThreadsPerWarp) {
-                workspace->cta_comm.reset_inactive(launch_parity, rank);
+                workspace->cta_comm->reset_inactive(launch_parity, rank);
             }
         }
     }
 
     // Wait for completed m-blocks and combine their partial outputs.
-    __device__ void combine(Params const& params,
-                            SharedStorage* __restrict__ smem,
-                            CtaGroup<Traits::kCtasPerExpert> const& cta_group) {
-        Workspace* __restrict__ workspace =
-            reinterpret_cast<Workspace*>(params.scratchpad);
-        const std::uint32_t batch_size = params.num_tokens;
-        constexpr std::uint32_t kDownOutputColsPerCta =
-            Traits::RoutedDownGemm::MmaCore::kTileShapeM;
+    __device__ __forceinline__ void combine(Params const& params,
+                                            SharedStorage* __restrict__ smem,
+                                            CtaGroup const& cta_group,
+                                            std::uint32_t m_tiles_per_task) {
+        Workspace const* __restrict__ workspace = &params.workspace;
+        const std::uint32_t batch_size = params.problem_size.num_tokens;
         // Groups partition the cells of m-block cta_idx_in_group.
         if (!cta_group.in_whole_group()) return;
         const std::uint32_t m_block = cta_group.cta_idx_in_group;
-        const std::uint32_t base_col = m_block * kDownOutputColsPerCta;
+        constexpr auto tile_m = Traits::RoutedDownGemm::kTileShapeM;
+        const auto cols_per_cta = tile_m * m_tiles_per_task;
+        const std::uint32_t base_col = m_block * cols_per_cta;
         const std::uint32_t first_cell =
             cta_group.group_idx * blockDim.x + threadIdx.x;
         const std::uint32_t cell_stride = cta_group.num_groups * blockDim.x;
-        const std::uint32_t num_cells = batch_size * kDownOutputColsPerCta;
+        const std::uint32_t num_cells = batch_size * cols_per_cta;
         const std::uint32_t top_k = params.top_k;
 
         // Every lane acquires readiness before pushing its output to the tail.
-        static_assert(kDownOutputColsPerCta % WarpRole::kThreadsPerWarp == 0u,
+        static_assert(tile_m % WarpRole::kThreadsPerWarp == 0u,
                       "a warp's combine cells must share one token");
         __syncwarp();
         for (std::uint32_t flat = first_cell; flat < num_cells;
              flat += cell_stride) {
-            const std::uint32_t tok = flat / kDownOutputColsPerCta;
-            workspace->cta_comm.wait_down_out_field(
+            const auto tok = flat / cols_per_cta;
+            const auto col = flat % cols_per_cta;
+            workspace->cta_comm->wait_down_out_field(
                 smem->launch_parity, m_block,
                 tok * PackedTokenCounts<Dims>::kBits,
                 PackedTokenCounts<Dims>::kMask, top_k);
-            emit_cell(params, workspace, tok,
-                      base_col + flat % kDownOutputColsPerCta, top_k,
+            emit_cell(params, workspace, tok, base_col + col, top_k,
                       smem->tail_parity);
         }
     }
@@ -750,22 +734,21 @@ struct CollectiveMainloopMoE {
         Tail::prefetch_weights(params);
     }
 
-    __device__ void run_tail(
-        Params const& params, SharedStorage* __restrict__ smem,
-        CtaGroup<Traits::kCtasPerExpert> const& cta_group) {
-        Tail::run(params, reinterpret_cast<Workspace*>(params.scratchpad), smem,
-                  cta_group);
+    __device__ void run_tail(Params const& params,
+                             SharedStorage* __restrict__ smem,
+                             CtaGroup const& cta_group) {
+        Tail::run(params, &params.workspace, smem, cta_group);
     }
 
     // Sum a token's top-k output slots in rank order using FP32.
     __device__ static __forceinline__ float gather_value(
-        Workspace* __restrict__ workspace, std::uint32_t tok, std::uint32_t col,
-        std::uint32_t top_k) {
+        Workspace const* __restrict__ workspace, std::uint32_t tok,
+        std::uint32_t col, std::uint32_t top_k) {
         DataType::ElementOut slot_v[Dims::kMaxTopk];
 #pragma unroll
         for (std::uint32_t k = 0; k < Dims::kMaxTopk; ++k) {
             slot_v[k] =
-                workspace->routed_down_out.row(tok * Dims::kMaxTopk + k)[col];
+                workspace->routed_down_out(tok * Dims::kMaxTopk + k, col);
         }
         float v = 0.f;
 #pragma unroll
@@ -775,12 +758,10 @@ struct CollectiveMainloopMoE {
         return v;
     }
 
-    __device__ __forceinline__ void emit_cell(Params const& params,
-                                              Workspace* __restrict__ workspace,
-                                              std::uint32_t tok,
-                                              std::uint32_t col,
-                                              std::uint32_t top_k,
-                                              std::uint32_t tail_parity) {
+    __device__ __forceinline__ void emit_cell(
+        Params const& params, Workspace const* __restrict__ workspace,
+        std::uint32_t tok, std::uint32_t col, std::uint32_t top_k,
+        std::uint32_t tail_parity) {
         const DataType::ElementOut b = static_cast<DataType::ElementOut>(
             gather_value(workspace, tok, col, top_k));
         Tail::push_cell(params, tok, col, b, tail_parity);

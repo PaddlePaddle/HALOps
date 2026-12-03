@@ -377,16 +377,15 @@ struct TailGroup {
         int launchParity;
     };
 
-    __device__ static __forceinline__ Ctx make_ctx(const P& p, uint32_t cta,
-                                                   uint32_t tid,
-                                                   uint8_t* scratch, Sync sync,
-                                                   uint32_t launch_parity) {
+    __device__ static __forceinline__ Ctx make_ctx(
+        const P& p, const DataType::ElementOut* shared, uint32_t cta,
+        uint32_t tid, uint8_t* scratch, Sync sync, uint32_t launch_parity) {
         const int rank = int(p.tail_rank);
         const int grank = int(cta % TC::kGroupSize);
         const int chunk = rank * TC::kGroupSize + grank;
         return Ctx{p,
                    sync,
-                   p.shared_out,
+                   shared,
                    p.tail_uc_base[p.tail_rank] + TC::kSlotRegionBytes,
                    scratch + TC::kSmemWStage,
                    reinterpret_cast<uint64_t*>(scratch + TC::kSmemWBar),
@@ -395,7 +394,7 @@ struct TailGroup {
                    reinterpret_cast<float*>(scratch + TC::kSmemWarp),
                    reinterpret_cast<float*>(scratch + TC::kSmemPart),
                    reinterpret_cast<float*>(scratch + TC::kSmemCol),
-                   p.num_tokens,
+                   p.problem_size.num_tokens,
                    cta,
                    tid,
                    uint32_t(grank),
@@ -637,7 +636,9 @@ struct TailGroup {
                 const uint32_t tt = c.tid / kPer;
                 const uint32_t j = c.tid % kPer;
                 if (c.t0 + tt < c.m)
-                    ld_global_16B(vpre, c.shared + int64_t(c.t0 + tt) * H,
+                    ld_global_16B(vpre,
+                                  c.shared + int64_t(c.t0 + tt) *
+                                                 c.p.problem_size.hidden_size,
                                   round_c_vec(c, j));
             }
         }
@@ -726,7 +727,8 @@ struct TailGroup {
             if constexpr (kPrefetchC) {
                 v = vpre;
             } else {
-                ld_global_16B(v, c.shared + int64_t(t) * H, hv);
+                ld_global_16B(
+                    v, c.shared + int64_t(t) * p.problem_size.hidden_size, hv);
             }
             if (owned) {
 #pragma unroll
@@ -759,11 +761,11 @@ struct TailGroup {
         }
     }
 
-    __device__ static __forceinline__ void run(const P& p, uint32_t cta,
-                                               uint32_t tid, uint8_t* scratch,
-                                               Sync sync,
-                                               uint32_t launch_parity) {
-        const Ctx c = make_ctx(p, cta, tid, scratch, sync, launch_parity);
+    __device__ static __forceinline__ void run(
+        const P& p, const DataType::ElementOut* shared, uint32_t cta,
+        uint32_t tid, uint8_t* scratch, Sync sync, uint32_t launch_parity) {
+        const Ctx c =
+            make_ctx(p, shared, cta, tid, scratch, sync, launch_parity);
         const bool active = c.t0 < c.m;
         if (active) stage_weights(c);
         clear_xbuf(c);
@@ -780,12 +782,11 @@ struct TailGroup {
 };
 
 template <int WORLD, int L, int H, int MAXM, class TC, class P, class Sync>
-__device__ __forceinline__ void eb5_tail_group_body(const P& p, uint32_t cta,
-                                                    uint32_t tid,
-                                                    uint8_t* scratch, Sync sync,
-                                                    uint32_t launch_parity) {
-    TailGroup<WORLD, L, H, MAXM, TC, P, Sync>::run(p, cta, tid, scratch, sync,
-                                                   launch_parity);
+__device__ __forceinline__ void eb5_tail_group_body(
+    const P& p, const DataType::ElementOut* shared, uint32_t cta, uint32_t tid,
+    uint8_t* scratch, Sync sync, uint32_t launch_parity) {
+    TailGroup<WORLD, L, H, MAXM, TC, P, Sync>::run(p, shared, cta, tid, scratch,
+                                                   sync, launch_parity);
 }
 
 }  // namespace tail

@@ -120,9 +120,10 @@ __device__ static __forceinline__ void fence_proxy_async_global() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
-__device__ static __forceinline__ void global_red_add_u64(std::uint64_t* addr,
-                                                          std::uint64_t val) {
-    asm volatile("red.global.add.u64 [%0], %1;" ::"l"(addr), "l"(val)
+__device__ static __forceinline__ void global_red_add_release_u64(
+    std::uint64_t* addr, std::uint64_t val) {
+    asm volatile("red.release.gpu.global.add.u64 [%0], %1;" ::"l"(addr),
+                 "l"(val)
                  : "memory");
 }
 
@@ -166,7 +167,7 @@ __device__ static __forceinline__ void shared_red_add_release_u32(
         : "memory");
 }
 
-// Device-scope release ADD-reduction into a 32-bit word.
+// Device-scope release ADD-reduction into a 32-bit global word.
 __device__ static __forceinline__ void global_red_add_release_u32(
     uint32_t* addr, uint32_t v) {
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(addr), "r"(v)
