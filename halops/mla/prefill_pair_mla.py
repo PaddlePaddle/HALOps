@@ -55,6 +55,10 @@ def prefill_pair_mla(
     - compressed: ``a``'s list is a prefix of ``b``'s.  This holds for HCA
       and dense C4 but not for top-k lists (sparse C4); only HCA is tested.
 
+    Both fp8 pools are dequantized here, not in Python: one predq pass fills a
+    bf16 workspace with each request's compressed reference copy (capped at
+    512 MiB) and a compact chronological SWA span, which attention reads by TMA.
+
     Under CP round-robin pass the local request boundaries and
     ``swa_shift = cp``; padding rows go in one extra trailing request.
 
@@ -65,7 +69,8 @@ def prefill_pair_mla(
 
     The first call on a device allocates a persistent workspace, grown to the
     largest call: run the largest call before capturing a CUDA graph, and do
-    not run calls concurrently on one device.
+    not run calls concurrently on one device.  Superseded scratch stays alive,
+    so a graph captured earlier stays valid.
 
     Args:
         q: [T, 64, 512] or [T, 1, 64, 512] bfloat16, contiguous; with
@@ -75,10 +80,13 @@ def prefill_pair_mla(
             nope + 64 bf16 rope + 8 B UE8M0 scales per row, scales after a
             page's rows); power-of-two ``page_size``, page stride a multiple
             of 576 B.
-        swa_indices: [T, W] or [T, 1, W] int32 contiguous SWA row ids.
+        swa_indices: [T, W] or [T, 1, W] int32 contiguous SWA row ids, newest
+            first; ``W`` in [1, 128].  A negative id is an empty row.
         swa_lengths: [T] int32 valid SWA rows per token.
         c128_k_cache: Compressed cache, same layout as ``swa_k_cache``.
-        c128_indices: [T, Wc] or [T, 1, Wc] int32 contiguous row ids.
+        c128_indices: [T, Wc] or [T, 1, Wc] int32 contiguous row ids, oldest
+            first, ``Wc`` in [1, 2^29].  A negative id is an empty row, so
+            rows past the extend tokens may keep their -1 padding.
         c128_lengths: [T] int32 valid compressed rows per token.
         attn_sink: Optional [64] float32 per-head sink logits.
         softmax_scale: Scale of ``q k^T``.

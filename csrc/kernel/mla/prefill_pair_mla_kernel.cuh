@@ -16,6 +16,7 @@
 
 #include <cutlass/arch/reg_reconfig.h>
 
+#include <cstdio>
 #include <cute/arch/cluster_sm90.hpp>
 #include <cute/arch/tmem_allocator_sm100.hpp>
 
@@ -53,19 +54,18 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
         cutlass::arch::ClusterBarrier::init(&sm.idx_full[s], C::kIndexWarps);
         cutlass::arch::ClusterBarrier::init(
             &sm.idx_empty[s],
-            2 * C::kWarpsPerGroup);  // softmax + dequant
+            2 * C::kWarpsPerGroup);  // softmax + KV relay
     }
     for (int s = 0; s < C::kKvStages; ++s) {
-        // per index warp: the expect-tx arrival and one cp.async per lane
-        cutlass::arch::ClusterBarrier::init(&sm.raw_full[s],
-                                            C::kIndexWarps * (1 + C::kWarp));
+        // Each index warp arrives with the TMA expect-tx of its 32 rows.
+        cutlass::arch::ClusterBarrier::init(&sm.raw_full[s], C::kIndexWarps);
         cutlass::arch::ClusterBarrier::init(&sm.kv_full[s], kPairWarps);
         cutlass::arch::ClusterBarrier::init(&sm.kv_empty[s], 1);
     }
     cutlass::arch::fence_barrier_init();
 }
 
-// Warp groups: 0 softmax, 1 Q/O, 2 dequant, 3 QK^T, PV and index warps.
+// Warp groups: 0 softmax, 1 Q/O, 2 KV relay, 3 QK^T/PV/index.
 template <class C>
 CUTE_DEVICE void run_attention(const PairMlaParams& p,
                                const PairMlaMaps& maps) {
@@ -105,12 +105,8 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
         cutlass::arch::warpgroup_reg_alloc<C::kQoRegs>();
         qo_wg<C>(p, maps, sm, tmem, sink_log2, cta, t, cluster);
     } else if (wg == 2) {
-        cutlass::arch::warpgroup_reg_dealloc<C::kDequantRegs>();
-        if (cta == 0) {
-            dequant_wg<0, C>(sm, n, t);
-        } else {
-            dequant_wg<1, C>(sm, n, t);
-        }
+        cutlass::arch::warpgroup_reg_dealloc<C::kRelayRegs>();
+        relay_wg<C>(sm, n, t);
     } else {
         cutlass::arch::warpgroup_reg_dealloc<C::kAuxRegs>();
         if (warp == C::kQkWarp) {
@@ -136,11 +132,11 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
 // CTA c holds token c's Q and dims [256c, +256) of every key. A pair's keys
 // stream as its c128 then SWA rows in 64-key tiles; a pair split over
 // clusters is merged in store_o or by pair_mla_combine_kernel.
-template <bool kQst, bool kFp8, bool kQnr, class Dims>
+template <bool kQst, bool kQnr, class Dims>
 static __global__ void __launch_bounds__(PairMlaTraits<Dims>::kThreads, 1)
     pair_mla_kernel(const __grid_constant__ PairMlaParams p,
                     const __grid_constant__ PairMlaMaps maps) {
-    run_attention<Cfg<kQst, kFp8, kQnr, Dims>>(p, maps);
+    run_attention<Cfg<kQst, kQnr, Dims>>(p, maps);
 }
 
 // Combine kernel: block (plane, cta, c) merges the parts of the pair split
@@ -227,18 +223,18 @@ static __global__ void pair_mla_combine_kernel(
     pdl_trigger();
 }
 
-// Pre-dequant: the first blocks set c128_base per token, the others
-// dequantize each request's reference c128 list into its copy rows.
+// Native predq: per-token bases, c128 reference rows and the compact
+// oldest-first SWA spans.
 
-CUTE_DEVICE int c128_len(const PairMlaParams& p, int t) {
+CUTE_DEVICE int c128_len(const PredqParams& p, int t) {
     return max(min(__ldg(p.len[0] + t), p.ld[0]), 0);
 }
 
-CUTE_DEVICE int2 request_tokens(const PairMlaParams& p, int r) {
+CUTE_DEVICE int2 request_tokens(const PredqParams& p, int r) {
     return {__ldg(p.cu_seqlens + r), __ldg(p.cu_seqlens + r + 1)};
 }
 
-CUTE_DEVICE int request_of(const PairMlaParams& p, int t) {
+CUTE_DEVICE int request_of(const PredqParams& p, int t) {
     int lo = 0, hi = p.n_req;  // last request r with cu_seqlens[r] <= t
     while (hi - lo > 1) {
         const int mid = (lo + hi) / 2;
@@ -252,62 +248,119 @@ CUTE_DEVICE int request_of(const PairMlaParams& p, int t) {
 
 template <class C>
 static __global__ void __launch_bounds__(PredqTraits::kThreads)
-    predq_kernel(const __grid_constant__ PairMlaParams p) {
+    predq_kernel(const __grid_constant__ PredqParams p) {
     pdl_wait();
     const int warp = threadIdx.x / C::kWarp, lane = threadIdx.x % C::kWarp;
     const int check_blocks =
         (p.tokens + PredqTraits::kWarps - 1) / PredqTraits::kWarps;
     if (int(blockIdx.x) < check_blocks) {
-        const int t = blockIdx.x * PredqTraits::kWarps + warp;
-        if (t >= p.tokens) return;
-        const int r = request_of(p, t), ref = request_tokens(p, r).y - 1;
-        const int len = c128_len(p, t);
-        bool bad = len > c128_len(p, ref);
-        if (!bad && t != ref) {
-            const int* const mine = p.idx[0] + int64_t(t) * p.ld[0];
-            const int* const theirs = p.idx[0] + int64_t(ref) * p.ld[0];
-            int j = 0;
-            if ((p.ld[0] & 3) == 0 &&
-                (reinterpret_cast<uintptr_t>(p.idx[0]) & 15) == 0) {
-                const int4* const m4 = reinterpret_cast<const int4*>(mine);
-                const int4* const t4 = reinterpret_cast<const int4*>(theirs);
-                const int n4 = len / 4;
-#pragma unroll 4
-                for (int k = lane; k < n4; k += C::kWarp) {
-                    const int4 x = __ldg(m4 + k), y = __ldg(t4 + k);
-                    bad |= x.x != y.x || x.y != y.y || x.z != y.z || x.w != y.w;
-                }
-                j = n4 * 4;
+        bool warp_bad = false;
+        const auto check = [&]() {
+            const int t = blockIdx.x * PredqTraits::kWarps + warp;
+            if (t >= p.tokens) return;
+            const int r = request_of(p, t);
+            const int2 tok = request_tokens(p, r);
+            const int ref = tok.y - 1;
+            const int len = c128_len(p, t);
+            const int raw0 = __ldg(p.len[0] + t), raw1 = __ldg(p.len[1] + t);
+            const int sl = max(min(raw1, p.ld[1]), 0);
+            if (lane == 0) {
+                p.c128_base[t] = r * p.c128_rows;
+                p.swa_base[t] = p.n_req * p.c128_rows + t * p.swa_shift +
+                                r * (p.ld[1] - p.swa_shift) + p.ld[1] - sl;
             }
-            for (j += lane; j < len; j += C::kWarp) {
-                bad |= __ldg(mine + j) != __ldg(theirs + j);
+            // Raw lengths drive the c128 row reads: they must nest and fit the
+            // index width.  Bad key ids need no check -- predq zeroes the row.
+            bool bad =
+                len > c128_len(p, ref) || raw0 > p.ld[0] || raw1 > p.ld[1];
+            // Tail anchor: two loads catch a resized or shifted list.
+            if (!bad && len > 0 && t != ref && lane == 0) {
+                const int mine =
+                    __ldg(p.idx[0] + int64_t(t) * p.ld[0] + len - 1);
+                const int peer =
+                    __ldg(p.idx[0] + int64_t(ref) * p.ld[0] + len - 1);
+                bad = mine >= 0 && peer >= 0 && mine != peer;
             }
+            warp_bad = __any_sync(~0u, bad);
+        };
+        check();
+        // Not recoverable downstream: trap, and the error surfaces at sync.
+        if (__syncthreads_or(warp_bad)) {
+            if (threadIdx.x == 0) {
+                printf(
+                    "prefill_pair_mla: invalid KV metadata for tokens [%d, "
+                    "%d): "
+                    "a request's c128 lists must share one prefix and lengths "
+                    "must fit the index width\n",
+                    int(blockIdx.x) * PredqTraits::kWarps,
+                    min(int(blockIdx.x + 1) * PredqTraits::kWarps, p.tokens));
+            }
+            __trap();
         }
-        bad = __any_sync(~0u, bad);
-        if (lane == 0) p.c128_base[t] = bad ? -1 : r * p.c128_rows;
         return;
     }
     const int64_t g =
         int64_t(blockIdx.x - check_blocks) * PredqTraits::kWarps + warp;
-    const int r = int(g / p.c128_rows), j = int(g % p.c128_rows);
-    const int2 tok = request_tokens(p, r);
-    if (tok.y <= tok.x || j >= c128_len(p, tok.y - 1)) return;
-    const int key = __ldg(p.idx[0] + int64_t(tok.y - 1) * p.ld[0] + j);
-    uint4* const dst = reinterpret_cast<uint4*>(p.c128_bf + g * C::kDim);
-    if (key < 0 || key >= p.pool_tokens[0]) {
+    const int64_t c_rows = int64_t(p.n_req) * p.c128_rows;
+    if (g >= c_rows + p.swa_rows) return;
+    const int seg = g < c_rows ? 0 : 1;
+    int key = -1;
+    uint4* dst;
+    if (seg == 0) {
+        const int r = int(g / p.c128_rows), j = int(g % p.c128_rows);
+        const int2 tok = request_tokens(p, r);
+        if (tok.y <= tok.x || j >= c128_len(p, tok.y - 1)) return;
+        key = __ldg(p.idx[0] + int64_t(tok.y - 1) * p.ld[0] + j);
+        dst = reinterpret_cast<uint4*>(p.c128_bf + g * C::kDim);
+    } else {
+        const int sw = int(g - c_rows);
+        int lo = 0, hi = p.n_req;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) / 2;
+            if (__ldg(p.cu_seqlens + mid) * p.swa_shift +
+                    mid * (p.ld[1] - p.swa_shift) <=
+                sw)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const int2 tok = request_tokens(p, lo);
+        const int s = p.swa_shift;
+        const int j = sw - tok.x * s - lo * (p.ld[1] - s);
+        // A request needs n_query * s + W - s shared rows, not n_query * W.
+        // Recover a row from the earliest nonempty query containing it. This
+        // also handles short initial windows and an empty first query.
+        int t = tok.x + max((j - (p.ld[1] - 1) + s - 1) / s, 0);
+        int slot = (t - tok.x) * s + p.ld[1] - 1 - j;
+        for (; t < tok.y && slot < p.ld[1]; ++t, slot += s) {
+            const int len = max(min(__ldg(p.len[1] + t), p.ld[1]), 0);
+            if (slot < len) {
+                const int candidate =
+                    __ldg(p.idx[1] + int64_t(t) * p.ld[1] + slot);
+                // A hole in one query must not erase another query's valid
+                // use of the same chronological row.
+                if (candidate >= 0 && candidate < p.pool_tokens[1]) {
+                    key = candidate;
+                    break;
+                }
+            }
+        }
+        dst = reinterpret_cast<uint4*>(p.swa_bf + int64_t(sw) * C::kDim);
+    }
+    if (key < 0 || key >= p.pool_tokens[seg]) {
         dst[lane] = uint4{0, 0, 0, 0};
         dst[lane + C::kWarp] = uint4{0, 0, 0, 0};
         return;
     }
-    const int64_t page = key >> p.page_shift[0];
-    const int row = key & ((1 << p.page_shift[0]) - 1);
-    const uint8_t* const base = p.pool[0] + page * p.pool_stride[0];
+    const int64_t page = key >> p.page_shift[seg];
+    const int row = key & ((1 << p.page_shift[seg]) - 1);
+    const uint8_t* const base = p.pool[seg] + page * p.pool_stride[seg];
     const uint8_t* const src = base + int64_t(row) * C::kRowBytes;
     constexpr int kFp8Lanes = C::kNope / C::kChunk;
     if (lane < kFp8Lanes) {
         const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
         const uint8_t e8 =
-            __ldg(base + (int64_t(1) << p.page_shift[0]) * C::kRowBytes +
+            __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                   row * C::kSfBytes + lane * C::kChunk / C::kBlockDims);
         dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
         dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);

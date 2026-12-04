@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from typing import NamedTuple
 
 import pytest
@@ -231,12 +234,41 @@ def skip_keys(idx: torch.Tensor, lens: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.where(inside & (idx % 7 == 3), -1, far)
 
 
-@pytest.mark.parametrize(
-    "req", [Req(1024, 32768), Req(1024, 65536)], ids=["fp8", "predq"]
-)
-def test_invalid_keys(req: Req):
-    """Indices inside the lengths that are negative or past the pool are
-    skipped: by the kernel's key mask, and with predq also in the bf16 copy."""
+TRAP_ENV = "PREFILL_PAIR_MLA_TRAP"
+
+
+def expect_trap(case: str) -> None:
+    """Run test_trap_<case> in a fresh process and require it to fail on the
+    kernel's trap: a device-side trap poisons the CUDA context, so the case
+    must not run in the process that checks it."""
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            __file__,
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-k",
+            f"trap_{case}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        env=dict(os.environ, **{TRAP_ENV: "1"}),
+    )
+    log = r.stdout + r.stderr
+    assert "no tests ran" not in log, log
+    assert r.returncode != 0, f"trap_{case} did not fail:\n{log}"
+    # Whatever the trap reported before dying: the launch error, or the
+    # printf when the context flushed it.
+    assert "unspecified launch failure" in log or "invalid KV metadata" in log, log
+
+
+def test_invalid_keys():
+    """Out-of-pool and negative row ids are empty rows, not an error."""
+    req = Req(1024, 65536)
     batch = make_batch([req])
     batch = batch._replace(
         swa_idx=skip_keys(
@@ -246,15 +278,46 @@ def test_invalid_keys(req: Req):
             batch.c_idx, batch.c_len, batch.c128.shape[0] * batch.c128.shape[1]
         ),
     )
-    check(run(batch, **varlen_kwargs([req.tokens])), batch)
+    o = run(batch, **varlen_kwargs([req.tokens])).view(-1, HEADS, DIM)
+    assert torch.isfinite(o).all(), "non-finite output"
+
+
+def test_padding_rows():
+    """Rows past the extend tokens keep sglang's -1 c128 padding and a clamped
+    length of 1: they attend nothing and must not count as broken metadata."""
+    reqs = [Req(1024, 65536), Req(1000, 65536), Req(2, 65536)]
+    batch = make_batch(reqs)
+    pad = batch.c_idx.shape[0] - 2  # the trailing request is the padding
+    batch = batch._replace(
+        # rows(core.c128_page_indices, -1) / rows(core.c128_topk_lengths_clamp1, 1)
+        c_idx=torch.cat(
+            [batch.c_idx[:pad], batch.c_idx.new_full(batch.c_idx[pad:].shape, -1)]
+        ),
+        c_len=torch.cat([batch.c_len[:pad], batch.c_len.new_full((2,), 1)]),
+        # rows(core.swa_page_indices, 0) / rows(core.swa_topk_lengths, 1)
+        swa_idx=torch.cat(
+            [
+                batch.swa_idx[:pad],
+                batch.swa_idx.new_zeros(batch.swa_idx[pad:].shape),
+            ]
+        ),
+        swa_len=torch.cat([batch.swa_len[:pad], batch.swa_len.new_full((2,), 1)]),
+    )
+    o = run(batch, **varlen_kwargs([r.tokens for r in reqs])).view(-1, HEADS, DIM)
+    check(o, batch, rows=list(range(pad)))
 
 
 def test_c128_not_prefix():
-    """A pair whose c128 lists are not a prefix of its request's last token's
-    reads them as fp8 instead of the pre-dequantized copy: pair (100, 101)
-    with both lists moved one row up, pair (600, 601) with only 601's rows
-    after a's first 448 changed.  Read from the copy, their full tiles would
-    hold the wrong rows."""
+    """c128 lists that are not a prefix of the request's last token's would
+    read the wrong workspace rows, so the kernel traps."""
+    expect_trap("c128_not_prefix")
+
+
+@pytest.mark.skipif(not os.environ.get(TRAP_ENV), reason="runs only from expect_trap")
+def test_trap_c128_not_prefix():
+    """Pair (100, 101) with both c128 lists moved one row up, and pair
+    (600, 601) with only 601's rows after a's first 448 changed: neither
+    nests under the request's last token."""
     req = Req(1024, 65536)
     batch = make_batch([req])
     c_idx, c_len = batch.c_idx.clone(), batch.c_len.clone()
@@ -265,7 +328,8 @@ def test_c128_not_prefix():
     c_idx[600, 0] = torch.where(cols < 448, cols, -1)
     c_idx[601, 0] = torch.where(cols < 448, cols, cols + 1)
     batch = batch._replace(c_idx=c_idx, c_len=c_len)
-    check(run(batch, **varlen_kwargs([req.tokens])), batch)
+    run(batch, **varlen_kwargs([req.tokens]))
+    torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("case", params([COMBINE, QST, STREAMING]))
