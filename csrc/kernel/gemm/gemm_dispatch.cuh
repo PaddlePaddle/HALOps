@@ -63,8 +63,19 @@ constexpr bool TileAllowedFor(const TileSpec& t, KernelMode mode) {
            (t.batch && mode == KernelMode::Batch);
 }
 
+constexpr int TileNDivisor(const TileSpec& t) {
+    return t.force_ntail
+               ? 64
+               : (((t.block_n & (t.block_n - 1)) != 0) ? 32 : t.block_n);
+}
+
 constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
-                             KernelMode mode) {
+                             KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
+    if (kind == MmaKind::BF16) {
+        const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
+        return s.op == EpilogueOp::Identity && s.m % t.act_m() == 0 &&
+               s.n % n_div == 0 && s.k % t.block_k == 0;
+    }
     // A small tile only pays off when the grid would otherwise be too small.
     if (IsQuantOp(s.op) && !t.quantizes()) {
         return false;
@@ -106,11 +117,19 @@ struct Params {
     double weight;  // per weight byte read from L2
     double pair_stage;
     double act_n224;  // 224-wide reads 3 atoms/2
+    double a_reread;  // per A byte re-read for each N-tile (BF16 only)
+    double short_k;   // pair prologue that K-tiles cannot fill (BF16 only)
 };
 inline constexpr Params kDefault = {
-    .weight = 40.0, .pair_stage = 0.0, .act_n224 = 1.01};
+    .weight = 40.0, .pair_stage = 0.0, .act_n224 = 1.01,
+    .a_reread = 0.0, .short_k = 0.0};
 inline constexpr Params kDenseFp8 = {
-    .weight = 750.0, .pair_stage = 3.25e6, .act_n224 = 1.08};
+    .weight = 750.0, .pair_stage = 3.25e6, .act_n224 = 1.08,
+    .a_reread = 0.0, .short_k = 0.0};
+// BF16: A rereads and short-K prologue fill dominate, weight traffic does not.
+inline constexpr Params kDenseBf16 = {
+    .weight = 40.0, .pair_stage = 0.0, .act_n224 = 1.0,
+    .a_reread = 0.0, .short_k = 0.0};
 inline constexpr double kStage = 5.0e5;     // per K stage of pipeline fill
 inline constexpr double kPairFill = 5.5e6;  // a pair MMA's extra fill
 inline constexpr double kOverlap = 1.05;    // TMEM overlap costs a little
@@ -241,7 +260,18 @@ inline int PickByCostModel(const TileSpec* tiles, int count, MmaKind kind,
                            const GemmShape& s, KernelMode mode) {
     // Dense Fp8 prices an M below one legacy 128-row tile as 128 rows.
     const bool dense_fp8 = mode == KernelMode::Dense && kind == MmaKind::MXFP8;
-    const cost::Params& p = dense_fp8 ? cost::kDenseFp8 : cost::kDefault;
+    const bool bf16 = kind == MmaKind::BF16;
+    cost::Params p =
+        bf16 ? cost::kDenseBf16 : (dense_fp8 ? cost::kDenseFp8 : cost::kDefault);
+    if (bf16) {
+        // Calibration knobs; zero keeps the BF16 terms off.
+        if (const char* e = std::getenv("HALOPS_BF16_A_REREAD")) {
+            p.a_reread = std::atof(e);
+        }
+        if (const char* e = std::getenv("HALOPS_BF16_SHORTK")) {
+            p.short_k = std::atof(e);
+        }
+    }
     GemmShape floored = s;
     if (dense_fp8) {
         floored.m = std::max(floored.m, cost::kMFloorFp8);
@@ -255,7 +285,7 @@ inline int PickByCostModel(const TileSpec* tiles, int count, MmaKind kind,
         const TileSpec& t = tiles[i];
         const GemmShape& c = t.swap_ab && !t.pair() ? s : floored;
         if (t.bias || !t.searchable || !TileAllowedFor(t, mode) ||
-            !TileFitsShape(t, c, mode)) {
+            !TileFitsShape(t, c, mode, kind)) {
             continue;
         }
         const int ctas = t.pair() ? 2 : 1;
@@ -281,6 +311,15 @@ inline int PickByCostModel(const TileSpec* tiles, int count, MmaKind kind,
             total += cost::kQuantTail * area * c.k;
             if (t.swap_ab && t.pair() && t.act_m() % kSfbRowShiftAlign != 0) {
                 total *= cost::kQuantRowShift;
+            }
+        }
+        if (bf16) {
+            // A is re-read once per N-tile; a pair tile multicasts it.
+            total += p.a_reread * CeilDiv(c.n, t.act_n()) * c.m * c.k / ctas;
+            // A pair arm needs 3x its prologue depth in K-tiles to amortize.
+            const double need = 3.0 * t.main_stages;
+            if (ctas == 2 && stages < need) {
+                total *= 1.0 + p.short_k * (need - stages) / need;
             }
         }
         const bool better =
@@ -361,11 +400,8 @@ using TileLauncher = void (*)(GemmParams&, const GemmShape&, cudaStream_t);
 // SwapAB exchanges the output M/N divisibility rules.
 inline void CheckBF16TileShape(const char* what, const TileSpec& t, int m,
                                int n, int k) {
-    const int n_mod =
-        t.force_ntail ? 64
-                      : (((t.block_n & (t.block_n - 1)) != 0) ? 32 : t.block_n);
-    const int m_div = t.swap_ab ? t.block_n : t.block_m;
-    const int n_div = t.swap_ab ? t.block_m : n_mod;
+    const int m_div = t.act_m();
+    const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
     TORCH_CHECK(m % m_div == 0, what, " requires M to be divisible by ", m_div,
                 ", got ", m);
     TORCH_CHECK(n % n_div == 0, what, " requires N to be divisible by ", n_div,
@@ -416,6 +452,13 @@ inline bool GemmTraceEnabled() {
     return on;
 }
 
+// HALOPS_BF16_COSTMODEL=1 selects the BF16 dense tile with the cost model
+// instead of the tuned ladder; used to compare the two selectors.
+inline bool Bf16CostModelEnabled() {
+    static const bool on = std::getenv("HALOPS_BF16_COSTMODEL") != nullptr;
+    return on;
+}
+
 namespace bf16 {
 int PickBf16Tile(KernelMode mode, const GemmShape& shape);
 }  // namespace bf16
@@ -424,11 +467,29 @@ template <KernelMode Mode, MmaKind Kind, EpilogueOp Op = EpilogueOp::Identity>
 void LaunchCfg(GemmParams& params, GemmShape shape, cudaStream_t stream) {
     shape.op = Op;
     constexpr auto& candidates = CandidateTiles<Kind>::tiles;
-    const int pick =
-        Kind == MmaKind::BF16
-            ? bf16::PickBf16Tile(Mode, shape)
-            : PickTile(candidates.data(), static_cast<int>(candidates.size()),
-                       Kind, shape, Mode);
+    int pick = -1;
+    if (Kind == MmaKind::BF16) {
+        pick = Bf16CostModelEnabled()
+                   ? PickByCostModel(candidates.data(),
+                                     static_cast<int>(candidates.size()), Kind,
+                                     shape, Mode)
+                   : -1;
+        if constexpr (Mode == KernelMode::Dense) {
+            if (const char* e = std::getenv("HALOPS_BF16_ORACLE_CFG")) {
+                pick = std::atoi(e);
+                TORCH_CHECK(pick >= 0 && pick < static_cast<int>(candidates.size()),
+                            "BF16 oracle tile index out of range");
+                TORCH_CHECK(TileFitsShape(candidates[pick], shape, Mode, Kind),
+                            "BF16 oracle tile does not fit shape");
+            }
+        }
+        if (pick < 0) {
+            pick = bf16::PickBf16Tile(Mode, shape);
+        }
+    } else {
+        pick = PickTile(candidates.data(), static_cast<int>(candidates.size()),
+                        Kind, shape, Mode);
+    }
     TORCH_CHECK(pick >= 0, "No ", ModeName(Mode), " ", MmaTraits<Kind>::kName,
                 " tile for M=", shape.m, " (grid M=", shape.m_grid,
                 "), N=", shape.n, ", K=", shape.k,
@@ -467,7 +528,16 @@ inline constexpr int kNarrowPairMaxKTiles = 64;
 inline constexpr int kRereadsCap = 2048;
 
 inline bool UseDeepPipeline(int k) {
-    return k / kBlockK >= kDeepPipelineMinKTiles;
+    static const int min_k_tiles = [] {
+        if (const char* e = std::getenv("HALOPS_BF16_DEEP_MIN_KTILES")) {
+            const int value = std::atoi(e);
+            if (value > 0) {
+                return value;
+            }
+        }
+        return kDeepPipelineMinKTiles;
+    }();
+    return k / kBlockK >= min_k_tiles;
 }
 
 // CTAs the 128x64 pair-tile family yields (2 CTAs per cluster tile).
@@ -664,7 +734,11 @@ inline int SelectPair256xNTile(int m, int n, int k, int target) {
     // Tuned gate: 3*stages or a full wave.
     const int stages =
         pair_tn == 256 ? 6 : (pair_tn == 192 ? 8 : (pair_tn == 128 ? 8 : 10));
-    const bool amortizes = k_tiles >= 3 * stages || cta_count >= target;
+    const bool short_k_near_full =
+        pair_tn == 128 && !pair_n_tail && k_tiles >= 2 * stages &&
+        5 * cta_count >= 4 * target && cta_count <= target;
+    const bool amortizes =
+        k_tiles >= 3 * stages || cta_count >= target || short_k_near_full;
     // The 64-wide arm needs at least 0.8 of a wave.
     const bool narrow_arm_fills = pair_tn != 64 || 5 * cta_count >= 4 * target;
     // Defer oversubscribed 256x64 to the 64-row fill tiles.
