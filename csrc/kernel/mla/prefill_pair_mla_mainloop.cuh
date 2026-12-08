@@ -90,6 +90,39 @@ CUTE_DEVICE uint4 dequant8(uint32_t lo, uint32_t hi, uint8_t e8) {
     return out;
 }
 
+// One e4m3 scale byte as a bf16 pair.  Exact: e4m3 has a 3-bit mantissa.
+CUTE_DEVICE nv_bfloat162 e4m3_to_bf16x2(uint8_t sb) {
+    uint32_t bf;
+    const uint16_t h = uint16_t(sb) | (uint16_t(sb) << 8);
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(bf) : "h"(h));
+    return *reinterpret_cast<const nv_bfloat162*>(&bf);
+}
+
+// 8x e2m1 (packed in 32 bits, low nibble = even dim) -> 8x bf16, times one
+// e4m3 scale.  `.B0-.B3` selects the source byte inside F2FP, so no PRMTs.
+// Exact in bf16: e2m1 has a 1-bit and e4m3 a 3-bit mantissa.
+CUTE_DEVICE uint4 dequant_fp4_8(uint32_t packed, uint8_t sb) {
+    uint32_t o0, o1, o2, o3;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(o0), "=r"(o1), "=r"(o2), "=r"(o3)
+        : "r"(packed));
+    const nv_bfloat162 s = e4m3_to_bf16x2(sb);
+    uint4 out;
+    auto* v = reinterpret_cast<nv_bfloat162*>(&out);
+    v[0] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o0), s);
+    v[1] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o1), s);
+    v[2] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o2), s);
+    v[3] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o3), s);
+    return out;
+}
+
 // Index warp w resolves keys [32w, 32w + 32) of each tile; its keys load from
 // the workspace by TMA.  A token's rows in a segment are contiguous from its
 // first one, so no per-key index is read.

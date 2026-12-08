@@ -32,19 +32,43 @@
 
 namespace halops::mla::prefill_pair {
 
-// The layouts the kernels and their TMA maps rely on.
+constexpr int64_t kFp8PoolRow = kPoolRowBytes<KvFmtFp8>;
+constexpr int64_t kFp4PoolRow = kPoolRowBytes<KvFmtFp4>;
+
+// Checks one KV pool and returns its row bytes (kFp8PoolRow or kFp4PoolRow).
+inline int64_t check_pool_layout(const torch::Tensor& pool) {
+    TORCH_CHECK(pool.dim() == 4 && pool.scalar_type() == torch::kByte &&
+                    pool.size(2) == 1,
+                "k caches must be uint8 [pages, page_size, 1, row_bytes]");
+    const int64_t row = pool.size(3);
+    const int64_t page = pool.size(1);
+    TORCH_CHECK(row == kFp8PoolRow || row == kFp4PoolRow,
+                "k caches must be uint8 rows of ", kFp8PoolRow, " B (fp8) or ",
+                kFp4PoolRow, " B (fp4), got ", row);
+    // Page bases stay 16 B aligned for the decode's vector loads.
+    TORCH_CHECK((page & (page - 1)) == 0 &&
+                    pool.stride(0) % int64_t(sizeof(uint4)) == 0 &&
+                    pool.stride(0) >= page * row,
+                "k caches must be uint8 with a power-of-two page_size, a 16 B "
+                "aligned page stride and at least page_size * ",
+                row, " bytes");
+    return row;
+}
+
+// The layouts the kernels and their TMA maps rely on.  Returns the row bytes
+// of both pools; the two must share one format.
 template <class T>
-void check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
-                  const torch::Tensor& swa_indices,
-                  const torch::Tensor& swa_lengths,
-                  const torch::Tensor& c128_k_cache,
-                  const torch::Tensor& c128_indices,
-                  const torch::Tensor& c128_lengths,
-                  const std::optional<torch::Tensor>& attn_sink,
-                  const torch::Tensor& cu_seqlens,
-                  const torch::Tensor& cu_pairs, const int64_t swa_shift,
-                  const std::optional<torch::Tensor>& q_positions,
-                  const std::optional<torch::Tensor>& q_freqs) {
+int64_t check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+                     const torch::Tensor& swa_indices,
+                     const torch::Tensor& swa_lengths,
+                     const torch::Tensor& c128_k_cache,
+                     const torch::Tensor& c128_indices,
+                     const torch::Tensor& c128_lengths,
+                     const std::optional<torch::Tensor>& attn_sink,
+                     const torch::Tensor& cu_seqlens,
+                     const torch::Tensor& cu_pairs, const int64_t swa_shift,
+                     const std::optional<torch::Tensor>& q_positions,
+                     const std::optional<torch::Tensor>& q_freqs) {
     const int64_t tokens = q.size(0);
     TORCH_CHECK(swa_shift >= 1 && swa_shift <= 128,
                 "swa_shift must be in [1, 128]");
@@ -86,21 +110,12 @@ void check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
             (attn_sink->scalar_type() == torch::kFloat &&
              attn_sink->is_contiguous() && attn_sink->numel() == T::kHeads),
         "attn_sink must be a contiguous float32 [64] tensor");
-    TORCH_CHECK(c128_k_cache.scalar_type() == torch::kByte &&
-                    swa_k_cache.scalar_type() == torch::kByte,
-                "native predq requires fp8 c128 and SWA pools");
+    const int64_t row_bytes = check_pool_layout(c128_k_cache);
+    TORCH_CHECK(check_pool_layout(swa_k_cache) == row_bytes,
+                "c128 and SWA pools must share one row format");
     for (const auto& [pool, idx, len] :
          {std::tie(c128_k_cache, c128_indices, c128_lengths),
           std::tie(swa_k_cache, swa_indices, swa_lengths)}) {
-        const int64_t page = pool.dim() == 4 ? pool.size(1) : 0;
-        TORCH_CHECK(
-            (pool.dim() == 4 && pool.scalar_type() == torch::kByte &&
-             pool.size(2) == 1 && pool.size(3) == T::kRowBytes + T::kSfBytes &&
-             (page & (page - 1)) == 0 && pool.stride(0) % T::kRowBytes == 0 &&
-             pool.stride(0) >= page * (T::kRowBytes + T::kSfBytes)),
-            "k caches must be uint8 [pages, page_size, 1, 584] with a "
-            "power-of-two page_size and a page stride that is a multiple of "
-            "576 and at least page_size * 584");
         TORCH_CHECK(
             idx.scalar_type() == torch::kInt && idx.is_contiguous() &&
                 idx.dim() >= 2 && idx.numel() == tokens * idx.size(-1) &&
@@ -116,6 +131,7 @@ void check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
         c128_indices.size(-1) > 0 && swa_indices.size(-1) > 0 &&
             swa_indices.size(-1) <= 128,
         "native predq requires nonempty index widths and SWA width<=128");
+    return row_bytes;
 }
 
 template <class T>
@@ -287,9 +303,10 @@ torch::Tensor prefill_pair_mla(
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps) {
     using T = PairMlaTraits<Dims>;
     const CudaDeviceGuard device_guard(q.device());
-    check_inputs<T>(q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache,
-                    c128_indices, c128_lengths, attn_sink, cu_seqlens, cu_pairs,
-                    swa_shift, q_positions, q_freqs);
+    const int64_t row_bytes =
+        check_inputs<T>(q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache,
+                        c128_indices, c128_lengths, attn_sink, cu_seqlens,
+                        cu_pairs, swa_shift, q_positions, q_freqs);
     torch::Tensor out = torch::empty(q.sizes(), q.options());
     const int64_t tokens = q.size(0);
     if (tokens == 0) return out;
@@ -353,7 +370,14 @@ torch::Tensor prefill_pair_mla(
                 "native SWA predq workspace exceeds int32 row addressing");
     const Workspace& ws = workspace<T>(q, max_clusters, rows, swa_rows, tokens);
     const cudaStream_t stream = GetCurrentCUDAStream(q);
-    predequant_kv<T>(dq, maps, ws, rows, swa_rows, stream, use_pdl);
+    // Both pools share one row format; the decode is the only format-aware
+    // kernel, and its row layout is fixed at compile time.
+    if (row_bytes == kFp4PoolRow) {
+        predequant_kv<PairMlaTraits<Dims, KvFmtFp4>>(dq, maps, ws, rows,
+                                                     swa_rows, stream, use_pdl);
+    } else {
+        predequant_kv<T>(dq, maps, ws, rows, swa_rows, stream, use_pdl);
+    }
     p.row0[0] = dq.c128_base;
     p.row0[1] = dq.swa_base;
     // kQst for short pairs: an estimate is enough, it picks a Q staging

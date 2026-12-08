@@ -26,15 +26,24 @@ import torch
 
 from halops import prefill_pair_mla
 from tests.utils.prefill_pair_mla_utils import (
+    C128_PAGE,
     DIM,
+    FP4_ROW_BYTES,
+    FP4_SWA_PAGE,
     HEADS,
     SCALE,
     Batch,
     Req,
     cp_local,
     cu_offsets,
+    dequant,
+    fp4_page_stride,
+    fp4_pool,
+    fp8_pool,
+    grid_rows,
     make_batch,
     make_cache,
+    make_fp4_cache,
     positions,
     q_norm_rope,
     references,
@@ -178,6 +187,54 @@ def test_uniform(case: Case):
     """One request, against the fp32 reference."""
     batch = make_batch(case.reqs)
     check(run(batch, **case_kwargs(case)), batch)
+
+
+# FP4 predq must decode the same bf16 rows as the LUT reference.  Shared-grid
+# fp8/fp4 pools additionally require bit-exact outputs through the same run path.
+@pytest.mark.parametrize(
+    "tokens,ctx",
+    [
+        pytest.param(32, 2048),
+        pytest.param(1, 1, marks=pytest.mark.quick),
+        pytest.param(7, 300, marks=pytest.mark.quick),
+    ],
+)
+def test_fp4_matches_fp8_bitexact(tokens: int, ctx: int):
+    """Identical decoded rows -> the kernel must be bitwise identical."""
+
+    def grid_cache(pages, page_size):
+        return fp8_pool(grid_rows(pages * page_size), page_size)
+
+    fp8 = make_batch(
+        [Req(tokens, ctx)], swa_page=FP4_SWA_PAGE, cache_factory=grid_cache
+    )
+    swa_rows = torch.arange(fp8.swa.shape[0] * fp8.swa.shape[1], device="cuda")
+    c128_rows = torch.arange(fp8.c128.shape[0] * fp8.c128.shape[1], device="cuda")
+    swa_k, c128_k = dequant(fp8.swa, swa_rows), dequant(fp8.c128, c128_rows)
+    fp4 = fp8._replace(
+        swa=fp4_pool(swa_k, FP4_SWA_PAGE),
+        c128=fp4_pool(c128_k, C128_PAGE),
+    )
+    assert torch.equal(swa_k, dequant(fp4.swa, swa_rows))
+    assert torch.equal(c128_k, dequant(fp4.c128, c128_rows))
+    kwargs = varlen_kwargs([tokens])
+    assert torch.equal(run(fp8, **kwargs), run(fp4, **kwargs))
+
+
+@pytest.mark.parametrize(
+    "tokens,ctx",
+    [
+        pytest.param(64, 4096),
+        pytest.param(256, 1024),
+        pytest.param(17, 700, marks=pytest.mark.quick),
+    ],
+)
+def test_fp4_accuracy(tokens: int, ctx: int):
+    """Random fp4 bytes against the shared fp32 attention and LUT decoding."""
+    batch = make_batch(
+        [Req(tokens, ctx)], swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache
+    )
+    check(run(batch, **varlen_kwargs([tokens])), batch)
 
 
 @pytest.mark.quick
@@ -553,6 +610,17 @@ def short_stride_cache(pages: int = 2, page_size: int = 128) -> torch.Tensor:
     return buf.as_strided((pages, page_size, 1, 584), (page_size * 576, 584, 584, 1))
 
 
+def strided_fp4_cache(stride: int, pages: int = 2) -> torch.Tensor:
+    """fp4 c128 pool [pages, 2, 1, 288] with an explicit page stride."""
+    buf = torch.zeros(
+        pages * fp4_page_stride(C128_PAGE), dtype=torch.uint8, device="cuda"
+    )
+    return buf.as_strided(
+        (pages, C128_PAGE, 1, FP4_ROW_BYTES),
+        (stride, FP4_ROW_BYTES, FP4_ROW_BYTES, 1),
+    )
+
+
 QNR_Q_MSG = "view with contiguous heads"
 Q_MSG = "q must be a contiguous bfloat16"
 CU_MSG = "cu_seqlens / cu_pairs must be contiguous int32"
@@ -631,6 +699,35 @@ INVALID_ARGS = [
         lambda a: a.update(c128_k_cache=make_cache(4, 3)),
         CACHE_MSG,
         id="cache-page-3",
+    ),
+    pytest.param(
+        lambda a: a.update(swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE)),
+        "share one row format",
+        id="mixed-formats",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=strided_fp4_cache(C128_PAGE * FP4_ROW_BYTES - 16),
+        ),
+        CACHE_MSG,
+        id="fp4-page-stride-short",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=strided_fp4_cache(C128_PAGE * FP4_ROW_BYTES + 8),
+        ),
+        CACHE_MSG,
+        id="fp4-page-stride-unaligned",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=make_fp4_cache(1, C128_PAGE)[..., : FP4_ROW_BYTES - 16],
+        ),
+        CACHE_MSG,
+        id="fp4-row-272",
     ),
     pytest.param(
         lambda a: a.update(swa_indices=a["swa_indices"].long()),

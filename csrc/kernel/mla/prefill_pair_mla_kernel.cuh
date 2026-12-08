@@ -356,20 +356,32 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
     const int row = key & ((1 << p.page_shift[seg]) - 1);
     const uint8_t* const base = p.pool[seg] + page * p.pool_stride[seg];
     const uint8_t* const src = base + int64_t(row) * C::kRowBytes;
-    constexpr int kFp8Lanes = C::kNope / C::kChunk;
-    if (lane < kFp8Lanes) {
-        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
-        const uint8_t e8 =
+    if constexpr (C::kFp4) {
+        // 32 lanes x (8 B codes + 1 e4m3 scale): one lane is 16 dims, 2
+        // uint4 slots.  All 512 dims are quantized, rope included.
+        static_assert(C::kDim / C::kQuantTile == C::kWarp);
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src) + lane);
+        const uint8_t sb =
             __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
-                  row * C::kSfBytes + lane * C::kChunk / C::kBlockDims);
-        dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
-        dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);
+                  row * C::kSfBytes + lane);
+        dst[2 * lane] = dequant_fp4_8(raw.x, sb);
+        dst[2 * lane + 1] = dequant_fp4_8(raw.y, sb);
     } else {
-        const uint4* const rope =
-            reinterpret_cast<const uint4*>(src + C::kNope);
-        const int c = 2 * (lane - kFp8Lanes);
-        dst[2 * kFp8Lanes + c] = __ldg(rope + c);
-        dst[2 * kFp8Lanes + c + 1] = __ldg(rope + c + 1);
+        constexpr int kFp8Lanes = C::kNope / C::kChunk;
+        if (lane < kFp8Lanes) {
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+            const uint8_t e8 =
+                __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
+                      row * C::kSfBytes + lane * C::kChunk / C::kQuantTile);
+            dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
+            dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);
+        } else {
+            const uint4* const rope =
+                reinterpret_cast<const uint4*>(src + C::kNope);
+            const int c = 2 * (lane - kFp8Lanes);
+            dst[2 * kFp8Lanes + c] = __ldg(rope + c);
+            dst[2 * kFp8Lanes + c + 1] = __ldg(rope + c + 1);
+        }
     }
 }
 

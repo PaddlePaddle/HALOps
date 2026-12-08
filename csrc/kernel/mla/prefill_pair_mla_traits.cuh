@@ -23,17 +23,42 @@
 
 namespace halops::mla::prefill_pair {
 
+// KV cache row formats.  Per page: page_size code rows of kRowBytes, then
+// their kSfBytes scale rows.
+// V4 fp8: 448 e4m3 nope + 64 bf16 rope, one UE8M0 scale per 64 nope dims.
+struct KvFmtFp8 {
+    static constexpr bool kFp4 = false;
+    static constexpr int kRowBytes = ModelDims::KvRowBytes;
+    static constexpr int kSfBytes = KvCacheLayout::ScaleSlotBytes;
+    static constexpr int kQuantTile = KvCacheLayout::NopeQuantBlock;
+};
+
+// V41_FP4: all 512 dims e2m1, one e4m3 scale per 16 dims.
+struct KvFmtFp4 {
+    static constexpr bool kFp4 = true;
+    static constexpr int kQuantTile = 16;
+    static constexpr int kRowBytes = ModelDims::DimQ / 2;
+    static constexpr int kSfBytes = ModelDims::DimQ / kQuantTile;
+};
+
+template <class KvFmt>
+inline constexpr int kPoolRowBytes = KvFmt::kRowBytes + KvFmt::kSfBytes;
+
 // Kernel constants for model dims Dims (only 64 heads x 512 dims).
-template <class Dims_ = ModelDims>
+template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8>
 struct PairMlaTraits {
     using Dims = Dims_;
+    using KvFmt = KvFmt_;
 
     static constexpr int kHeads = Dims::Heads;
     static constexpr int kDim = Dims::DimQ;
     static constexpr int kNope = Dims::DimNope;
-    static constexpr int kRowBytes = Dims::KvRowBytes;
-    static constexpr int kSfBytes = KvCacheLayout::ScaleSlotBytes;
-    static constexpr int kBlockDims = KvCacheLayout::NopeQuantBlock;
+    static constexpr int kRowBytes = KvFmt::kRowBytes;
+    static constexpr int kSfBytes = KvFmt::kSfBytes;
+    static constexpr int kQuantTile = KvFmt::kQuantTile;
+    static constexpr bool kFp4 = KvFmt::kFp4;
+    // bf16 workspace TMA box width: one SW128 row, not the cache quant tile.
+    static constexpr int kBlockDims = Sm100::Sw128Bytes / sizeof(__nv_bfloat16);
     static constexpr int kBf16Mant = 7;
     static constexpr int kQRopeDims = kDim - kNope;
     // CTA c holds dims [kHalfDims * c, +kHalfDims) of every key.
@@ -134,7 +159,10 @@ struct PairMlaTraits {
     static_assert(kTmemS + 2 * kTmemSCols == kTmemCols);
     static_assert(kQRopeDims == kBlockDims && kNope > kHalfDims,
                   "CTA 1 holds the rope dims in its last block");
-    static_assert(kRowBytes == kNope + kQRopeDims * sizeof(__nv_bfloat16));
+    static_assert(kFp4
+                      ? kRowBytes * 2 == kDim && kDim / kQuantTile == kSfBytes
+                      : kRowBytes == kNope + kQRopeDims * sizeof(__nv_bfloat16),
+                  "cache row layout");
     static_assert(kMergeBuf <= kKvStages);
     static_assert(kSoftmaxRegs + kQoRegs + kRelayRegs + kAuxRegs ==
                   4 * kWarpGroup);

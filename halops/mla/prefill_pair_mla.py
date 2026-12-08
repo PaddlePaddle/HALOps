@@ -76,10 +76,13 @@ def prefill_pair_mla(
         q: [T, 64, 512] or [T, 1, 64, 512] bfloat16, contiguous; with
             ``q_positions`` any 16 B aligned token stride is allowed (each
             token's heads contiguous).
-        swa_k_cache: [pages, page_size, 1, 584] uint8 V4 fp8 cache (448 e4m3
+        swa_k_cache: [pages, page_size, 1, row_bytes] uint8 KV cache; both
+            pools must share one format.  V4 fp8 rows are 584 B (448 e4m3
             nope + 64 bf16 rope + 8 B UE8M0 scales per row, scales after a
-            page's rows); power-of-two ``page_size``, page stride a multiple
-            of 576 B.
+            page's rows); V41 fp4 rows are 288 B (256 B e2m1 codes over all
+            512 dims + 32 e4m3 scales, one per 16 dims, scales after a page's
+            rows).  ``page_size`` is a power of two and the page stride is
+            16 B aligned and covers the page.
         swa_indices: [T, W] or [T, 1, W] int32 contiguous SWA row ids, newest
             first; ``W`` in [1, 128].  A negative id is an empty row.
         swa_lengths: [T] int32 valid SWA rows per token.
