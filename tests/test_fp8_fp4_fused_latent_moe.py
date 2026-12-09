@@ -17,10 +17,32 @@ import torch
 
 import halops
 from halops.moe import fused_latent_moe
+from halops.moe.fused_latent_moe.heuristics import (
+    get_ring_tokens,
+    num_max_live_pool_blocks,
+)
+from halops.moe.fused_latent_moe.layout import ROUTED_BLOCK_M, align, ceil_div
 
 
 def test_public_entry_point():
     assert halops.fp8_fp4_fused_latent_moe is fused_latent_moe.fp8_fp4_fused_latent_moe
+
+
+@pytest.mark.parametrize("device_sms", [148, 149])
+def test_ring_capacity_for_compute_partitions(device_sms):
+    # EP4, 32 experts, top-10. At 448 tokens the BM240 path needs 82
+    # live blocks on 136 compute SMs; sizing solely for 148 SMs gave 80.
+    ranks, experts, capacity, topk = 4, 32, 896, 10
+    local_experts = experts // ranks
+    ring, sf_ring = get_ring_tokens(
+        ranks, experts, capacity, topk, 2048, 2048, device_sms
+    )
+    for bm in ROUTED_BLOCK_M:
+        pool = ceil_div(capacity * ranks * min(topk, local_experts), bm) + local_experts
+        assert ring % bm == 0
+        assert sf_ring >= (ring // bm) * align(bm, 128)
+        for compute_sms in range(32, device_sms, 2):
+            assert ring // bm >= num_max_live_pool_blocks(pool, compute_sms, 2048, 2048)
 
 
 @pytest.mark.parametrize("rows", [1, 128, 129])

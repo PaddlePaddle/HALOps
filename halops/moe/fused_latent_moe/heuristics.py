@@ -209,13 +209,19 @@ def get_ring_tokens(
 ) -> tuple[int, int]:
     local_experts = num_experts // num_ranks
     max_routed = capacity * num_ranks * min(topk, local_experts)
+    if num_sms < 2:
+        raise ValueError("ring sizing requires at least one two-SM cluster")
+    # A workspace serves multiple Green partitions. Wave rounding makes the
+    # live-block count nonmonotonic in the number of two-SM compute clusters.
+    compute_partitions = range(2, num_sms + 1, 2)
     largest = 0
     for bm in CANDIDATE_BLOCK_M:
         pool_blocks = ceil_div(max_routed, bm) + local_experts
-        largest = max(
-            largest,
-            num_max_live_pool_blocks(pool_blocks, num_sms, hidden, intermediate) * bm,
+        live_blocks = max(
+            num_max_live_pool_blocks(pool_blocks, compute_sms, hidden, intermediate)
+            for compute_sms in compute_partitions
         )
+        largest = max(largest, live_blocks * bm)
     ring_tokens = align(largest, RING_TOKEN_ALIGNMENT)
     sf_tokens = max((ring_tokens // bm) * align(bm, 128) for bm in ROUTED_BLOCK_M)
     return ring_tokens, sf_tokens

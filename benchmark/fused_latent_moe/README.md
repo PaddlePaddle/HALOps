@@ -5,6 +5,21 @@ routed FP4 experts, the shared expert and RMSNorm. Import the operator and its
 workspace and weight preparation helpers together with
 `from halops.moe import fused_latent_moe`.
 
+The fused latent MoE launcher creates two CUDA Green Context partitions from the current GPU.
+For up to 8 ranks it requests 8 Dispatch SMs, and for larger rank groups it requests 16.
+The CUDA driver rounds the split to its co-scheduling alignment. The Compute partition receives
+the remaining aligned SMs and must contain at least 32 SMs. The Dispatch partition must contain
+more than one SM.
+
+| Kernel role | SM partition | Work |
+|---|---|---|
+| Front | Compute partition, or the primary context for graphs with Front on up to 8 ranks | Front GEMM for gate and fc1 latent projection |
+| Router | Compute partition, or the primary context for graphs with Front on up to 8 ranks | Sigmoid scoring, correction bias, TopK selection and route-weight normalization |
+| Dispatch | Dispatch partition | Pull route indices and source tokens, publish per-expert counts and move routed inputs |
+| Compute | Compute partition | Persistent routed-expert and shared-expert workers, including FP4 or MXFP8 block-scaled MMA |
+| Routed assist | Dispatch partition | Optional routed-input assist that overlaps Dispatch and Compute work |
+| Finalize | Compute partition | Combine expert outputs, apply normalization and run the optional up projection |
+
 The standard HALOps installation includes this operator and its toolchain.
 To build from source with your current PyTorch installation, run
 `python -m pip install --no-build-isolation .` from the HALOps checkout.
