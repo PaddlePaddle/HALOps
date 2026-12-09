@@ -1,0 +1,34 @@
+# Fused latent MoE on SM100
+
+`halops.fp8_fp4_fused_latent_moe` runs ERNIE5 routing, latent projections,
+routed FP4 experts, the shared expert and RMSNorm. Import the operator and its
+workspace and weight preparation helpers together with
+`from halops.moe import fused_latent_moe`.
+
+The standard HALOps installation includes this operator and its toolchain.
+To build from source with your current PyTorch installation, run
+`python -m pip install --no-build-isolation .` from the HALOps checkout.
+The PTX rewrites target CuTe DSL 4.8.1. They require a CUDA 13 assembler that
+supports PTX ISA 9.4. The launcher uses the environment's CUDA 13 wheel when
+available. Set `FUSED_LATENT_MOE_PTXAS` to select another assembler and
+`FUSED_LATENT_MOE_BINARY_CACHE_DIR` to persist compiled roles between runs.
+
+The latency benchmark uses DeepGEMM and FlashInfer and builds the SGLang reference
+quantizer with NVCC. Pass `--shared-mxfp8` for the MXFP8 shared expert,
+and `--profile DIR` to save traces with per-role kernel names.
+
+```bash
+python benchmark/fused_latent_moe/bench_fused_latent_moe.py --num-tokens 8,128,512
+```
+
+To compare against the EB5 decode service, run in its SGLang environment.
+For 136 requests over four ranks with eight verify positions each, use
+
+```bash
+python benchmark/fused_latent_moe/bench_fused_latent_moe.py --sglang-service --shared-mxfp8 --num-tokens 320 --valid-tokens 272
+```
+
+Both arms start with BF16 activations. The MegaMoE baseline uses SGLang's
+blockwise FP8 linears and returns the projected and shared outputs at the
+deferred mHC-add boundary. The accuracy check adds those outputs outside the
+timed graph and compares only live rows. Weights and routing inputs are synthetic.

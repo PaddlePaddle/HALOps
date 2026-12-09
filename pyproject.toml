@@ -21,7 +21,9 @@ classifiers = [
 dependencies = [
     "torch>=2.13.0",
     "apache-tvm-ffi>=0.1.11",
-    "nvidia-cutlass-dsl[cu13]>=4.6.2",
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+    "cuda-bindings>=13.2,<14",
+    "nvidia-cuda-nvcc>=13.2,<14",
 ]
 
 [project.urls]
