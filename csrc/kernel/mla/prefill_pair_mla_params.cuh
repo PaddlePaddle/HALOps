@@ -123,7 +123,7 @@ struct PairMlaParams {
     float q_eps;
 };
 
-// Native predq: both fp8 pools and the workspace it fills.
+// Native predq: both quantized KV pools (FP8/FP4) and the workspace it fills.
 struct PredqParams {
     const int* idx[2];  // [0] c128, [1] SWA: [T, ld] token indices
     const int* len[2];

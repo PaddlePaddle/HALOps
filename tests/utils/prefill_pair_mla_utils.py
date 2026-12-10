@@ -24,7 +24,7 @@ ROW_BYTES, SF_BYTES = NOPE + 2 * ROPE, 8  # 576 B data + 8 B UE8M0 scales
 SWA_WINDOW, SWA_PAGE, C128_PAGE = 128, 128, 2
 SCALE = DIM**-0.5
 
-# V41_FP4: packed e2m1 codes for all 512 dims, then one e4m3 scale per 16 dims.
+# FP4: packed e2m1 codes for all 512 dims, then one e4m3 scale per 16 dims.
 FP4_QUANT_TILE = 16
 FP4_CODE_BYTES = DIM // 2
 FP4_SF_BYTES = DIM // FP4_QUANT_TILE
@@ -49,7 +49,7 @@ def fp4_page_stride(page_size: int) -> int:
 
 
 def make_fp4_cache(pages: int, page_size: int) -> torch.Tensor:
-    """Random V41_FP4 cache, uint8 [pages, page_size, 1, 288].
+    """Random FP4 KV cache, uint8 [pages, page_size, 1, 288].
 
     A page holds its page_size code rows, then their e4m3 scales; the page
     stride is padded to a multiple of 256 bytes.
@@ -147,7 +147,7 @@ def pad64(n):
 
 
 def make_cache(pages, page_size):
-    """Random V4 fp8 KV cache, uint8 [pages, page_size, 1, 584].
+    """Random FP8 KV cache, uint8 [pages, page_size, 1, 584].
 
     A page holds its page_size data rows (448 e4m3 nope + 64 bf16 rope), then
     their scales; the page stride is padded to a multiple of 576 bytes.

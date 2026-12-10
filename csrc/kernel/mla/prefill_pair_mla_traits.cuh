@@ -25,7 +25,7 @@ namespace halops::mla::prefill_pair {
 
 // KV cache row formats.  Per page: page_size code rows of kRowBytes, then
 // their kSfBytes scale rows.
-// V4 fp8: 448 e4m3 nope + 64 bf16 rope, one UE8M0 scale per 64 nope dims.
+// FP8: 448 e4m3 nope + 64 bf16 rope, one UE8M0 scale per 64 nope dims.
 struct KvFmtFp8 {
     static constexpr bool kFp4 = false;
     static constexpr int kRowBytes = ModelDims::KvRowBytes;
@@ -33,7 +33,7 @@ struct KvFmtFp8 {
     static constexpr int kQuantTile = KvCacheLayout::NopeQuantBlock;
 };
 
-// V41_FP4: all 512 dims e2m1, one e4m3 scale per 16 dims.
+// FP4: all 512 dims packed e2m1, one e4m3 scale per 16 dims.
 struct KvFmtFp4 {
     static constexpr bool kFp4 = true;
     static constexpr int kQuantTile = 16;
