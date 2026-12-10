@@ -14,14 +14,108 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 
 import halops
 from halops.moe import fused_latent_moe
-from halops.moe.fused_latent_moe.heuristics import (
+from dsl.moe.fused_latent_moe.heuristics import (
     get_ring_tokens,
     num_max_live_pool_blocks,
 )
-from halops.moe.fused_latent_moe.layout import ROUTED_BLOCK_M, align, ceil_div
+from dsl.moe.fused_latent_moe.layout import ROUTED_BLOCK_M, align, ceil_div
+
+# Smallest geometry the kernel accepts: hidden % 256 == 0, intermediate % 128 == 0 and
+# the experts a multiple of 32 (K32 epilogue groups). One rank owns every expert.
+NUM_EXPERTS = 32
+NUM_TOPK = 2
+HIDDEN = 256
+INTERMEDIATE = 128
+SHARED_HIDDEN = 256
+SHARED_INTERMEDIATE = 128
+NUM_TOKENS = 8
+MAX_TOKENS_PER_RANK = 16
+# Random FP4 payload bytes are always valid E2M1 pairs. UE8M0 scale bytes 110..119 stay
+# far from the 0 and 255 (NaN) codes, so the output is finite for any payload.
+SF_BYTE_RANGE = (110, 120)
+
+
+@pytest.fixture
+def single_rank_group():
+    # The buffer only needs a group of size 1; gloo with an in-memory store avoids
+    # NCCL and any launcher environment.
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    yield dist.group.WORLD
+    dist.destroy_process_group()
+
+
+def _packed_scales(experts, rows, k):
+    """Random UE8M0 bytes, four K32 scales per int32, rows fastest (MN-major)."""
+    low, high = SF_BYTE_RANGE
+    sf = torch.randint(low, high, (experts, k // 128, rows, 4), dtype=torch.uint8)
+    return sf.view(torch.int32).view(experts, k // 128, rows).transpose(-1, -2)
+
+
+def _random_fp4_weights(experts, rows, k):
+    payload = torch.randint(-128, 128, (experts, rows, k // 2), dtype=torch.int8)
+    return payload, _packed_scales(experts, rows, k)
+
+
+def test_fp8_fp4_fused_latent_moe_single_rank(single_rank_group):
+    buffer = fused_latent_moe.get_symm_buffer_for_fused_latent_moe(
+        single_rank_group,
+        NUM_EXPERTS,
+        MAX_TOKENS_PER_RANK,
+        NUM_TOPK,
+        HIDDEN,
+        INTERMEDIATE,
+        num_shared_experts=1,
+        shared_hidden=SHARED_HIDDEN,
+        shared_intermediate_hidden=SHARED_INTERMEDIATE,
+    )
+    try:
+        l1_weights, l2_weights = (
+            fused_latent_moe.transform_weights_for_fused_latent_moe(
+                _random_fp4_weights(NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN),
+                _random_fp4_weights(NUM_EXPERTS, HIDDEN, INTERMEDIATE),
+            )
+        )
+        shared_l1_weights, shared_l2_weights = (
+            fused_latent_moe.transform_weights_for_fused_latent_moe(
+                torch.randn(
+                    2 * SHARED_INTERMEDIATE, SHARED_HIDDEN, dtype=torch.bfloat16
+                )
+                * 0.05,
+                torch.randn(SHARED_HIDDEN, SHARED_INTERMEDIATE, dtype=torch.bfloat16)
+                * 0.05,
+            )
+        )
+        # NaN-filled output: finiteness below also proves every live row was written.
+        out = torch.full(
+            (NUM_TOKENS, SHARED_HIDDEN), float("nan"), dtype=torch.bfloat16
+        )
+        fused_latent_moe.fp8_fp4_fused_latent_moe(
+            out,
+            l1_weights,
+            l2_weights,
+            buffer,
+            hidden_states=torch.randn(NUM_TOKENS, SHARED_HIDDEN, dtype=torch.bfloat16),
+            # BF16 gate rows followed by the BF16 latent down projection.
+            front_weight=torch.randn(
+                NUM_EXPERTS + HIDDEN, SHARED_HIDDEN, dtype=torch.bfloat16
+            )
+            * SHARED_HIDDEN**-0.5,
+            router_bias=torch.randn(NUM_EXPERTS, dtype=torch.float32) * 0.05,
+            shared_l1_weights=shared_l1_weights,
+            shared_l2_weights=shared_l2_weights,
+            norm_weight=torch.ones(HIDDEN, dtype=torch.bfloat16),
+            up_proj_weight=torch.randn(SHARED_HIDDEN, HIDDEN, dtype=torch.bfloat16)
+            * HIDDEN**-0.5,
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out.float()).all()
+        assert out.float().abs().amax() > 0
+    finally:
+        buffer.destroy()
 
 
 def test_public_entry_point():

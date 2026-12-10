@@ -12,16 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused ERNIE5 latent MoE block for SM100."""
-
-from .api import fp8_fp4_fused_latent_moe
-from .api_buffer import (
-    FusedLatentMoeSymmBuffer,
-    get_symm_buffer_for_fused_latent_moe,
-    pack_shared_act_sf_for_fused_latent_moe,
-    quantize_mxfp8_for_fused_latent_moe,
-    transform_shared_mxfp8_weight_for_fused_latent_moe,
-    transform_shared_mxfp8_weights_for_fused_latent_moe,
-    transform_shared_weight_for_fused_latent_moe,
-    transform_weights_for_fused_latent_moe,
-)
+"""CuTe DSL MoE kernel implementations."""

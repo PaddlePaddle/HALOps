@@ -3,7 +3,9 @@
 `halops.fp8_fp4_fused_latent_moe` runs ERNIE5 routing, latent projections,
 routed FP4 experts, the shared expert and RMSNorm. Import the operator and its
 workspace and weight preparation helpers together with
-`from halops.moe import fused_latent_moe`.
+`from halops.moe import fused_latent_moe`. These entry points live in
+`halops/moe/fused_latent_moe.py`; the CuTe DSL kernels, compiler and launcher
+live in `dsl/moe/fused_latent_moe/`.
 
 The fused latent MoE launcher creates two CUDA Green Context partitions from the current GPU.
 For up to 8 ranks it requests 8 Dispatch SMs, and for larger rank groups it requests 16.
