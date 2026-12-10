@@ -6,11 +6,119 @@
 .. autosummary::
    :nosignatures:
 
+   FusedLatentMoeSymmBuffer
+   fp8_fp4_fused_latent_moe
+   get_symm_buffer_for_fused_latent_moe
+   pack_shared_act_sf_for_fused_latent_moe
+   quantize_mxfp8_for_fused_latent_moe
+   transform_shared_mxfp8_weight_for_fused_latent_moe
+   transform_shared_mxfp8_weights_for_fused_latent_moe
+   transform_shared_weight_for_fused_latent_moe
+   transform_weights_for_fused_latent_moe
    MoEWorkspace
    mega_ll_moe
    transform_weights_for_moe
    get_workspace_for_moe
    get_workspace_size_for_moe
+```
+
+```{rst-class} api-entry
+```
+
+## FusedLatentMoeSymmBuffer
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: FusedLatentMoeSymmBuffer
+```
+
+```{rst-class} api-entry
+```
+
+## fp8_fp4_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: fp8_fp4_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## get_symm_buffer_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: get_symm_buffer_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## pack_shared_act_sf_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: pack_shared_act_sf_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## quantize_mxfp8_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: quantize_mxfp8_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## transform_shared_mxfp8_weight_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: transform_shared_mxfp8_weight_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## transform_shared_mxfp8_weights_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: transform_shared_mxfp8_weights_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## transform_shared_weight_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: transform_shared_weight_for_fused_latent_moe
+```
+
+```{rst-class} api-entry
+```
+
+## transform_weights_for_fused_latent_moe
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: transform_weights_for_fused_latent_moe
 ```
 
 ```{rst-class} api-entry
