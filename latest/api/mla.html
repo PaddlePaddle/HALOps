@@ -263,27 +263,143 @@
 <div class="table-wrapper autosummary longtable docutils container">
 <table class="autosummary longtable docutils align-default">
 <tbody>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.mla_attention" title="halops.mla_attention"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_attention</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.decode_pair_mla" title="halops.decode_pair_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decode_pair_mla</span></code></a></p></td>
+<td><p>Unified HCA / DSA sparse fp8 decode pair MLA attention.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.mla_attention" title="halops.mla_attention"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_attention</span></code></a></p></td>
 <td><p>DSV4 MLA decode/verify megakernel up to the sparse attention, on SM100.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.mla_attention_plan" title="halops.mla_attention_plan"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_attention_plan</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.mla_attention_plan" title="halops.mla_attention_plan"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_attention_plan</span></code></a></p></td>
 <td><p>Fill the plan slot of one layer kind in <code class="docutils literal notranslate"><span class="pre">workspace</span></code> and zero its barriers.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.mla_output_proj" title="halops.mla_output_proj"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_output_proj</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.mla_output_proj" title="halops.mla_output_proj"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_output_proj</span></code></a></p></td>
 <td><p>MLA output projection after an <code class="docutils literal notranslate"><span class="pre">mla_attention</span></code> launch, on SM100.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.mla_workspace" title="halops.mla_workspace"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_workspace</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.mla_workspace" title="halops.mla_workspace"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_workspace</span></code></a></p></td>
 <td><p>Allocate the gmem workspace of <code class="docutils literal notranslate"><span class="pre">mla_attention_plan</span></code>, <code class="docutils literal notranslate"><span class="pre">mla_attention</span></code> and <code class="docutils literal notranslate"><span class="pre">mla_output_proj</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.prefill_pair_mla" title="halops.prefill_pair_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.prefill_pair_mla" title="halops.prefill_pair_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code></a></p></td>
 <td><p>Sparse fp8 MLA prefill attention over a SWA and a compressed segment.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.vha_postmix_quant" title="halops.vha_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_postmix_quant</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.vha_postmix_quant" title="halops.vha_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_postmix_quant</span></code></a></p></td>
 <td><p>Inverse RoPE + VHA cross-head postmix + W8A8-MXFP8 quantization.</p></td>
 </tr>
 </tbody>
 </table>
 </div>
+<section class="api-entry" id="decode-pair-mla">
+<h2>decode_pair_mla<a class="headerlink" href="#decode-pair-mla" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.decode_pair_mla">
+<span class="sig-name descname"><span class="pre">decode_pair_mla</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">q</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">k_cache</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">indices</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">lengths</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">attn_sink</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">softmax_scale</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">tokens_per_req</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_k_cache</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_indices</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_lengths</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">out</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_k_cache</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_indices</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_lengths</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">shared_topk</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">shared_swa</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.decode_pair_mla" title="Link to this definition">¶</a></dt>
+<dd><p>Unified HCA / DSA sparse fp8 decode pair MLA attention.</p>
+<p>The packed KV format and optional segments select the mode. Pass each
+optional segment’s cache, indices and lengths together, or omit all three:</p>
+<ul class="simple">
+<li><p><strong>Paired planar KV</strong> (584 bytes, all <code class="docutils literal notranslate"><span class="pre">c128_*</span></code> provided): the two
+queries in a pair must agree on valid IDs where the lists overlap.
+Compressed lists align at the same column. Windows are newest first:
+column <code class="docutils literal notranslate"><span class="pre">j</span></code> of the first query aligns with column <code class="docutils literal notranslate"><span class="pre">j+1</span></code> of the next.
+Each query has its own lengths and mask. These alignment preconditions
+are not checked on device; arbitrary independent lists are unsupported.</p></li>
+<li><p><strong>Shared planar KV</strong> (584 bytes, <code class="docutils literal notranslate"><span class="pre">shared_topk=True</span></code>, no extra pool):
+one ordered row per request, with a separate prefix length per query.</p></li>
+<li><p><strong>DSA mode</strong> (656-byte cache, all <code class="docutils literal notranslate"><span class="pre">c128_*</span></code> are <code class="docutils literal notranslate"><span class="pre">None</span></code>):
+by default token <code class="docutils literal notranslate"><span class="pre">t</span></code> attends <code class="docutils literal notranslate"><span class="pre">k_cache</span></code> rows <code class="docutils literal notranslate"><span class="pre">indices[t,</span> <span class="pre">:lengths[t]]</span></code>,
+contracting QK over all 576 dims (512 fp8 latent + 64 bf16 rope) and
+accumulating 512-dim values.  Requires <code class="docutils literal notranslate"><span class="pre">q</span></code> shaped <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">64,</span> <span class="pre">576]</span></code>
+(or <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">1,</span> <span class="pre">64,</span> <span class="pre">576]</span></code>), <code class="docutils literal notranslate"><span class="pre">k_cache</span></code> shaped
+<code class="docutils literal notranslate"><span class="pre">[pages,</span> <span class="pre">page_size,</span> <span class="pre">1,</span> <span class="pre">656]</span></code>, and <code class="docutils literal notranslate"><span class="pre">tokens_per_req</span> <span class="pre">&gt;=</span> <span class="pre">1</span></code> dividing
+<code class="docutils literal notranslate"><span class="pre">T</span></code>. Without <code class="docutils literal notranslate"><span class="pre">swa_*</span></code>, use <code class="docutils literal notranslate"><span class="pre">tokens_per_req=1</span></code> for independent
+(rather than pair-aligned) top-k lists. With all three <code class="docutils literal notranslate"><span class="pre">swa_*</span></code>
+arguments, each query attends both segments in one softmax, with the
+sink counted once. By default both lists are per query. IDs are local
+to each pool; entries are not deduplicated.</p></li>
+</ul>
+<p>Negative or out-of-range indices are skipped, <code class="docutils literal notranslate"><span class="pre">attn_sink</span></code> joins the
+softmax denominator when given, and a row with no valid key yields 0.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>q</strong> (<em>torch.Tensor</em>) – Contiguous bfloat16 queries, <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">64,</span> <span class="pre">512]</span></code> (planar) or
+<code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">64,</span> <span class="pre">576]</span></code> (DSA), or 4-D <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">1,</span> <span class="pre">64,</span> <span class="pre">D]</span></code>.</p></li>
+<li><p><strong>k_cache</strong> (<em>torch.Tensor</em>) – Primary uint8 KV cache: <code class="docutils literal notranslate"><span class="pre">[pages,</span> <span class="pre">page_size,</span> <span class="pre">1,</span> <span class="pre">584]</span></code> planar
+cache (page data plane then scale plane; page stride multiple of 576 B) or
+<code class="docutils literal notranslate"><span class="pre">[pages,</span> <span class="pre">page_size,</span> <span class="pre">1,</span> <span class="pre">656]</span></code> inline cache (DSA, page stride
+multiple of 656 B).</p></li>
+<li><p><strong>indices</strong> (<em>torch.Tensor</em>) – Contiguous int32 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">W]</span></code> (or <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">1,</span> <span class="pre">W]</span></code>) token indices.
+With <code class="docutils literal notranslate"><span class="pre">shared_topk=True</span></code>, use one ordered row per request:
+<code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">W]</span></code> or <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">1,</span> <span class="pre">W]</span></code>, where <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">=</span> <span class="pre">T</span> <span class="pre">//</span> <span class="pre">tokens_per_req</span></code>.</p></li>
+<li><p><strong>lengths</strong> (<em>torch.Tensor</em>) – Contiguous int32 <code class="docutils literal notranslate"><span class="pre">[T]</span></code> valid key counts.</p></li>
+<li><p><strong>attn_sink</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional contiguous float32 <code class="docutils literal notranslate"><span class="pre">[64]</span></code> per-head sink logits (finite
+or <code class="docutils literal notranslate"><span class="pre">-inf</span></code>). Each head adds <code class="docutils literal notranslate"><span class="pre">exp(sink)</span></code> to the final denominator
+exactly once across all segments and splits, with no value term.
+<code class="docutils literal notranslate"><span class="pre">None</span></code> disables it for all heads; <code class="docutils literal notranslate"><span class="pre">-inf</span></code> disables one head.</p></li>
+<li><p><strong>softmax_scale</strong> (<em>float</em>) – Finite positive scale applied to QK^T logits, not the sink.</p></li>
+<li><p><strong>tokens_per_req</strong> (<em>int</em>) – Tokens per request dividing <code class="docutils literal notranslate"><span class="pre">T</span></code> (<code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">2</span></code> in two-segment HCA,
+<code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">1</span></code> otherwise).</p></li>
+<li><p><strong>c128_k_cache</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional uint8 <code class="docutils literal notranslate"><span class="pre">[pages,</span> <span class="pre">page_size,</span> <span class="pre">1,</span> <span class="pre">584]</span></code> c128 cache
+for HCA mode.</p></li>
+<li><p><strong>c128_indices</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional int32 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">Wc]</span></code> (or <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">1,</span> <span class="pre">Wc]</span></code>) c128
+indices for HCA mode.</p></li>
+<li><p><strong>c128_lengths</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional int32 <code class="docutils literal notranslate"><span class="pre">[T]</span></code> c128 valid counts for HCA mode.</p></li>
+<li><p><strong>out</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional 32-byte-aligned contiguous bfloat16 output, disjoint from inputs, with
+<code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">*</span> <span class="pre">64</span> <span class="pre">*</span> <span class="pre">512</span></code> elements.</p></li>
+<li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
+<li><p><strong>swa_k_cache</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – DSA-only optional second 656-byte pool in the same layout
+as <code class="docutils literal notranslate"><span class="pre">k_cache</span></code>; its page size/stride may differ.</p></li>
+<li><p><strong>swa_indices</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Contiguous int32 window IDs, <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">W]</span></code> or <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">1,</span> <span class="pre">W]</span></code>.
+With <code class="docutils literal notranslate"><span class="pre">shared_swa=True</span></code>, pass <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">W]</span></code> or <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">1,</span> <span class="pre">W]</span></code> instead.</p></li>
+<li><p><strong>swa_lengths</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – int32 <code class="docutils literal notranslate"><span class="pre">[T]</span></code> window lengths. Pass all three <code class="docutils literal notranslate"><span class="pre">swa_*</span></code>
+arguments together or omit all three. A zero length contributes no keys.</p></li>
+<li><p><strong>shared_topk</strong> (<em>bool</em>) – Single-segment planar or inline DSA. Query <code class="docutils literal notranslate"><span class="pre">t</span></code> uses the
+first <code class="docutils literal notranslate"><span class="pre">lengths[t]</span></code> IDs of row <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">//</span> <span class="pre">tokens_per_req</span></code>.</p></li>
+<li><p><strong>shared_swa</strong> (<em>bool</em>) – With <code class="docutils literal notranslate"><span class="pre">shared_topk=True</span></code> and a second DSA pool, supply one
+ordered window row per request. Query <code class="docutils literal notranslate"><span class="pre">t</span></code> uses the first
+<code class="docutils literal notranslate"><span class="pre">swa_lengths[t]</span></code> IDs of row <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">//</span> <span class="pre">tokens_per_req</span></code>. The pair
+gathers shared entries once; equal per-query rows are not detected.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Contiguous bfloat16 output tensor (shaped like <code class="docutils literal notranslate"><span class="pre">q</span></code> in either 584-byte mode, or
+<code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">64,</span> <span class="pre">512]</span></code> in DSA mode, or <code class="docutils literal notranslate"><span class="pre">out</span></code> if provided).</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>torch.Tensor</p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>The first call on a device allocates a persistent split workspace
+shared across modes. Warm up before CUDA graph capture. Calls on the same
+device (including graph replays) must not overlap on different streams.</p>
+</div>
+</dd></dl>
+
+</section>
 <section class="api-entry" id="mla-attention">
 <h2>mla_attention<a class="headerlink" href="#mla-attention" title="Link to this heading">¶</a></h2>
 <dl class="py function">
@@ -808,6 +924,7 @@ SfAtom layout (padding rows hold 0).</p>
           <div class="toc-tree">
             <ul>
 <li><a class="reference internal" href="#">MLA</a><ul>
+<li><a class="reference internal" href="#decode-pair-mla">decode_pair_mla</a></li>
 <li><a class="reference internal" href="#mla-attention">mla_attention</a></li>
 <li><a class="reference internal" href="#mla-attention-plan">mla_attention_plan</a></li>
 <li><a class="reference internal" href="#mla-output-proj">mla_output_proj</a></li>

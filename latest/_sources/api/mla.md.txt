@@ -6,12 +6,24 @@
 .. autosummary::
    :nosignatures:
 
+   decode_pair_mla
    mla_attention
    mla_attention_plan
    mla_output_proj
    mla_workspace
    prefill_pair_mla
    vha_postmix_quant
+```
+
+```{rst-class} api-entry
+```
+
+## decode_pair_mla
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: decode_pair_mla
 ```
 
 ```{rst-class} api-entry
