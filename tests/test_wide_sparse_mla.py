@@ -311,6 +311,9 @@ def test_decode_wide_sparse_mla_cuda_graph(fp8_z):
         (64, 512, 2048, True, True, True),
         (152, 128, 1024, True, False, False),
         (256, 128, 1024, True, True, True),
+        (512, 256, 1024, True, True, False),
+        (512, 300, 1024, True, True, True),
+        (600, 512, 2048, False, False, False),
     ],
 )
 def test_prefill_wide_sparse_mla(t_len, k_width, n_kv, strided_kv, use_sink, var_len):
@@ -325,8 +328,12 @@ def test_prefill_wide_sparse_mla(t_len, k_width, n_kv, strided_kv, use_sink, var
     k_lowrank = torch.randn(n_kv, D_LOWRANK, dtype=torch.bfloat16) * 0.5
     indices = torch.randint(0, n_kv, (t_len, k_width), dtype=torch.int32)
     topk_len = (
-        torch.randint(1, k_width + 1, (t_len,), dtype=torch.int32) if var_len else None
+        torch.randint(0, k_width + 1, (t_len,), dtype=torch.int32) if var_len else None
     )
+    if var_len and t_len >= 512:
+        topk_len[0] = 0
+        topk_len[1] = 33
+        indices[2, :] = -1
     sink = torch.randn(HEADS, dtype=torch.float32) * 0.5 if use_sink else None
 
     out = prefill_wide_sparse_mla(

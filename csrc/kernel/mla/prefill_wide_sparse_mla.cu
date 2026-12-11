@@ -24,6 +24,7 @@
 #include "common/cuda_utils.h"
 #include "kernel/mla/mla_host_utils.h"
 #include "kernel/mla/wide_sparse_mla/host_utils.cuh"
+#include "kernel/mla/wide_sparse_mla/prefill_bn64_kernel.cuh"
 #include "kernel/mla/wide_sparse_mla/prefill_kernel.cuh"
 
 namespace halops {
@@ -131,13 +132,18 @@ torch::Tensor PrefillWideSparseMla(
     const int dev = q.get_device();
     const int num_sms = halops::mla::grid_x();
 
+    const bool use_bn64 =
+        (max_ctas == 0) && (T >= 512) && (num_kv <= 32768) && (K >= 256);
+
     const int blocks_per_tok =
         std::max(1, static_cast<int>((K + WideMlaDims::kBlockTopk - 1) /
                                      WideMlaDims::kBlockTopk));
     const int total_blocks = static_cast<int>(T) * blocks_per_tok;
 
     int num_ctas = 0;
-    if (max_ctas > 0) {
+    if (use_bn64) {
+        num_ctas = std::min(num_sms, static_cast<int>(T));
+    } else if (max_ctas > 0) {
         num_ctas = std::min(static_cast<int>(max_ctas), total_blocks);
     } else {
         const int waves = (static_cast<int>(T) + num_sms - 1) / num_sms;
@@ -148,12 +154,13 @@ torch::Tensor PrefillWideSparseMla(
                        : std::min(num_sms, total_blocks);
     }
     num_ctas = std::max(1, num_ctas);
-    if (num_ctas > static_cast<int>(T) * WideMlaDims::kMaxSplits) {
+    if (!use_bn64 && num_ctas > static_cast<int>(T) * WideMlaDims::kMaxSplits) {
         num_ctas = std::min(static_cast<int>(T) * WideMlaDims::kMaxSplits,
                             total_blocks);
     }
-    const bool has_split = (num_ctas > T) || (total_blocks % num_ctas != 0) ||
-                           (static_cast<int>(T) % num_ctas != 0);
+    const bool has_split =
+        !use_bn64 && ((num_ctas > T) || (total_blocks % num_ctas != 0) ||
+                      (static_cast<int>(T) % num_ctas != 0));
 
     const int64_t ws_slots =
         std::max<int64_t>(2 * std::max(num_sms, num_ctas), 2);
@@ -165,6 +172,8 @@ torch::Tensor PrefillWideSparseMla(
         blocks_per_tok, num_ctas, total_blocks, /*swizzle_P=*/0, softmax_scale,
         "prefill_wide_sparse_mla.o", "prefill_wide_sparse_mla.o_accum",
         "prefill_wide_sparse_mla.q_cz", "prefill_wide_sparse_mla.q_rope");
+    params.k_c_ptr = reinterpret_cast<const bf16*>(k_c.data_ptr());
+    params.k_c_row_stride_bytes = k_c.stride(0) * sizeof(bf16);
 
     params.tmap_k_c = CreateTmaDesc<2, __nv_bfloat16>(
         "prefill_wide_sparse_mla.k_c",
@@ -191,6 +200,14 @@ torch::Tensor PrefillWideSparseMla(
         /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 
     cudaStream_t stream = GetCurrentCUDAStream(q);
+    if (use_bn64) {
+        launch_wide_main_kernel<prefill_bn64_wide_sparse_mla_kernel,
+                                sizeof(PrefillBn64SharedStorage),
+                                PrefillBn64Config::kNumThreads>(
+            params, num_ctas, dev, stream, use_pdl);
+        return out;
+    }
+
     launch_wide_main_kernel<prefill_wide_sparse_mla_kernel,
                             sizeof(PrefillSharedStorage),
                             PrefillConfig::kNumThreads>(params, num_ctas, dev,
