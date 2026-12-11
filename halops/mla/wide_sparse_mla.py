@@ -21,13 +21,13 @@ import torch
 import halops.halops_kernel as halops_kernel
 
 __all__ = [
-    "wide_sparse_mla_decode",
-    "wide_sparse_mla_prefill",
+    "decode_wide_sparse_mla",
+    "prefill_wide_sparse_mla",
     "gather_unpack_lowrank_128",
 ]
 
 
-def wide_sparse_mla_decode(
+def decode_wide_sparse_mla(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
     lowrank_cache: torch.Tensor,
@@ -81,7 +81,7 @@ def wide_sparse_mla_decode(
         The first call on a device allocates a persistent split-KV workspace (~25 MB)
         that is reused across CUDA graph captures and replays.
     """
-    return halops_kernel.wide_sparse_mla_decode(
+    return halops_kernel.decode_wide_sparse_mla(
         q,
         kv_cache,
         lowrank_cache,
@@ -98,7 +98,7 @@ def wide_sparse_mla_decode(
     )
 
 
-def wide_sparse_mla_prefill(
+def prefill_wide_sparse_mla(
     q: torch.Tensor,
     k_c: torch.Tensor,
     k_lowrank: torch.Tensor,
@@ -139,7 +139,7 @@ def wide_sparse_mla_prefill(
     Returns:
         Contiguous bfloat16 tensor of shape ``[T, 64, 640]`` (or ``out`` if provided).
     """
-    return halops_kernel.wide_sparse_mla_prefill(
+    return halops_kernel.prefill_wide_sparse_mla(
         q,
         k_c,
         k_lowrank,
