@@ -90,12 +90,46 @@ CUTE_DEVICE uint4 dequant8(uint32_t lo, uint32_t hi, uint8_t e8) {
     return out;
 }
 
-// Index warp w resolves keys [32w, 32w + 32) of each tile and gathers their
-// rows into the KV stage; c128-only tiles load the bf16 copy by TMA.
+// One e4m3 scale byte as a bf16 pair.  Exact: e4m3 has a 3-bit mantissa.
+CUTE_DEVICE nv_bfloat162 e4m3_to_bf16x2(uint8_t sb) {
+    uint32_t bf;
+    const uint16_t h = uint16_t(sb) | (uint16_t(sb) << 8);
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(bf) : "h"(h));
+    return *reinterpret_cast<const nv_bfloat162*>(&bf);
+}
+
+// 8x e2m1 (packed in 32 bits, low nibble = even dim) -> 8x bf16, times one
+// e4m3 scale.  `.B0-.B3` selects the source byte inside F2FP, so no PRMTs.
+// Exact in bf16: e2m1 has a 1-bit and e4m3 a 3-bit mantissa.
+CUTE_DEVICE uint4 dequant_fp4_8(uint32_t packed, uint8_t sb) {
+    uint32_t o0, o1, o2, o3;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(o0), "=r"(o1), "=r"(o2), "=r"(o3)
+        : "r"(packed));
+    const nv_bfloat162 s = e4m3_to_bf16x2(sb);
+    uint4 out;
+    auto* v = reinterpret_cast<nv_bfloat162*>(&out);
+    v[0] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o0), s);
+    v[1] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o1), s);
+    v[2] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o2), s);
+    v[3] = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&o3), s);
+    return out;
+}
+
+// Index warp w resolves keys [32w, 32w + 32) of each tile; its keys load from
+// the workspace by TMA.  A token's rows in a segment are contiguous from its
+// first one, so no per-key index is read.
 struct KeyRaw {
-    bool in_a, in_b;
+    bool in_a, in_b;  // the key is in a's / b's list
     int seg;
-    int bf;  // first row in the bf16 copy (all-c128 tile), else -1
+    int bf;  // the tile's first bf16 row
 };
 
 template <class C>
@@ -104,124 +138,71 @@ CUTE_DEVICE void index_warp(const PairMlaParams& p, const PairMlaMaps& maps,
     const int j = w * C::kWarp + lane;
     UnitCursor ahead = start_cursor<C>(p, sm);
     Unit au;
-    int a_left = 0, a_tile = 0, a_bf = -1;
+    int a_left = 0, a_tile = 0;
+    int bf_row[2] = {-1, -1};  // [seg] the unit's first bf16 row
     const auto fetch = [&](KeyRaw& r, int slot) {
         if (a_left == 0 && ahead.next<C>(p, sm.unit_lens, au)) {
             a_left = au.n;
             a_tile = au.off;
-            // Both tokens' c128 lists must be prefixes of their request's copy.
-            a_bf = -1;
-            if constexpr (!C::kFp8) {
-                const int ba = __ldg(p.c128_base + au.g.a);
-                const int bb =
-                    au.g.has_b ? __ldg(p.c128_base + au.g.a + 1) : ba;
-                a_bf = ba >= 0 && bb >= 0 ? ba : -1;
+            // A non-empty segment's rows start at its first list entry, b's
+            // when a's list is empty (an odd token at position 0).
+            const int n[2] = {au.g.n_c4, au.g.n_s};
+            CUTLASS_PRAGMA_UNROLL
+            for (int seg = 0; seg < 2; ++seg) {
+                const int t = au.g.a + (au.g.len[seg][0] == 0);
+                if (n[seg] > 0) bf_row[seg] = __ldg(p.row0[seg] + t);
             }
         }
         r = {false, false, 1, -1};
         if (a_left > 0) {
             const int pos = a_tile * C::kTile + j;
             const int seg = pos < au.g.n_c4 ? 0 : 1;
-            const int ub = seg == 0 ? pos : pos - au.g.n_c4,
-                      ua = ub - seg * p.swa_shift;
-            const int* row = p.idx[seg] + int64_t(au.g.a) * p.ld[seg];
-            r = {ua >= 0 && ua < au.g.len[seg][0], ub < au.g.len[seg][1], seg,
-                 a_bf >= 0 && (a_tile + 1) * C::kTile <= au.g.n_c4
-                     ? a_bf + a_tile * C::kTile
-                     : -1};
-            using Cp4 = cute::SM80_CP_ASYNC_CACHEALWAYS<int>;
-            if (r.in_a) Cp4::copy(row[ua], sm.idx_raw[w][slot][lane][0]);
-            if (r.in_b) {
-                Cp4::copy(row[p.ld[seg] + ub], sm.idx_raw[w][slot][lane][1]);
-            }
+            const int u = pos - seg * au.g.n_c4;  // position in its segment
+            // c128: a's list is a prefix of b's.  SWA (oldest first): a's
+            // window leads and b's covers u in [la + shift - lb, la + shift).
+            const int la = au.g.len[seg][0], lb = au.g.len[seg][1];
+            const int first_b = max(la + p.swa_shift - lb, 0);
+            r = {u < la,
+                 seg == 0 || la == 0 ? u < lb
+                                     : u >= first_b && u < la + p.swa_shift,
+                 seg, bf_row[seg] + u - j};  // u - j: the tile's start
             ++a_tile;
             --a_left;
         }
-        cute::cp_async_fence();
     };
     const int n = sm.start[2];
     KeyRaw ring[C::kIndexDepth];
     CUTLASS_PRAGMA_UNROLL
     for (int k = 0; k < C::kIndexDepth; ++k) fetch(ring[k], k);
     const auto step = [&](int i, KeyRaw& r, int slot) {
-        cute::cp_async_wait<C::kIndexDepth - 1>();
-        __syncwarp();
-        const int ka = r.in_a ? sm.idx_raw[w][slot][lane][0] : -1;
-        const int kb = r.in_b ? sm.idx_raw[w][slot][lane][1] : -1;
-        const int seg = r.seg;
-        const bool okb = r.in_b && kb >= 0 && kb < p.pool_tokens[seg];
-        const bool oka = r.in_a && ka >= 0 && ka < p.pool_tokens[seg];
-        const int key = okb ? kb : ka;
-        const bool va = oka && ka == key, any = okb || va;
-        const int page = key >> p.page_shift[seg];
-        const int row = key & ((1 << p.page_shift[seg]) - 1);
-        const int coord = any ? page * p.page_rows[seg] + row : -1;
-        const uint32_t valid = __ballot_sync(~0u, cta == 0 ? va : okb);
-        const uint32_t has = __ballot_sync(~0u, any);
+        const uint32_t valid = __ballot_sync(~0u, cta == 0 ? r.in_a : r.in_b);
+        const uint32_t has = __ballot_sync(~0u, r.in_a || r.in_b);
         const int is = i % C::kIdxStages;
         cutlass::arch::ClusterBarrier::wait(&sm.idx_empty[is],
                                             ((i / C::kIdxStages) & 1) ^ 1);
         if (lane == 0) {
             sm.valid[is][w] = valid;
             sm.any[is][w] = has;
-            if (w == 0) sm.bf[is] = !C::kFp8 && r.bf >= 0;
             cutlass::arch::ClusterBarrier::arrive(&sm.idx_full[is]);
         }
         // The tile's stage is free once PV(i - kKvStages) is done.
         const int s = i % C::kKvStages;
         cutlass::arch::ClusterBarrier::wait(&sm.kv_empty[s],
                                             ((i / C::kKvStages) & 1) ^ 1);
-        if (!C::kFp8 && r.bf >= 0) {
-            cutlass::arch::cpasync_barrier_arrive_noinc(&sm.raw_full[s]);
-            if (lane == 0) {
-                cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
-                    &sm.raw_full[s],
-                    C::kWarp * C::kHalfDims * int(sizeof(__nv_bfloat16)));
-                CUTLASS_PRAGMA_UNROLL
-                for (int b = 0; b < C::kLocalBlocks; ++b) {
-                    cute::SM90_TMA_LOAD_2D::copy(
-                        &maps.bf16, &sm.raw_full[s], C::kBf16L2Hint,
-                        sm.kv[s] + b * C::kBlockBytes +
-                            row_offset<C>(w * C::kWarp),
-                        cta * C::kHalfDims + b * C::kBlockDims,
-                        r.bf + w * C::kWarp);
-                }
+        if (lane == 0) {
+            cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
+                &sm.raw_full[s],
+                C::kWarp * C::kHalfDims * int(sizeof(__nv_bfloat16)));
+            CUTLASS_PRAGMA_UNROLL
+            for (int b = 0; b < C::kLocalBlocks; ++b) {
+                cute::SM90_TMA_LOAD_2D::copy(
+                    &maps.bf16, &sm.raw_full[s], C::kBf16L2Hint,
+                    sm.kv[s] + b * C::kBlockBytes + row_offset<C>(w * C::kWarp),
+                    cta * C::kHalfDims + b * C::kBlockDims,
+                    r.bf + w * C::kWarp);
             }
-            __syncwarp();
-        } else {
-            const uint8_t* const sf =
-                p.pool[seg] + int64_t(page) * p.pool_stride[seg] +
-                (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
-                row * C::kSfBytes;
-            if (any) {
-                cute::SM80_CP_ASYNC_CACHEALWAYS<uint64_t>::copy(
-                    *reinterpret_cast<const uint64_t*>(sf),
-                    *reinterpret_cast<uint64_t*>(sm.sf[s][j]));
-            }
-            cutlass::arch::cpasync_barrier_arrive_noinc(&sm.raw_full[s]);
-            const int src = lane % C::kGroupsPerWarp * C::kGather;
-            const int r0 = __shfl_sync(~0u, coord, src);
-            const int r1 = __shfl_sync(~0u, coord, src + 1);
-            const int r2 = __shfl_sync(~0u, coord, src + 2);
-            const int r3 = __shfl_sync(~0u, coord, src + 3);
-            const int gseg = __shfl_sync(~0u, seg, src);
-            if (lane == 0) {
-                cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
-                    &sm.raw_full[s], C::kWarp * C::raw_pitch(cta));
-            }
-            __syncwarp();
-            if (lane < C::kGroupsPerWarp) {
-                const CUtensorMap* const map =
-                    cta == 0 ? (gseg == 0 ? &maps.raw[0][0] : &maps.raw[0][1])
-                             : (gseg == 0 ? &maps.raw[1][0] : &maps.raw[1][1]);
-                tma_gather4_cluster(
-                    map, &sm.raw_full[s],
-                    sm.kv[s] + (w * C::kWarp + src) * C::raw_pitch(cta),
-                    cta * C::kHalfDims / 2, make_int4(r0, r1, r2, r3),
-                    C::kKvL2Hint);
-            }
-            __syncwarp();
         }
+        __syncwarp();
         fetch(r, slot);
     };
 #pragma unroll 1
@@ -270,95 +251,48 @@ CUTE_DEVICE void rope_pair(uint32_t& w, float fr, float fi) {
     w = pack_bf16_rn(re, fma_rn_f32(xr, fi, mul_rn_f32(xi, fr)));
 }
 
-// Dequantizes the KV stage in place: all reads, a barrier, then the writes.
-template <class C, int kCta>
-struct DequantPlan {
-    static constexpr int kFp8Chunks =
-        (kCta == 0 ? C::kHalfDims : C::kNopeBytes1) / C::kChunk;
-    static constexpr int kFp8Loads = C::kTile * kFp8Chunks / C::kWarpGroup;
-    static constexpr int kRopeChunks =
-        kCta == 0 ? 0 : (C::kRowBytes - C::kNope) / C::kChunk;
-    static constexpr int kRopeLoads = C::kTile * kRopeChunks / C::kWarpGroup;
-};
+// A masked-out NaN still contaminates PV: clear unused workspace rows.
+template <class C>
+CUTE_DEVICE void zero_invalid_rows(typename C::Smem& sm, int s,
+                                   const uint32_t (&any)[2], int t) {
+    if ((any[0] & any[1]) != ~0u) {
+        constexpr int kRowChunks = C::kRowPitch / C::kChunk;
+        constexpr int kBlockChunks = C::kTile * kRowChunks;
+        CUTLASS_PRAGMA_UNROLL
+        for (int e = t; e < C::kLocalBlocks * kBlockChunks;
+             e += C::kWarpGroup) {
+            const int row = e % kBlockChunks / kRowChunks;
+            if ((any[row / C::kWarp] >> (row % C::kWarp)) & 1) continue;
+            *reinterpret_cast<uint4*>(
+                sm.kv[s] + e / kBlockChunks * C::kBlockBytes +
+                row_offset<C>(row) + e % kRowChunks * C::kChunk) =
+                make_uint4(0, 0, 0, 0);
+        }
+        cutlass::arch::fence_view_async_shared();
+    }
+}
 
-template <int kCta, class C>
-CUTE_DEVICE void dequant_wg(typename C::Smem& sm, int n, int t) {
-    using Plan = DequantPlan<C, kCta>;
-    constexpr int kPitch = C::raw_pitch(kCta);
+// Relays the KV stage barriers: the workspace tiles land in their final
+// swizzled layout by TMA.
+template <class C>
+CUTE_DEVICE void relay_wg(typename C::Smem& sm, int n, int t) {
     for (int i = 0; i < n; ++i) {
         const int s = i % C::kKvStages, is = i % C::kIdxStages;
         cutlass::arch::ClusterBarrier::wait(&sm.idx_full[is],
                                             (i / C::kIdxStages) & 1);
         const uint32_t any[2] = {sm.any[is][0], sm.any[is][1]};
-        const bool bf = !C::kFp8 && sm.bf[is];
         cutlass::arch::ClusterBarrier::wait(&sm.raw_full[s],
                                             (i / C::kKvStages) & 1);
-        if (bf) {
-            __syncwarp();
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.idx_empty[is]);
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.kv_full[s], 0, 1);
-            continue;
-        }
-        uint8_t* const stage = sm.kv[s];
-        uint4 raw[Plan::kFp8Loads];
-        uint8_t e8[Plan::kFp8Loads];
-        CUTLASS_PRAGMA_UNROLL
-        for (int k = 0; k < Plan::kFp8Loads; ++k) {
-            const int e = t + k * C::kWarpGroup;
-            const int row = e / Plan::kFp8Chunks, c = e % Plan::kFp8Chunks;
-            raw[k] = *reinterpret_cast<const uint4*>(stage + row * kPitch +
-                                                     c * C::kChunk);
-            const uint8_t sf = sm.sf[s][row][kCta * C::kLocalBlocks + c / 4];
-            e8[k] = (any[row / C::kWarp] >> (row % C::kWarp)) & 1 ? sf : 0;
-        }
-        // Only CTA 1 holds rope dims; the max() keeps CTA 0's dead code legal.
-        constexpr int kRopeChunks = cute::max(Plan::kRopeChunks, 1);
-        uint4 rope[cute::max(Plan::kRopeLoads, 1)];
-        CUTLASS_PRAGMA_UNROLL
-        for (int k = 0; k < Plan::kRopeLoads; ++k) {
-            const int e = t + k * C::kWarpGroup;
-            const int row = e / kRopeChunks, c = e % kRopeChunks;
-            rope[k] = *reinterpret_cast<const uint4*>(
-                stage + row * kPitch + C::kNopeBytes1 + c * C::kChunk);
-        }
+        zero_invalid_rows<C>(sm, s, any, t);
         __syncwarp();
-        if (t % C::kWarp == 0)
+        if (t % C::kWarp == 0) {
             cutlass::arch::ClusterBarrier::arrive(&sm.idx_empty[is]);
-        cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kDequantBar);
-        CUTLASS_PRAGMA_UNROLL
-        for (int k = 0; k < Plan::kFp8Loads; ++k) {
-            const int e = t + k * C::kWarpGroup;
-            const int row = e / Plan::kFp8Chunks, c = e % Plan::kFp8Chunks;
-            const bool odd = (c / 4) & 1;
-            const int q0 = c % 4 * 2;
-            uint8_t* const block = stage + c / 4 * C::kBlockBytes;
-            const uint4 first = dequant8<C>(odd ? raw[k].z : raw[k].x,
-                                            odd ? raw[k].w : raw[k].y, e8[k]);
-            const uint4 second = dequant8<C>(odd ? raw[k].x : raw[k].z,
-                                             odd ? raw[k].y : raw[k].w, e8[k]);
-            *reinterpret_cast<uint4*>(block + sw128_offset<C>(row, q0 + odd)) =
-                first;
-            *reinterpret_cast<uint4*>(block + sw128_offset<C>(row, q0 + !odd)) =
-                second;
-        }
-        CUTLASS_PRAGMA_UNROLL
-        for (int k = 0; k < Plan::kRopeLoads; ++k) {
-            const int e = t + k * C::kWarpGroup;
-            const int row = e / kRopeChunks, c = e % kRopeChunks;
-            *reinterpret_cast<uint4*>(stage +
-                                      (C::kLocalBlocks - 1) * C::kBlockBytes +
-                                      sw128_offset<C>(row, c)) = rope[k];
-        }
-        cutlass::arch::fence_view_async_shared();
-        __syncwarp();
-        if (t % C::kWarp == 0)
             cutlass::arch::ClusterBarrier::arrive(&sm.kv_full[s], 0, 1);
+        }
     }
 }
 
-// QK^T(i) into S buffer i & 1 once stage i is dequantized and S(i - 2) read.
+// QK^T(i) into S buffer i & 1 once stage i has landed and S(i - 2) was read.
 template <class C>
 CUTE_DEVICE void qk_warp(const PairMlaParams& p, typename C::Smem& sm,
                          uint32_t tmem) {

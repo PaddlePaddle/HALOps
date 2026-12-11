@@ -20,6 +20,8 @@ namespace halops::mla::prefill_pair {
 
 // Key stream of pair (a, b): the c128 rows (a's list is a prefix of b's),
 // then b's SWA window and the oldest swa_shift rows of a, masked per token.
+// kBf16 streams SWA oldest first instead: a's window, then b's swa_shift
+// newer rows; its c128 rows are padded to whole tiles.
 struct PairGeom {
     int a, len[2][2], n_c4, n_s, n_tiles;  // len[seg][token of pair]
     bool has_b;  // false for a lone (odd-request) token
@@ -88,11 +90,13 @@ CUTE_DEVICE PairGeom pair_geom(const PairMlaParams& p, int pair,
     for (int seg = 0; seg < 2; ++seg) {
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < 2; ++i) {
-            g.len[seg][i] = max(min(l.v[seg][i], p.ld[seg]), 0);
+            g.len[seg][i] = max(l.v[seg][i], 0);
         }
     }
     const int n_c = max(g.len[0][0], g.len[0][1]);
-    g.n_c4 = (n_c + C::kGather - 1) / C::kGather * C::kGather;
+    // A workspace tile must not span the c128 and SWA rows, which are not
+    // adjacent, so c128 is padded to whole tiles.
+    g.n_c4 = (n_c + C::kTile - 1) / C::kTile * C::kTile;
     g.n_s = max(g.len[1][1], g.len[1][0] > 0 ? g.len[1][0] + p.swa_shift : 0);
     g.n_tiles = max((g.n_c4 + g.n_s + C::kTile - 1) / C::kTile, 1);
     return g;

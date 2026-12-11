@@ -23,17 +23,42 @@
 
 namespace halops::mla::prefill_pair {
 
+// KV cache row formats.  Per page: page_size code rows of kRowBytes, then
+// their kSfBytes scale rows.
+// FP8: 448 e4m3 nope + 64 bf16 rope, one UE8M0 scale per 64 nope dims.
+struct KvFmtFp8 {
+    static constexpr bool kFp4 = false;
+    static constexpr int kRowBytes = ModelDims::KvRowBytes;
+    static constexpr int kSfBytes = KvCacheLayout::ScaleSlotBytes;
+    static constexpr int kQuantTile = KvCacheLayout::NopeQuantBlock;
+};
+
+// FP4: all 512 dims packed e2m1, one e4m3 scale per 16 dims.
+struct KvFmtFp4 {
+    static constexpr bool kFp4 = true;
+    static constexpr int kQuantTile = 16;
+    static constexpr int kRowBytes = ModelDims::DimQ / 2;
+    static constexpr int kSfBytes = ModelDims::DimQ / kQuantTile;
+};
+
+template <class KvFmt>
+inline constexpr int kPoolRowBytes = KvFmt::kRowBytes + KvFmt::kSfBytes;
+
 // Kernel constants for model dims Dims (only 64 heads x 512 dims).
-template <class Dims_ = ModelDims>
+template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8>
 struct PairMlaTraits {
     using Dims = Dims_;
+    using KvFmt = KvFmt_;
 
     static constexpr int kHeads = Dims::Heads;
     static constexpr int kDim = Dims::DimQ;
     static constexpr int kNope = Dims::DimNope;
-    static constexpr int kRowBytes = Dims::KvRowBytes;
-    static constexpr int kSfBytes = KvCacheLayout::ScaleSlotBytes;
-    static constexpr int kBlockDims = KvCacheLayout::NopeQuantBlock;
+    static constexpr int kRowBytes = KvFmt::kRowBytes;
+    static constexpr int kSfBytes = KvFmt::kSfBytes;
+    static constexpr int kQuantTile = KvFmt::kQuantTile;
+    static constexpr bool kFp4 = KvFmt::kFp4;
+    // bf16 workspace TMA box width: one SW128 row, not the cache quant tile.
+    static constexpr int kBlockDims = Sm100::Sw128Bytes / sizeof(__nv_bfloat16);
     static constexpr int kBf16Mant = 7;
     static constexpr int kQRopeDims = kDim - kNope;
     // CTA c holds dims [kHalfDims * c, +kHalfDims) of every key.
@@ -49,7 +74,6 @@ struct PairMlaTraits {
     static constexpr int kElemsPerChunk = kChunk / sizeof(__nv_bfloat16);
     static constexpr int kBlockBytes = kTile * kRowPitch;
     static constexpr int kStageBytes = kLocalBlocks * kBlockBytes;
-    static constexpr int kGather = Sm100::Gather4Rows;
 
     static constexpr int kUmmaK = 16;
     static constexpr int kKStepBytes = kUmmaK * sizeof(__nv_bfloat16);
@@ -70,11 +94,10 @@ struct PairMlaTraits {
     static constexpr int kWarpGroup = KernelBase::ThreadsPerWarpGroup;
     static constexpr int kWarpsPerGroup = KernelBase::WarpsPerWarpGroup;
     static constexpr int kIndexWarps = kTile / kWarp;
-    static constexpr int kGroupsPerWarp = kWarp / kGather;
     static constexpr int kThreads = 4 * kWarpGroup;
     static constexpr int kQkWarp = 12, kPvWarp = 13, kIndexWarp = 14,
                          kAllocWarp = 15;
-    static constexpr int kSoftmaxRegs = 152, kQoRegs = 200, kDequantRegs = 104,
+    static constexpr int kSoftmaxRegs = 152, kQoRegs = 200, kRelayRegs = 104,
                          kAuxRegs = 56;
 
     static constexpr int kTmemCols = Sm100::TmemColumns;
@@ -85,18 +108,12 @@ struct PairMlaTraits {
     static constexpr int kTmemLd = 32;
 
     static constexpr uint16_t kBothCtas = 0b11;
-    // Named barriers: softmax partner warps, dequant and Q/O warp groups.
-    static constexpr uint32_t kPairBar = 1, kDequantBar = 3, kQoBar = 4;
+    // Named barriers: softmax partner warps and the Q/O warp group.
+    static constexpr uint32_t kPairBar = 1, kQoBar = 4;
 
     static constexpr float kMaxInit = -1e30f;
     // Lazy rescale: O is rescaled when a row max grows by more than 2^6.
     static constexpr float kRescaleLog2 = 6.0f;
-
-    // Raw bytes per key row gathered by CTA cta (CTA 1 has the bf16 rope).
-    CUTE_HOST_DEVICE static constexpr int raw_pitch(int cta) {
-        return cta == 0 ? kHalfDims : kRowBytes - kHalfDims;
-    }
-    static constexpr int kNopeBytes1 = kNope - kHalfDims;
 
     // Q and O boxes: 64 dims x the 64 heads of a token, 128-byte swizzled.
     static constexpr int kQBoxDims = 64;
@@ -142,9 +159,12 @@ struct PairMlaTraits {
     static_assert(kTmemS + 2 * kTmemSCols == kTmemCols);
     static_assert(kQRopeDims == kBlockDims && kNope > kHalfDims,
                   "CTA 1 holds the rope dims in its last block");
-    static_assert(kRowBytes == kNope + kQRopeDims * sizeof(__nv_bfloat16));
+    static_assert(kFp4
+                      ? kRowBytes * 2 == kDim && kDim / kQuantTile == kSfBytes
+                      : kRowBytes == kNope + kQRopeDims * sizeof(__nv_bfloat16),
+                  "cache row layout");
     static_assert(kMergeBuf <= kKvStages);
-    static_assert(kSoftmaxRegs + kQoRegs + kDequantRegs + kAuxRegs ==
+    static_assert(kSoftmaxRegs + kQoRegs + kRelayRegs + kAuxRegs ==
                   4 * kWarpGroup);
 };
 
@@ -162,13 +182,11 @@ struct PairSchedTraits {
     static constexpr int kTileCost = 4;
 };
 
-// Pre-dequant (predq_kernel) limits by ld[0], token count and bytes.
+// Pre-dequant (predq_kernel) launch shape and workspace limit.
 struct PredqTraits {
     static constexpr int kThreads = 256;
     static constexpr int kWarps = kThreads / KernelBase::WarpSize;
     static constexpr int64_t kMaxBytes = int64_t(512) << 20;
-    static constexpr int kMinLd = 512, kMinTokens = 256;
-    static constexpr int kShortLd = 256, kShortTokens = 4096;
 };
 
 }  // namespace halops::mla::prefill_pair
