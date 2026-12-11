@@ -279,7 +279,7 @@
 <td><p>Allocate the gmem workspace of <code class="docutils literal notranslate"><span class="pre">mla_attention_plan</span></code>, <code class="docutils literal notranslate"><span class="pre">mla_attention</span></code> and <code class="docutils literal notranslate"><span class="pre">mla_output_proj</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.prefill_pair_mla" title="halops.prefill_pair_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code></a></p></td>
-<td><p>Sparse fp8 MLA prefill attention over a SWA and a compressed segment.</p></td>
+<td><p>Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.vha_postmix_quant" title="halops.vha_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_postmix_quant</span></code></a></p></td>
 <td><p>Inverse RoPE + VHA cross-head postmix + W8A8-MXFP8 quantization.</p></td>
@@ -722,7 +722,7 @@ reads its KV runs and work list); per layer <code class="docutils literal notran
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.prefill_pair_mla" title="Link to this definition">¶</a></dt>
-<dd><p>Sparse fp8 MLA prefill attention over a SWA and a compressed segment.</p>
+<dd><p>Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.</p>
 <p>Each token attends its SWA rows plus its compressed (<code class="docutils literal notranslate"><span class="pre">c128_*</span></code>) rows with
 an optional per-head sink, like FlashMLA’s sparse fp8
 <code class="docutils literal notranslate"><span class="pre">flash_mla_with_kvcache</span></code> with <code class="docutils literal notranslate"><span class="pre">extra_k_cache</span></code>.  A 2-CTA cluster
@@ -735,29 +735,40 @@ chunk, or the result is wrong (no out-of-bounds reads):</p>
 <li><p>compressed: <code class="docutils literal notranslate"><span class="pre">a</span></code>’s list is a prefix of <code class="docutils literal notranslate"><span class="pre">b</span></code>’s.  This holds for HCA
 and dense C4 but not for top-k lists (sparse C4); only HCA is tested.</p></li>
 </ul>
+<p>Both quantized KV pools (FP8/FP4) are dequantized here, not in Python: one
+predq pass fills a bf16 workspace with each request’s compressed reference
+copy (capped at 512 MiB) and a compact chronological SWA span for TMA.</p>
 <p>Under CP round-robin pass the local request boundaries and
 <code class="docutils literal notranslate"><span class="pre">swa_shift</span> <span class="pre">=</span> <span class="pre">cp</span></code>; padding rows go in one extra trailing request.</p>
 <p>With <code class="docutils literal notranslate"><span class="pre">q_positions</span></code> and <code class="docutils literal notranslate"><span class="pre">q_freqs</span></code>, <code class="docutils literal notranslate"><span class="pre">q</span></code> is the raw projection and the
-kernel applies DSv4’s <code class="docutils literal notranslate"><span class="pre">q_norm_rope</span></code> (weightless RMS norm, RoPE on dims
+kernel applies fused <code class="docutils literal notranslate"><span class="pre">q_norm_rope</span></code> (weightless RMS norm, RoPE on dims
 448..511).  It is more accurate than, but not bit-exact with,
 <code class="docutils literal notranslate"><span class="pre">fused_q_norm_rope</span></code> followed by this kernel.</p>
 <p>The first call on a device allocates a persistent workspace, grown to the
 largest call: run the largest call before capturing a CUDA graph, and do
-not run calls concurrently on one device.</p>
+not run calls concurrently on one device.  Superseded scratch stays alive,
+so a graph captured earlier stays valid.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>q</strong> (<em>torch.Tensor</em>) – [T, 64, 512] or [T, 1, 64, 512] bfloat16, contiguous; with
 <code class="docutils literal notranslate"><span class="pre">q_positions</span></code> any 16 B aligned token stride is allowed (each
 token’s heads contiguous).</p></li>
-<li><p><strong>swa_k_cache</strong> (<em>torch.Tensor</em>) – [pages, page_size, 1, 584] uint8 V4 fp8 cache (448 e4m3
-nope + 64 bf16 rope + 8 B UE8M0 scales per row, scales after a
-page’s rows); power-of-two <code class="docutils literal notranslate"><span class="pre">page_size</span></code>, page stride a multiple
-of 576 B.</p></li>
-<li><p><strong>swa_indices</strong> (<em>torch.Tensor</em>) – [T, W] or [T, 1, W] int32 contiguous SWA row ids.</p></li>
+<li><p><strong>swa_k_cache</strong> (<em>torch.Tensor</em>) – [pages, page_size, 1, row_bytes] uint8 KV cache; both
+pools must share one format.  FP8 rows are 584 B (448
+float8_e4m3fn NoPE + 64 bfloat16 RoPE + 8 B UE8M0 scales, one per
+64 NoPE dims, scales after a page’s rows); FP4 rows are 288 B
+(256 B packed e2m1 codes over all 512 dims + 32 float8_e4m3fn
+scales, one per 16 dims, scales after a page’s rows).
+<code class="docutils literal notranslate"><span class="pre">page_size</span></code> is a power of two and the page stride is 16 B aligned
+and covers the page.</p></li>
+<li><p><strong>swa_indices</strong> (<em>torch.Tensor</em>) – [T, W] or [T, 1, W] int32 contiguous SWA row ids, newest
+first; <code class="docutils literal notranslate"><span class="pre">W</span></code> in [1, 128].  A negative id is an empty row.</p></li>
 <li><p><strong>swa_lengths</strong> (<em>torch.Tensor</em>) – [T] int32 valid SWA rows per token.</p></li>
 <li><p><strong>c128_k_cache</strong> (<em>torch.Tensor</em>) – Compressed cache, same layout as <code class="docutils literal notranslate"><span class="pre">swa_k_cache</span></code>.</p></li>
-<li><p><strong>c128_indices</strong> (<em>torch.Tensor</em>) – [T, Wc] or [T, 1, Wc] int32 contiguous row ids.</p></li>
+<li><p><strong>c128_indices</strong> (<em>torch.Tensor</em>) – [T, Wc] or [T, 1, Wc] int32 contiguous row ids, oldest
+first, <code class="docutils literal notranslate"><span class="pre">Wc</span></code> in [1, 2^29].  A negative id is an empty row, so
+rows past the extend tokens may keep their -1 padding.</p></li>
 <li><p><strong>c128_lengths</strong> (<em>torch.Tensor</em>) – [T] int32 valid compressed rows per token.</p></li>
 <li><p><strong>attn_sink</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional [64] float32 per-head sink logits.</p></li>
 <li><p><strong>softmax_scale</strong> (<em>float</em>) – Scale of <code class="docutils literal notranslate"><span class="pre">q</span> <span class="pre">k^T</span></code>.</p></li>
