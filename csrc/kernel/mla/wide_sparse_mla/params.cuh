@@ -66,6 +66,8 @@ struct DecodeParams : WideMlaBaseParams {
 };
 
 struct PrefillParams : WideMlaBaseParams {
+    const bf16* k_c_ptr;
+    int64_t k_c_row_stride_bytes;
     CUtensorMap tmap_k_c;
     CUtensorMap tmap_k_z;
 };
