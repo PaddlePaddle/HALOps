@@ -7,7 +7,7 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "PaddlePaddle Authors" }]
-keywords = ["cuda", "llm", "inference", "kernels", "blackwell"]
+keywords = ["cuda", "llm", "inference", "kernels", "sm100"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA",
