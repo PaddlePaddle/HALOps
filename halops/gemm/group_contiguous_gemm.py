@@ -35,7 +35,7 @@ def group_contiguous_gemm(
     sm_count: int = -1,
     mode: str = "w8a8-mxfp8",
 ) -> None:
-    """Grouped contiguous GEMM for MoE on Blackwell.
+    """Grouped contiguous GEMM for MoE on SM100.
 
     Unlike masked GEMM, tokens from different experts are packed contiguously
     (no per-expert padding). ``expert_ids`` maps each token row to its

@@ -35,7 +35,7 @@ description: Generate benchmark config YAML for the HALOps kernel benchmark (bai
   - `_get_backends()` 的 registry：该场景**合法的 backend 名**（不同场景不同，不要跨场景套用）。
   - `adapt_*`：某 backend 是否支持所选 dtype（如 FP8 会不会 `raise`）。
   - `build_inputs` / `_build_inputs` / `_make_*`：shape 约束（`assert` 语句）。
-- `core/metrics.py`：`GPU_SPECS`（合法的 `gpu_type`，及 FP4 只在 `b200` 有峰值）。
+- `core/metrics.py`：`GPU_SPECS`（合法的 `gpu_type`，及 FP4 只在 `sm100` 有峰值）。
 
 文档索引（人类可读，快速上手；以代码为准）：
 
@@ -62,7 +62,7 @@ description: Generate benchmark config YAML for the HALOps kernel benchmark (bai
 
 - **关键字段向用户追问**：直接决定测什么的字段必须问清，不要替用户假设。包括遍历维度（`s_kv_list`、`batch_sizes`、`shapes`、`prefix_len_list`/`chunk_len_list` 等）、`dtype`/`mode`、`backends`，以及决定 shape 的 `num_q_heads`/`num_kv_heads`/`head_dim`。若用户未给出 head 几何，可参考同族现有配置推断并标注 `# inferred`，但要在确认环节明确提示这是推断值。
 - **次要字段自动推断并标注**：`refcheck`、`refcheck_reference`、`cold_l2_cache`、`use_cuda_graph`、`sm_count`、`mtp_steps_list`、`cache_quant_type` 等可参考同场景现有配置或代码默认值推断。生成时用 YAML 注释标注哪些是推断值（如 `# inferred`）。
-- `gpu_type` 通常可省略（默认 `b200`），但当 `mode: w4a4-nvfp4` 或 dtype 为 FP4 时，roofline 指标只有 `b200` 有意义；若用户目标 GPU 非 `b200`，应提示该限制。
+- `gpu_type` 通常可省略（默认 `sm100`），但当 `mode: w4a4-nvfp4` 或 dtype 为 FP4 时，roofline 指标只有 `sm100` 有意义；若用户目标 GPU 非 `sm100`，应提示该限制。
 - **dtype 字符串写法**：多数场景用 `getattr(torch, cfg["dtype"])` 实例化，因此必须写 torch 属性名（如 `bfloat16`），写 `bf16` 会报错。`fp8`/`e4m3` 这类别名只在个别场景（如 `decode_gqa`）局部支持，勿跨场景套用；不确定时读该 scenario 的 `build_inputs` 确认。
 
 参考同 op 目录下已有 `.yaml` 的写法，保持字段顺序与风格一致。若现有配置不带 `# inferred` 之类注释，在写入仓库前与用户确认是否去掉这些标注以保持风格统一。
@@ -77,7 +77,7 @@ description: Generate benchmark config YAML for the HALOps kernel benchmark (bai
 - GEMM：dense 的 `shapes` 为 `[M, N, K]`，grouped 为 `[num_experts, max_m, N, K]`；`K` 的对齐来自 `_make_*` 里按 `mode` 分支的断言（当前 W8A8-MXFP8/W4A4 都归结为 `K % 32 == 0`），以断言为准，不要把 32 当固定常量硬记。
 - decode_gqa：`num_q_heads % num_kv_heads == 0`，且 `(1 + max(mtp_steps_list)) × (num_q_heads / num_kv_heads) <= 64`。
 - attention：应设置 `batch_sizes`（或 `batch_size`），否则默认只跑 batch=1。
-- `gpu_type` 应在 `GPU_SPECS` 中；未知值会静默回退到 `b200`。
+- `gpu_type` 应在 `GPU_SPECS` 中；未知值会静默回退到 `sm100`。
 - `refcheck_reference` 若指定，应是该场景合法 backend（`golden` 通常可用）。
 
 部分约束只有运行期才暴露（如 grouped contiguous 在 `m` 过小时 `per_expert<=0` 抛错），静态核对无法完全覆盖，需靠下一步冒烟运行确认。

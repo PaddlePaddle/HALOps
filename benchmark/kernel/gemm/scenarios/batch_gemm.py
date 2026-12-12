@@ -286,7 +286,7 @@ def run_scenario(cfg: dict) -> None:
                 k,
                 dtype_bytes=dtype_bytes,
                 baseline_us=baseline_us,
-                gpu_type=cfg.get("gpu_type", "b200"),
+                gpu_type=cfg.get("gpu_type", "sm100"),
                 num_experts=b,
             )
             if name == "halops":

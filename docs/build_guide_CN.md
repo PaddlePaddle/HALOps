@@ -12,7 +12,7 @@
 | --- | --- |
 | Python | 3.10 或更高版本 |
 | CUDA Toolkit | 13.0 或更高版本；`nvcc` 必须支持 `compute_100f/sm_100f` |
-| NVIDIA GPU | 计算能力与 `sm_100f` 兼容的 Blackwell GPU |
+| NVIDIA GPU | 计算能力与 `sm_100f` 兼容的 GPU |
 | NVIDIA Driver | 与 CUDA 13.x 兼容的 R580 或更新版本 |
 | PyTorch | 2.13.0 或更高版本 |
 | C++ 编译器 | 支持 C++20 |
@@ -128,7 +128,7 @@ PY
 
 ### 4.2 算子测试
 
-算子测试需要兼容 `sm_100f` 的 NVIDIA Blackwell GPU；其他架构无法运行当前构建产物。
+算子测试需要兼容 `sm_100f` 的 GPU；其他架构无法运行当前构建产物。
 
 最小算子测试命令为：
 
