@@ -171,6 +171,31 @@ torch::Tensor PrefillPairMla(
     const std::optional<torch::Tensor>& q_positions,
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
 
+torch::Tensor DecodeWideSparseMla(
+    const torch::Tensor& q, const torch::Tensor& kv_cache,
+    const torch::Tensor& lowrank_cache, const torch::Tensor& indices,
+    const double softmax_scale,
+    const std::optional<torch::Tensor>& topk_lengths,
+    const std::optional<torch::Tensor>& attn_sink,
+    const std::optional<torch::Tensor>& q_rope,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const std::optional<bool>& evict_first, const bool l2_swizzle,
+    const int64_t max_ctas);
+
+torch::Tensor PrefillWideSparseMla(
+    const torch::Tensor& q, const torch::Tensor& k_c,
+    const torch::Tensor& k_lowrank, const torch::Tensor& k_rope,
+    const torch::Tensor& indices, const double softmax_scale,
+    const std::optional<torch::Tensor>& topk_lengths,
+    const std::optional<torch::Tensor>& attn_sink,
+    const std::optional<torch::Tensor>& q_rope,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const int64_t max_ctas);
+
+torch::Tensor GatherUnpackLowrank128(
+    const torch::Tensor& lowrank_buf,
+    const std::optional<torch::Tensor>& row_map);
+
 std::vector<torch::Tensor> PrefillPermuteToMaskedGemm(
     const torch::Tensor& x, const torch::Tensor& scale,
     const torch::Tensor& topk_ids, const int num_local_experts,
@@ -365,6 +390,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("swa_indices") = py::none(),
           py::arg("swa_lengths") = py::none(), py::arg("shared_topk") = false,
           py::arg("shared_swa") = false);
+    m.def("decode_wide_sparse_mla", &halops::DecodeWideSparseMla, py::arg("q"),
+          py::arg("kv_cache"), py::arg("lowrank_cache"), py::arg("indices"),
+          py::arg("softmax_scale"), py::arg("topk_lengths") = py::none(),
+          py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
+          py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("evict_first") = py::none(), py::arg("l2_swizzle") = true,
+          py::arg("max_ctas") = 0);
+    m.def("prefill_wide_sparse_mla", &halops::PrefillWideSparseMla,
+          py::arg("q"), py::arg("k_c"), py::arg("k_lowrank"), py::arg("k_rope"),
+          py::arg("indices"), py::arg("softmax_scale"),
+          py::arg("topk_lengths") = py::none(),
+          py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
+          py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("max_ctas") = 0);
+    m.def("gather_unpack_lowrank_128", &halops::GatherUnpackLowrank128,
+          py::arg("lowrank_buf"), py::arg("row_map") = py::none());
 
     m.def("megallmhc", &halops::MegaLlMhc, py::arg("x"), py::arg("residual"),
           py::arg("post"), py::arg("comb"), py::arg("fn"), py::arg("hc_scale"),
