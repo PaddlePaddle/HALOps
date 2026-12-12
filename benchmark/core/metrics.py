@@ -62,18 +62,15 @@ def _roofline(
     return arithmetic_intensity, roofline_tflops, attainable_pct
 
 
-# GPU peak specs (BF16, FP8, FP4 dense TFLOPS, HBM bandwidth TB/s).
-# A precision is None when the GPU lacks that tensor-core support (A100 has no
-# FP8/FP4; FP4 is Blackwell-only, so Hopper GPUs list None). Source: NVIDIA.
+# Architecture peak specs (BF16, FP8, FP4 dense TFLOPS, HBM bandwidth TB/s).
+# A precision is None when the architecture lacks that tensor-core support.
 GPU_SPECS: dict[str, tuple[float, float | None, float | None, float]] = {
-    # name        : (bf16_tflops, fp8_tflops, fp4_tflops, hbm_tbps)
-    "a100": (312.0, None, None, 2.0),
-    "h100": (1979.0, 3958.0, None, 3.35),
-    "h100_pcie": (1513.0, 3026.0, None, 2.0),
-    "h200": (1979.0, 3958.0, None, 4.8),
-    "b200": (2250.0, 4500.0, 9000.0, 7.7),
+    # arch    : (bf16_tflops, fp8_tflops, fp4_tflops, hbm_tbps)
+    "sm80": (312.0, None, None, 2.0),
+    "sm90": (1979.0, 3958.0, None, 3.35),
+    "sm100": (2250.0, 4500.0, 9000.0, 7.7),
 }
-_DEFAULT_GPU = "b200"
+_DEFAULT_GPU = "sm100"
 
 
 def get_gpu_peak(gpu_name: str, dtype_bytes: float) -> tuple[float, float]:

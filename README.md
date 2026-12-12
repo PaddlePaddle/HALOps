@@ -12,7 +12,7 @@ English | [简体中文](README_CN.md)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%2B-76B900.svg?logo=nvidia&logoColor=white)](docs/build_guide.md)
-[![GPU](https://img.shields.io/badge/GPU-NVIDIA%20Blackwell%20SM100-76B900.svg)](docs/build_guide.md)
+[![GPU](https://img.shields.io/badge/GPU-SM100-76B900.svg)](docs/build_guide.md)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](pyproject.toml)
 
 </div>
@@ -23,7 +23,7 @@ HALOps (High-performance Accelerated LLM Operators) is a high-performance operat
 
 ## Highlights
 
-HALOps is designed from the ground up for NVIDIA Blackwell (SM100). Built on CUTLASS / CuTe, it uses tcgen05, TMEM and TMA directly and covers the Attention, MoE and MLA hot paths of LLM inference.
+HALOps is designed from the ground up for the SM100 architecture. Built on CUTLASS / CuTe, it uses tcgen05, TMEM and TMA directly and covers the Attention, MoE and MLA hot paths of LLM inference.
 
 - **GQA attention**: variable-length prefill and paged-KV decode across BF16 / FP8 KV cache, GQA and speculative decoding; split-KV parallelism, adaptive reduction and fused pre/post-processing make full use of SM100 compute and bandwidth in long-context and small-batch decode.
 - **Multi-precision GEMM**: FP8 (MXFP8) and FP4 (NVFP4 / MXFP4) block-scaled GEMM for dense, batched and MoE grouped workloads; with ultra-lightweight flexible tile configurations and pre-mapped tile scheduling, it delivers industry-leading performance in most scenarios on SM100.
@@ -47,7 +47,7 @@ All results are measured on SM100: MXFP8 dense GEMM outperforms DeepGEMM and Fla
 
 | Component | Requirement |
 | --- | --- |
-| GPU | NVIDIA Blackwell SM100 GPU |
+| GPU | SM100 GPU |
 | CUDA Toolkit | 13.0 or later, hardware architecture `compute_100f/sm_100f` |
 | NVIDIA Driver | R580 or later, compatible with CUDA 13.x |
 | Python / PyTorch | Python 3.10+; PyTorch 2.13+ |

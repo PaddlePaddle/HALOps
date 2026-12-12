@@ -12,7 +12,7 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![CUDA](https://img.shields.io/badge/CUDA-13.0%2B-76B900.svg?logo=nvidia&logoColor=white)](docs/build_guide_CN.md)
-[![GPU](https://img.shields.io/badge/GPU-NVIDIA%20Blackwell%20SM100-76B900.svg)](docs/build_guide_CN.md)
+[![GPU](https://img.shields.io/badge/GPU-SM100-76B900.svg)](docs/build_guide_CN.md)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.13%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](pyproject.toml)
 
 </div>
@@ -23,7 +23,7 @@ HALOps（High-performance Accelerated LLM Operators）是文心团队开发的�
 
 ## 核心能力
 
-HALOps 面向 NVIDIA Blackwell（SM100）从零设计，基于 CUTLASS / CuTe 直接使用 tcgen05、TMEM 与 TMA 等新硬件特性，覆盖大模型推理的 Attention、MoE 与 MLA 关键路径。
+HALOps 面向 SM100 架构从零设计，基于 CUTLASS / CuTe 直接使用 tcgen05、TMEM 与 TMA 等新硬件特性，覆盖大模型推理的 Attention、MoE 与 MLA 关键路径。
 
 - **GQA Attention**：支持变长 prefill 与 paged-KV decode，覆盖 BF16 / FP8 KV cache、GQA 与投机解码等推理场景，结合 split-KV 并行、自适应规约与前后处理算子融合，在长上下文与小 batch decode 下充分释放 SM100 的算力与带宽。
 - **多精度 GEMM**：支持 FP8（MXFP8）与 FP4（NVFP4 / MXFP4）block-scaled GEMM，覆盖 dense、batched 与 MoE grouped 场景，结合超轻量开销的灵活 tile 配置与 pre-mapping tile 调度等策略，在 SM100 架构上在多数场景下取得了业界领先的性能。
@@ -47,7 +47,7 @@ HALOps 面向 NVIDIA Blackwell（SM100）从零设计，基于 CUTLASS / CuTe �
 
 | 组件 | 要求 |
 | --- | --- |
-| GPU | NVIDIA Blackwell SM100 GPU |
+| GPU | SM100 GPU |
 | CUDA Toolkit | 13.0 或更高版本，硬件架构 `compute_100f/sm_100f` |
 | NVIDIA Driver | 与 CUDA 13.x 兼容的 R580 或更新版本 |
 | Python / PyTorch | Python 3.10+；PyTorch 2.13+ |
