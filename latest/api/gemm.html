@@ -264,10 +264,10 @@
 <table class="autosummary longtable docutils align-default">
 <tbody>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.batch_gemm" title="halops.batch_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">batch_gemm</span></code></a></p></td>
-<td><p>Batch GEMM on Blackwell SM100 tensor cores.</p></td>
+<td><p>Batch GEMM on SM100 tensor cores.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.dense_gemm" title="halops.dense_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">dense_gemm</span></code></a></p></td>
-<td><p>Dense GEMM on Blackwell SM100 tensor cores.</p></td>
+<td><p>Dense GEMM on SM100 tensor cores.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.interleave_gate_up" title="halops.interleave_gate_up"><code class="xref py py-obj docutils literal notranslate"><span class="pre">interleave_gate_up</span></code></a></p></td>
 <td><p>Reorder <code class="docutils literal notranslate"><span class="pre">[gate;</span> <span class="pre">up]</span></code> rows for <code class="docutils literal notranslate"><span class="pre">EpilogueOp.SituQuant</span></code>.</p></td>
@@ -276,10 +276,10 @@
 <td><p>Fused SwiGLU activation + FP8/FP4 quantization in a single pass.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.group_contiguous_gemm" title="halops.group_contiguous_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">group_contiguous_gemm</span></code></a></p></td>
-<td><p>Grouped contiguous GEMM for MoE on Blackwell.</p></td>
+<td><p>Grouped contiguous GEMM for MoE on SM100.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.group_masked_gemm" title="halops.group_masked_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">group_masked_gemm</span></code></a></p></td>
-<td><p>Grouped masked GEMM for MoE on Blackwell with per-expert token masking.</p></td>
+<td><p>Grouped masked GEMM for MoE on SM100 with per-expert token masking.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.group_wise_quant" title="halops.group_wise_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">group_wise_quant</span></code></a></p></td>
 <td><p>Group-wise quantization from BF16/FP16 to FP8/FP4 with scale factors.</p></td>
@@ -322,7 +322,7 @@
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.batch_gemm" title="Link to this definition">¶</a></dt>
-<dd><p>Batch GEMM on Blackwell SM100 tensor cores.</p>
+<dd><p>Batch GEMM on SM100 tensor cores.</p>
 <p>Computes <code class="docutils literal notranslate"><span class="pre">output[:,</span> <span class="pre">b</span> <span class="pre">*</span> <span class="pre">N:(b</span> <span class="pre">+</span> <span class="pre">1)</span> <span class="pre">*</span> <span class="pre">N]</span> <span class="pre">=</span> <span class="pre">input[b]</span> <span class="pre">&#64;</span> <span class="pre">weight[b]^T</span></code> for
 each batch item.
 The batch dimension <code class="docutils literal notranslate"><span class="pre">B</span></code> acts as the group (expert) index: batch item
@@ -418,7 +418,7 @@ slice of a merged GEMM output.</p></li>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.dense_gemm" title="Link to this definition">¶</a></dt>
-<dd><p>Dense GEMM on Blackwell SM100 tensor cores.</p>
+<dd><p>Dense GEMM on SM100 tensor cores.</p>
 <p>Computes <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">=</span> <span class="pre">input</span> <span class="pre">&#64;</span> <span class="pre">weight^T</span> <span class="pre">+</span> <span class="pre">bias</span></code>. Supports FP8 (W8A8-MXFP8) and
 FP4 (W4A4) quantized GEMM via CUTLASS, where the FP4 recipe is selected
 explicitly by <code class="docutils literal notranslate"><span class="pre">mode</span></code>.</p>
@@ -592,7 +592,7 @@ First half of dim-1 is gate, second half is up projection.</p></li>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.group_contiguous_gemm" title="Link to this definition">¶</a></dt>
-<dd><p>Grouped contiguous GEMM for MoE on Blackwell.</p>
+<dd><p>Grouped contiguous GEMM for MoE on SM100.</p>
 <p>Unlike masked GEMM, tokens from different experts are packed contiguously
 (no per-expert padding). <code class="docutils literal notranslate"><span class="pre">expert_ids</span></code> maps each token row to its
 corresponding expert weight.</p>
@@ -682,7 +682,7 @@ at most 128, else a multiple of 256, and K a multiple of 256.</p></li>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.group_masked_gemm" title="Link to this definition">¶</a></dt>
-<dd><p>Grouped masked GEMM for MoE on Blackwell with per-expert token masking.</p>
+<dd><p>Grouped masked GEMM for MoE on SM100 with per-expert token masking.</p>
 <p>Tokens are pre-arranged in a padded <code class="docutils literal notranslate"><span class="pre">[num_experts</span> <span class="pre">*</span> <span class="pre">max_m_per_expert,</span> <span class="pre">K]</span></code>
 layout. <code class="docutils literal notranslate"><span class="pre">masked_m</span></code> specifies how many rows are valid per expert, enabling
 early-exit for padded rows.</p>

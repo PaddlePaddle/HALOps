@@ -267,7 +267,7 @@
 <td><p>Scratchpad and tail communication state of <code class="docutils literal notranslate"><span class="pre">mega_ll_moe</span></code>.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.mega_ll_moe" title="halops.mega_ll_moe"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mega_ll_moe</span></code></a></p></td>
-<td><p>MoE forward pass on Blackwell SM100, support latent.</p></td>
+<td><p>MoE forward pass on SM100, support latent.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.transform_weights_for_moe" title="halops.transform_weights_for_moe"><code class="xref py py-obj docutils literal notranslate"><span class="pre">transform_weights_for_moe</span></code></a></p></td>
 <td><p>Repack the up projections' weights (and MX scale tables) for <code class="docutils literal notranslate"><span class="pre">mega_ll_moe</span></code>.</p></td>
@@ -352,7 +352,7 @@ region whose tail part is the fused tail’s mailbox.</p>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.mega_ll_moe" title="Link to this definition">¶</a></dt>
-<dd><p>MoE forward pass on Blackwell SM100, support latent.</p>
+<dd><p>MoE forward pass on SM100, support latent.</p>
 <p>Runs the router, the latent down-projection, the routed experts’ fused
 up/down projections and the shared expert for 1..16 tokens. The shipped
 schedule is fixed to E=512 experts, hidden size 4096, intermediate size 512

@@ -278,7 +278,7 @@
 <td><p>13.0 or later; <code class="docutils literal notranslate"><span class="pre">nvcc</span></code> must support <code class="docutils literal notranslate"><span class="pre">compute_100f/sm_100f</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p>NVIDIA GPU</p></td>
-<td><p>Blackwell GPU with compute capability compatible with <code class="docutils literal notranslate"><span class="pre">sm_100f</span></code></p></td>
+<td><p>GPU with compute capability compatible with <code class="docutils literal notranslate"><span class="pre">sm_100f</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p>NVIDIA Driver</p></td>
 <td><p>R580 or later, compatible with CUDA 13.x</p></td>
@@ -388,7 +388,7 @@ python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </sp
 </section>
 <section id="operator-tests">
 <h3>4.2 Operator Tests<a class="headerlink" href="#operator-tests" title="Link to this heading">¶</a></h3>
-<p>Operator tests require an NVIDIA Blackwell GPU compatible with <code class="docutils literal notranslate"><span class="pre">sm_100f</span></code>; the build does not run on other architectures.</p>
+<p>Operator tests require a GPU compatible with <code class="docutils literal notranslate"><span class="pre">sm_100f</span></code>; the build does not run on other architectures.</p>
 <p>A minimal operator test:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> </span>tests/test_dense_gemm.py
 </pre></div>

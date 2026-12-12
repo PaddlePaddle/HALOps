@@ -4,7 +4,7 @@
 
 | Component | Requirement |
 | --- | --- |
-| GPU | NVIDIA Blackwell SM100 GPU |
+| GPU | SM100 GPU |
 | CUDA Toolkit | 13.0 or later, hardware architecture `compute_100f/sm_100f` |
 | NVIDIA Driver | R580 or later, compatible with CUDA 13.x |
 | Python / PyTorch | Python 3.10+; PyTorch 2.13+ |
