@@ -2,4 +2,4 @@
 
 ## 0.1.0
 
-Attention, GEMM (with quantization) and sparse MLA operators for NVIDIA Blackwell (SM100).
+Attention, GEMM (with quantization) and sparse MLA operators for the SM100 architecture.
