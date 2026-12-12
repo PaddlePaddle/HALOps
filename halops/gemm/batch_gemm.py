@@ -34,7 +34,7 @@ def batch_gemm(
     sm_count: int = -1,
     mode: str = "w8a8-mxfp8",
 ) -> None:
-    """Batch GEMM on Blackwell SM100 tensor cores.
+    """Batch GEMM on SM100 tensor cores.
 
     Computes ``output[b] = input[b] @ weight[b]^T`` for each batch item.
     The batch dimension ``B`` acts as the group (expert) index: batch item
