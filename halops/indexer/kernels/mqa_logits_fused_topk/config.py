@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from importlib.metadata import PackageNotFoundError, version
 
-# The Blackwell blockscaled MMA path supports these logical Q/weight head
+# The SM100 blockscaled MMA path supports these logical Q/weight head
 # counts.  ``num_heads`` is the logical score width; the SMEM/TMEM allocation
 # may still round the physical tile up for alignment.
 SUPPORTED_NUM_HEADS = (8, 16, 32, 64)

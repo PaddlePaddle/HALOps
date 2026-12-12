@@ -57,7 +57,7 @@ def dense_gemm(
     situ_beta: float = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
 ) -> None:
-    """Dense GEMM on Blackwell SM100 tensor cores.
+    """Dense GEMM on SM100 tensor cores.
 
     Computes ``output = input @ weight^T + bias``. Supports FP8 (W8A8-MXFP8) and
     FP4 (W4A4) quantized GEMM via CUTLASS, where the FP4 recipe is selected

@@ -79,7 +79,6 @@ struct LlGemmConfig {
         static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_NORMAL);
     static constexpr int KRowsTiers[] = {KAtomRows, KMaxM};
     static constexpr int KStageTiers[] = {1, 2, 4, 8};
-    // SelectLlTile cost model, fitted on GB200.
     static constexpr double KCostIssue = 2.0;
     static constexpr double KCostNarrowTile = 1.15;
     static constexpr double KCostSingleStage = 2.0;

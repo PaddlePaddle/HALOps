@@ -27,7 +27,7 @@ _L2_FLUSH_SIZE_BYTES = 256 * 1024 * 1024
 
 
 def _flush_l2_cache() -> None:
-    """Evict the GPU L2 cache with a buffer larger than the target GB100 L2."""
+    """Evict the GPU L2 cache with a buffer larger than the target SM100 L2."""
     device = torch.cuda.current_device()
     buf = torch.empty(
         _L2_FLUSH_SIZE_BYTES // 4,

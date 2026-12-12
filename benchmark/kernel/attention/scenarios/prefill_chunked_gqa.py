@@ -540,7 +540,7 @@ def run_scenario(cfg: dict) -> None:
                         num_kv_heads=cfg["num_kv_heads"],
                         head_dim=cfg["head_dim"],
                         causal=True,
-                        gpu_type=cfg.get("gpu_type", "b200"),
+                        gpu_type=cfg.get("gpu_type", "sm100"),
                     )
                     # speedup = candidate median / halops median; halops == 1.0.
                     # >1 means halops is faster than this backend.
