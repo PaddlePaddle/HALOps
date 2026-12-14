@@ -617,6 +617,7 @@ enum DenseTile : int {
     kPair256x256 = Bf16TileId(kBF16_256x256_pair),
     kPair256x256P7 = Bf16TileId(kBF16_256x256_pair_p7),
     kPair256x256DualM = Bf16TileId(kBF16_256x256_pair_dual_m),
+    kPair256x224 = Bf16TileId(kBF16_256x224_pair),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
     kPair256x128Ntail = Bf16TileId(kBF16_256x128_pair_ntail),
     kPair256x128P9 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -908,6 +909,24 @@ inline bool PreferPair192(int cfg, int m, int n, int k, int target) {
     return 10 * count >= 9 * w * pairs && 5 * w <= 6 * waves(tiles(256));
 }
 
+// A 224-column tile can fill the idle pairs in a 256-column grid.
+// It cannot split K, so require >=95% fill over one or two waves and
+// limit the extra work in the last N tile to 5% of the original N.
+constexpr bool PreferPair224(int m, int n, int k, int target) {
+    constexpr auto t = kBF16_256x224_pair;
+    if (target != 152 || m < 1024 || m >= 4096 || m % t.block_m || n <= 0 ||
+        n % kBF16_256x256_pair.block_n || k < 2048 || k > 16384 ||
+        k % t.block_k) {
+        return false;
+    }
+    const int pairs = target / 2;
+    const int64_t nt = CeilDiv(n, t.block_n);
+    const int64_t tiles = (m / t.block_m) * nt;
+    const int64_t waves = (tiles + pairs - 1) / pairs;
+    return waves <= 2 && 20 * tiles >= 19 * waves * pairs &&
+           20 * nt * t.block_n <= 21LL * n;
+}
+
 // Calibrated on 152 SMs. Each pair computes two M tiles per iteration.
 // An odd wave count adds half a wave of work, and at >=5% idle time
 // the original tile can use Stream-K to split the tail.
@@ -929,6 +948,9 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     if (m >= 128) {
         const int cfg = m >= 4096 ? SelectLargeMTile(m, n, k, target)
                                   : SelectMidMTile(m, n, k, target);
+        if (cfg == kPair256x256 && PreferPair224(m, n, k, target)) {
+            return kPair256x224;
+        }
         if (cfg == kPair256x256P7 && UseDualM(m, n, k, target)) {
             return kPair256x256DualM;
         }

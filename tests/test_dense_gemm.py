@@ -457,6 +457,9 @@ def test_gemm_mxfp4_bad_scale_shape():
         pytest.param(128, 4096, 3584, id="deep_n64-128x4096x3584"),
         pytest.param(1024, 7168, 4096, id="pair192_tail-1024x7168x4096"),
         pytest.param(16384, 1536, 4096, id="pair192-16384x1536x4096"),
+        pytest.param(1024, 4096, 2048, id="pair224-one-wave"),
+        pytest.param(2048, 4096, 16384, id="pair224-two-waves"),
+        pytest.param(1024, 4352, 4096, id="pair224-extra-wave-fallback"),
         pytest.param(14336, 1856, 3584, id="long_grid_tail-14336x1856x3584"),
         pytest.param(16384, 4096, 8192, id="dual_m-16384x4096x8192"),
         pytest.param(8192, 3072, 8192, id="stream_k_tail-8192x3072x8192"),
@@ -470,6 +473,16 @@ def test_gemm_bf16(m, n, k):
         **tol,
         msg=lambda s: f"BF16 dense_gemm m={m}, n={n}, k={k}: {s}",
     )
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("m,n,k", [(256, 256, 64), (1280, 6656, 2112)])
+def test_gemm_bf16_pair224(monkeypatch, m, n, k, use_pdl):
+    # Force both PDL variants on any SM count. The final tile has 32 or
+    # 160 valid columns, exercising one or both epilogue warp groups.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "29")
+    output, ref_out, tol = run_mode_gemm("bf16", m, n, k, use_pdl=use_pdl)
+    torch.testing.assert_close(output.float(), ref_out.float(), **tol)
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])
