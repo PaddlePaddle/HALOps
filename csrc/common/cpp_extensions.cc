@@ -146,6 +146,19 @@ std::vector<torch::Tensor> MegaLlMhc(
     double hc_post_mult_value, int64_t sinkhorn_repeat, double norm_eps,
     bool mhc_align_fleet, const std::optional<torch::Tensor>& shared,
     bool use_pdl, bool use_swizzle, int64_t token_tiles);
+torch::Tensor DecodePairMla(
+    const torch::Tensor& q, const torch::Tensor& k_cache,
+    const torch::Tensor& indices, const torch::Tensor& lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const int64_t tokens_per_req,
+    const std::optional<torch::Tensor>& c128_k_cache,
+    const std::optional<torch::Tensor>& c128_indices,
+    const std::optional<torch::Tensor>& c128_lengths,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const std::optional<torch::Tensor>& swa_k_cache,
+    const std::optional<torch::Tensor>& swa_indices,
+    const std::optional<torch::Tensor>& swa_lengths, const bool shared_topk,
+    const bool shared_swa);
 
 torch::Tensor PrefillPairMla(
     const torch::Tensor& q, const torch::Tensor& swa_k_cache,
@@ -341,6 +354,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("cu_pairs"), py::arg("use_pdl") = true,
           py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
           py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
+    m.def("decode_pair_mla", &halops::DecodePairMla, py::arg("q"),
+          py::arg("k_cache"), py::arg("indices"), py::arg("lengths"),
+          py::arg("attn_sink"), py::arg("softmax_scale"),
+          py::arg("tokens_per_req"), py::arg("c128_k_cache") = py::none(),
+          py::arg("c128_indices") = py::none(),
+          py::arg("c128_lengths") = py::none(), py::arg("out") = py::none(),
+          py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("swa_k_cache") = py::none(),
+          py::arg("swa_indices") = py::none(),
+          py::arg("swa_lengths") = py::none(), py::arg("shared_topk") = false,
+          py::arg("shared_swa") = false);
 
     m.def("megallmhc", &halops::MegaLlMhc, py::arg("x"), py::arg("residual"),
           py::arg("post"), py::arg("comb"), py::arg("fn"), py::arg("hc_scale"),

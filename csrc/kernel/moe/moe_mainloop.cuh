@@ -99,7 +99,6 @@ struct CollectiveMainloopMoE {
         float situ_beta;
         float situ_linear_beta;
         MoELayouts layouts;
-        std::uint32_t l2_cached_bytes;
         float tail_eps;
     };
 
@@ -147,8 +146,6 @@ struct CollectiveMainloopMoE {
         Activation activation;
         float situ_beta;
         float situ_linear_beta;
-        // Evict weights first when their working set exceeds L2 capacity.
-        std::uint32_t l2_expert_capacity;
         MoELayouts layouts;
         float tail_eps;
         std::uint32_t tail_shared_ctas;
@@ -211,20 +208,6 @@ struct CollectiveMainloopMoE {
         params.tail_shared_ctas = SharedDownGemmTraits<Dims>::kNumCtas;
         params.tail_rank = args.tail_rank;
 
-        const std::uint64_t expert_width =
-            args.latent_size > 0u ? args.latent_size : args.hidden_size;
-        const std::uint64_t expert_weight_bytes =
-            (2ull * args.intermediate_size * expert_width *
-                 Traits::RoutedUpGemm::MmaCore::kElementABits +
-             static_cast<std::uint64_t>(args.intermediate_size) * expert_width *
-                 Traits::RoutedDownGemm::MmaCore::kElementABits) /
-            8u;
-        params.l2_expert_capacity =
-            args.l2_cached_bytes > 0u && expert_weight_bytes > 0u
-                ? static_cast<std::uint32_t>(args.l2_cached_bytes /
-                                             expert_weight_bytes)
-                : 0xFFFFFFFFu;
-
         constexpr std::uint64_t kInputBytes = sizeof(DataType::ElementA);
         constexpr std::uint32_t kChunkElems =
             128u / static_cast<std::uint32_t>(kInputBytes);
@@ -273,9 +256,12 @@ struct CollectiveMainloopMoE {
                                              kSwizzleBoxK * kUpBits / 8u};
             std::uint32_t up_w_box[3] = {kSwizzleBoxK, UpGemm::kTileShapeM,
                                          UpGemm::MmaCore::kNumSwizzleBoxKs};
-            params.tma_up_weights_desc =
-                CreateTmaDesc<3>("routed_up weights", args.expert_up_weights,
-                                 up_w_shape, up_w_strides, up_w_box);
+            constexpr auto promotion = kUpBits == 4u
+                                           ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+                                           : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+            params.tma_up_weights_desc = CreateTmaDesc<3>(
+                "routed_up weights", args.expert_up_weights, up_w_shape,
+                up_w_strides, up_w_box, /*use_swizzle=*/true, promotion);
         }
 
         constexpr std::uint64_t kDownBytes =
@@ -632,9 +618,7 @@ struct CollectiveMainloopMoE {
         RoutedUpProjection<KernelTraits>::run(
             params.expert_scales_up, params.num_tokens, params.activation,
             params.situ_beta, params.situ_linear_beta, workspace, smem,
-            params.tma_up_weights_desc, sched,
-            get_tma_cache_hint(smem->routing.active_expert_count >
-                               params.l2_expert_capacity));
+            params.tma_up_weights_desc, sched, get_tma_cache_hint(true));
     }
 
     // Run scheduled down-projection tasks.
@@ -646,9 +630,7 @@ struct CollectiveMainloopMoE {
             reinterpret_cast<Workspace*>(params.scratchpad), smem,
             params.layouts.routed_down_scale, params.tma_down_weights_desc,
             params.tma_down_scale_desc, params.tma_down_activations_desc,
-            params.num_tokens, sched,
-            get_tma_cache_hint(smem->routing.active_expert_count >
-                               params.l2_expert_capacity));
+            params.num_tokens, sched, get_tma_cache_hint(true));
     }
 
     // Prefetch the TMA descriptors.

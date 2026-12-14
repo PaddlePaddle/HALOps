@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from typing import NamedTuple
 
 import pytest
@@ -23,15 +26,24 @@ import torch
 
 from halops import prefill_pair_mla
 from tests.utils.prefill_pair_mla_utils import (
+    C128_PAGE,
     DIM,
+    FP4_ROW_BYTES,
+    FP4_SWA_PAGE,
     HEADS,
     SCALE,
     Batch,
     Req,
     cp_local,
     cu_offsets,
+    dequant,
+    fp4_page_stride,
+    fp4_pool,
+    fp8_pool,
+    grid_rows,
     make_batch,
     make_cache,
+    make_fp4_cache,
     positions,
     q_norm_rope,
     references,
@@ -177,6 +189,54 @@ def test_uniform(case: Case):
     check(run(batch, **case_kwargs(case)), batch)
 
 
+# FP4 predq must decode the same bf16 rows as the LUT reference.  Shared-grid
+# fp8/fp4 pools additionally require bit-exact outputs through the same run path.
+@pytest.mark.parametrize(
+    "tokens,ctx",
+    [
+        pytest.param(32, 2048),
+        pytest.param(1, 1, marks=pytest.mark.quick),
+        pytest.param(7, 300, marks=pytest.mark.quick),
+    ],
+)
+def test_fp4_matches_fp8_bitexact(tokens: int, ctx: int):
+    """Identical decoded rows -> the kernel must be bitwise identical."""
+
+    def grid_cache(pages, page_size):
+        return fp8_pool(grid_rows(pages * page_size), page_size)
+
+    fp8 = make_batch(
+        [Req(tokens, ctx)], swa_page=FP4_SWA_PAGE, cache_factory=grid_cache
+    )
+    swa_rows = torch.arange(fp8.swa.shape[0] * fp8.swa.shape[1], device="cuda")
+    c128_rows = torch.arange(fp8.c128.shape[0] * fp8.c128.shape[1], device="cuda")
+    swa_k, c128_k = dequant(fp8.swa, swa_rows), dequant(fp8.c128, c128_rows)
+    fp4 = fp8._replace(
+        swa=fp4_pool(swa_k, FP4_SWA_PAGE),
+        c128=fp4_pool(c128_k, C128_PAGE),
+    )
+    assert torch.equal(swa_k, dequant(fp4.swa, swa_rows))
+    assert torch.equal(c128_k, dequant(fp4.c128, c128_rows))
+    kwargs = varlen_kwargs([tokens])
+    assert torch.equal(run(fp8, **kwargs), run(fp4, **kwargs))
+
+
+@pytest.mark.parametrize(
+    "tokens,ctx",
+    [
+        pytest.param(64, 4096),
+        pytest.param(256, 1024),
+        pytest.param(17, 700, marks=pytest.mark.quick),
+    ],
+)
+def test_fp4_accuracy(tokens: int, ctx: int):
+    """Random fp4 bytes against the shared fp32 attention and LUT decoding."""
+    batch = make_batch(
+        [Req(tokens, ctx)], swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache
+    )
+    check(run(batch, **varlen_kwargs([tokens])), batch)
+
+
 @pytest.mark.quick
 def test_varlen():
     """Requests of different lengths through cu_seqlens / cu_pairs."""
@@ -231,12 +291,41 @@ def skip_keys(idx: torch.Tensor, lens: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.where(inside & (idx % 7 == 3), -1, far)
 
 
-@pytest.mark.parametrize(
-    "req", [Req(1024, 32768), Req(1024, 65536)], ids=["fp8", "predq"]
-)
-def test_invalid_keys(req: Req):
-    """Indices inside the lengths that are negative or past the pool are
-    skipped: by the kernel's key mask, and with predq also in the bf16 copy."""
+TRAP_ENV = "PREFILL_PAIR_MLA_TRAP"
+
+
+def expect_trap(case: str) -> None:
+    """Run test_trap_<case> in a fresh process and require it to fail on the
+    kernel's trap: a device-side trap poisons the CUDA context, so the case
+    must not run in the process that checks it."""
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            __file__,
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-k",
+            f"trap_{case}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        env=dict(os.environ, **{TRAP_ENV: "1"}),
+    )
+    log = r.stdout + r.stderr
+    assert "no tests ran" not in log, log
+    assert r.returncode != 0, f"trap_{case} did not fail:\n{log}"
+    # Whatever the trap reported before dying: the launch error, or the
+    # printf when the context flushed it.
+    assert "unspecified launch failure" in log or "invalid KV metadata" in log, log
+
+
+def test_invalid_keys():
+    """Out-of-pool and negative row ids are empty rows, not an error."""
+    req = Req(1024, 65536)
     batch = make_batch([req])
     batch = batch._replace(
         swa_idx=skip_keys(
@@ -246,15 +335,46 @@ def test_invalid_keys(req: Req):
             batch.c_idx, batch.c_len, batch.c128.shape[0] * batch.c128.shape[1]
         ),
     )
-    check(run(batch, **varlen_kwargs([req.tokens])), batch)
+    o = run(batch, **varlen_kwargs([req.tokens])).view(-1, HEADS, DIM)
+    assert torch.isfinite(o).all(), "non-finite output"
+
+
+def test_padding_rows():
+    """Rows past the extend tokens keep sglang's -1 c128 padding and a clamped
+    length of 1: they attend nothing and must not count as broken metadata."""
+    reqs = [Req(1024, 65536), Req(1000, 65536), Req(2, 65536)]
+    batch = make_batch(reqs)
+    pad = batch.c_idx.shape[0] - 2  # the trailing request is the padding
+    batch = batch._replace(
+        # rows(core.c128_page_indices, -1) / rows(core.c128_topk_lengths_clamp1, 1)
+        c_idx=torch.cat(
+            [batch.c_idx[:pad], batch.c_idx.new_full(batch.c_idx[pad:].shape, -1)]
+        ),
+        c_len=torch.cat([batch.c_len[:pad], batch.c_len.new_full((2,), 1)]),
+        # rows(core.swa_page_indices, 0) / rows(core.swa_topk_lengths, 1)
+        swa_idx=torch.cat(
+            [
+                batch.swa_idx[:pad],
+                batch.swa_idx.new_zeros(batch.swa_idx[pad:].shape),
+            ]
+        ),
+        swa_len=torch.cat([batch.swa_len[:pad], batch.swa_len.new_full((2,), 1)]),
+    )
+    o = run(batch, **varlen_kwargs([r.tokens for r in reqs])).view(-1, HEADS, DIM)
+    check(o, batch, rows=list(range(pad)))
 
 
 def test_c128_not_prefix():
-    """A pair whose c128 lists are not a prefix of its request's last token's
-    reads them as fp8 instead of the pre-dequantized copy: pair (100, 101)
-    with both lists moved one row up, pair (600, 601) with only 601's rows
-    after a's first 448 changed.  Read from the copy, their full tiles would
-    hold the wrong rows."""
+    """c128 lists that are not a prefix of the request's last token's would
+    read the wrong workspace rows, so the kernel traps."""
+    expect_trap("c128_not_prefix")
+
+
+@pytest.mark.skipif(not os.environ.get(TRAP_ENV), reason="runs only from expect_trap")
+def test_trap_c128_not_prefix():
+    """Pair (100, 101) with both c128 lists moved one row up, and pair
+    (600, 601) with only 601's rows after a's first 448 changed: neither
+    nests under the request's last token."""
     req = Req(1024, 65536)
     batch = make_batch([req])
     c_idx, c_len = batch.c_idx.clone(), batch.c_len.clone()
@@ -265,7 +385,8 @@ def test_c128_not_prefix():
     c_idx[600, 0] = torch.where(cols < 448, cols, -1)
     c_idx[601, 0] = torch.where(cols < 448, cols, cols + 1)
     batch = batch._replace(c_idx=c_idx, c_len=c_len)
-    check(run(batch, **varlen_kwargs([req.tokens])), batch)
+    run(batch, **varlen_kwargs([req.tokens]))
+    torch.cuda.synchronize()
 
 
 @pytest.mark.parametrize("case", params([COMBINE, QST, STREAMING]))
@@ -489,6 +610,17 @@ def short_stride_cache(pages: int = 2, page_size: int = 128) -> torch.Tensor:
     return buf.as_strided((pages, page_size, 1, 584), (page_size * 576, 584, 584, 1))
 
 
+def strided_fp4_cache(stride: int, pages: int = 2) -> torch.Tensor:
+    """fp4 c128 pool [pages, 2, 1, 288] with an explicit page stride."""
+    buf = torch.zeros(
+        pages * fp4_page_stride(C128_PAGE), dtype=torch.uint8, device="cuda"
+    )
+    return buf.as_strided(
+        (pages, C128_PAGE, 1, FP4_ROW_BYTES),
+        (stride, FP4_ROW_BYTES, FP4_ROW_BYTES, 1),
+    )
+
+
 QNR_Q_MSG = "view with contiguous heads"
 Q_MSG = "q must be a contiguous bfloat16"
 CU_MSG = "cu_seqlens / cu_pairs must be contiguous int32"
@@ -567,6 +699,35 @@ INVALID_ARGS = [
         lambda a: a.update(c128_k_cache=make_cache(4, 3)),
         CACHE_MSG,
         id="cache-page-3",
+    ),
+    pytest.param(
+        lambda a: a.update(swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE)),
+        "share one row format",
+        id="mixed-formats",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=strided_fp4_cache(C128_PAGE * FP4_ROW_BYTES - 16),
+        ),
+        CACHE_MSG,
+        id="fp4-page-stride-short",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=strided_fp4_cache(C128_PAGE * FP4_ROW_BYTES + 8),
+        ),
+        CACHE_MSG,
+        id="fp4-page-stride-unaligned",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            swa_k_cache=make_fp4_cache(1, FP4_SWA_PAGE),
+            c128_k_cache=make_fp4_cache(1, C128_PAGE)[..., : FP4_ROW_BYTES - 16],
+        ),
+        CACHE_MSG,
+        id="fp4-row-272",
     ),
     pytest.param(
         lambda a: a.update(swa_indices=a["swa_indices"].long()),

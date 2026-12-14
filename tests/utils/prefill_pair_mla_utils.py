@@ -24,13 +24,130 @@ ROW_BYTES, SF_BYTES = NOPE + 2 * ROPE, 8  # 576 B data + 8 B UE8M0 scales
 SWA_WINDOW, SWA_PAGE, C128_PAGE = 128, 128, 2
 SCALE = DIM**-0.5
 
+# FP4: packed e2m1 codes for all 512 dims, then one e4m3 scale per 16 dims.
+FP4_QUANT_TILE = 16
+FP4_CODE_BYTES = DIM // 2
+FP4_SF_BYTES = DIM // FP4_QUANT_TILE
+FP4_ROW_BYTES = FP4_CODE_BYTES + FP4_SF_BYTES
+FP4_PAGE_ALIGN, FP4_SWA_PAGE = 256, 256
+
+# e2m1 code -> value; the high bit of each nibble is the sign.
+FP4_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    + [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+    device="cpu",
+)
+
+
+def fp4_page_stride(page_size: int) -> int:
+    return (
+        (page_size * FP4_ROW_BYTES + FP4_PAGE_ALIGN - 1)
+        // FP4_PAGE_ALIGN
+        * FP4_PAGE_ALIGN
+    )
+
+
+def make_fp4_cache(pages: int, page_size: int) -> torch.Tensor:
+    """Random FP4 KV cache, uint8 [pages, page_size, 1, 288].
+
+    A page holds its page_size code rows, then their e4m3 scales; the page
+    stride is padded to a multiple of 256 bytes.
+    """
+    buf = torch.zeros(
+        pages, fp4_page_stride(page_size), dtype=torch.uint8, device="cuda"
+    )
+    codes = buf[:, : page_size * FP4_CODE_BYTES]
+    codes.copy_(torch.randint(0, 256, codes.shape, dtype=torch.uint8, device="cuda"))
+    sf = buf[:, page_size * FP4_CODE_BYTES : page_size * FP4_ROW_BYTES]
+    # Positive e4m3 in [0.5, 2): 0x30..0x3f; always a finite scale.
+    sf.copy_(torch.randint(0x30, 0x40, sf.shape, dtype=torch.uint8, device="cuda"))
+    return buf[:, : page_size * FP4_ROW_BYTES].view(pages, page_size, 1, FP4_ROW_BYTES)
+
+
+def encode_fp4_rows(k: torch.Tensor) -> torch.Tensor:
+    """Pack bf16 [n, 512] fp4-grid values into [n, 288] bytes with scale 1.0."""
+    n = k.shape[0]
+    v = k.float()
+    mag = v.abs()
+    grid = FP4_LUT[:8].to(v.device)
+    idx = torch.searchsorted(grid, mag, right=True).sub_(1).clamp_(0, 7)
+    assert torch.equal(grid[idx], mag), "value is not on the fp4 grid"
+    code = idx.to(torch.uint8) | (v < 0).to(torch.uint8) << 3
+    code = code.view(n, FP4_CODE_BYTES, 2)  # low nibble = even dim
+    packed = code[..., 0] | (code[..., 1] << 4)
+    sf = torch.full((n, FP4_SF_BYTES), 0x38, dtype=torch.uint8, device=k.device)
+    return torch.cat([packed, sf], -1)
+
+
+def dequant_fp4(cache: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """bf16 [n, 512] rows idx of an fp4 cache, dequantized exactly (LUT)."""
+    pages, page_size = cache.shape[:2]
+    flat = torch.as_strided(cache, (pages, cache.stride(0)), (cache.stride(0), 1))
+    page, row = (idx // page_size)[:, None], (idx % page_size)[:, None]
+    data = flat[
+        page, row * FP4_CODE_BYTES + torch.arange(FP4_CODE_BYTES, device=idx.device)
+    ]
+    sf = flat[
+        page,
+        page_size * FP4_CODE_BYTES
+        + row * FP4_SF_BYTES
+        + torch.arange(FP4_SF_BYTES, device=idx.device),
+    ]
+    lut = FP4_LUT.to(idx.device)
+    lo, hi = (data & 0x0F).long(), (data >> 4).long()
+    code = torch.stack([lut[lo], lut[hi]], -1).reshape(-1, DIM)
+    scale = sf.view(torch.float8_e4m3fn).float().repeat_interleave(FP4_QUANT_TILE, -1)
+    return (code * scale).bfloat16()
+
+
+def grid_rows(n: int) -> torch.Tensor:
+    """[n, 512] bf16 values on the shared fp8/fp4 grid, mixed signs."""
+    grid = FP4_LUT[:8].to("cuda")
+    mag = grid[torch.randint(0, 8, (n, DIM), device="cuda")]
+    sign = torch.randint(0, 2, (n, DIM), device="cuda") * 2 - 1
+    return (mag * sign).bfloat16()
+
+
+def fp8_rows(k: torch.Tensor) -> torch.Tensor:
+    """[n, 512] bf16 -> [n, 584] fp8 rows with UE8M0 scale 2^0."""
+    out = torch.zeros(
+        k.shape[0], ROW_BYTES + SF_BYTES, dtype=torch.uint8, device=k.device
+    )
+    out[:, :NOPE] = k[:, :NOPE].to(torch.float8_e4m3fn).view(torch.uint8)
+    out[:, NOPE:ROW_BYTES] = k[:, NOPE:].contiguous().view(torch.uint8)
+    out[:, ROW_BYTES:] = 127  # all 7 blocks, 8th byte pad
+    return out
+
+
+def page_buffer(
+    rows: torch.Tensor, page_size: int, data_bytes: int, align: int
+) -> torch.Tensor:
+    """Pack data rows then scale rows into a pool with aligned page strides."""
+    pages, row_bytes = rows.shape[0] // page_size, rows.shape[1]
+    stride = (page_size * row_bytes + align - 1) // align * align
+    buf = torch.zeros(pages, stride, dtype=torch.uint8, device=rows.device)
+    buf[:, : page_size * data_bytes] = rows[:, :data_bytes].reshape(pages, -1)
+    buf[:, page_size * data_bytes : page_size * row_bytes] = rows[
+        :, data_bytes:
+    ].reshape(pages, -1)
+    return buf[:, : page_size * row_bytes].view(pages, page_size, 1, row_bytes)
+
+
+def fp8_pool(k: torch.Tensor, page_size: int) -> torch.Tensor:
+    return page_buffer(fp8_rows(k), page_size, ROW_BYTES, ROW_BYTES)
+
+
+def fp4_pool(k: torch.Tensor, page_size: int) -> torch.Tensor:
+    return page_buffer(encode_fp4_rows(k), page_size, FP4_CODE_BYTES, FP4_PAGE_ALIGN)
+
 
 def pad64(n):
     return (n + 63) // 64 * 64
 
 
 def make_cache(pages, page_size):
-    """Random V4 fp8 KV cache, uint8 [pages, page_size, 1, 584].
+    """Random FP8 KV cache, uint8 [pages, page_size, 1, 584].
 
     A page holds its page_size data rows (448 e4m3 nope + 64 bf16 rope), then
     their scales; the page stride is padded to a multiple of 576 bytes.
@@ -55,7 +172,9 @@ def make_cache(pages, page_size):
 
 
 def dequant(cache, idx):
-    """bf16 [n, 512] rows idx of a make_cache cache, dequantized exactly."""
+    """bf16 [n, 512] rows idx of an fp8 or fp4 cache, dequantized exactly."""
+    if cache.shape[-1] == FP4_ROW_BYTES:
+        return dequant_fp4(cache, idx)
     pages, page_size = cache.shape[:2]
     flat = torch.as_strided(cache, (pages, cache.stride(0)), (cache.stride(0), 1))
     page, row = (idx // page_size)[:, None], (idx % page_size)[:, None]
@@ -97,13 +216,14 @@ class Batch(NamedTuple):
     starts: list  # request token offsets, [R + 1]
 
 
-def make_batch(reqs, swa_page=SWA_PAGE, c128_page=C128_PAGE):
+def make_batch(reqs, swa_page=SWA_PAGE, c128_page=C128_PAGE, cache_factory=make_cache):
     """Inputs of a prefill batch, laid out like the DSv4 backend builds them.
 
     Each request owns a contiguous slice of both pools.  SWA: token p sees
     min(p + 1, 128) keys, newest first.  c128: token p sees
     max((p + 1) // 128, 1) compressed rows, oldest first, the index width
-    padded to a multiple of 64.
+    padded to a multiple of 64 (at least 64 for contexts shorter than 128).
+    cache_factory builds either format; the default keeps the original fp8 inputs.
     """
     shared_pages = sum((r.ctx + swa_page - 1) // swa_page for r in reqs)
     arena_pages = sum(
@@ -111,9 +231,9 @@ def make_batch(reqs, swa_page=SWA_PAGE, c128_page=C128_PAGE):
         for r in reqs
         if r.replay is not None
     )
-    swa = make_cache(shared_pages + arena_pages, swa_page)
-    wc = pad64(max(r.ctx for r in reqs) // 128)
-    c128 = make_cache(
+    swa = cache_factory(shared_pages + arena_pages, swa_page)
+    wc = pad64(max(1, max(r.ctx for r in reqs) // 128))
+    c128 = cache_factory(
         sum((r.ctx // 128 + c128_page - 1) // c128_page + 1 for r in reqs), c128_page
     )
     cols = torch.arange(SWA_WINDOW, device="cuda")

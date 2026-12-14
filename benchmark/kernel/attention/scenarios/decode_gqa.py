@@ -857,7 +857,7 @@ def run_scenario(cfg: dict) -> None:
                         dtype_bytes=1 if is_fp8 else 2,
                         kv_dtype_bytes=1 if is_fp8 else 2,
                         out_dtype_bytes=2,
-                        gpu_type=cfg.get("gpu_type", "b200"),
+                        gpu_type=cfg.get("gpu_type", "sm100"),
                     )
 
                     if name == speedup_baseline:

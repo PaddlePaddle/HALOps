@@ -41,7 +41,7 @@ def prefill_pair_mla(
     q_freqs: Optional[torch.Tensor] = None,
     q_norm_eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Sparse fp8 MLA prefill attention over a SWA and a compressed segment.
+    """Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.
 
     Each token attends its SWA rows plus its compressed (``c128_*``) rows with
     an optional per-head sink, like FlashMLA's sparse fp8
@@ -55,30 +55,42 @@ def prefill_pair_mla(
     - compressed: ``a``'s list is a prefix of ``b``'s.  This holds for HCA
       and dense C4 but not for top-k lists (sparse C4); only HCA is tested.
 
+    Both quantized KV pools (FP8/FP4) are dequantized here, not in Python: one
+    predq pass fills a bf16 workspace with each request's compressed reference
+    copy (capped at 512 MiB) and a compact chronological SWA span for TMA.
+
     Under CP round-robin pass the local request boundaries and
     ``swa_shift = cp``; padding rows go in one extra trailing request.
 
     With ``q_positions`` and ``q_freqs``, ``q`` is the raw projection and the
-    kernel applies DSv4's ``q_norm_rope`` (weightless RMS norm, RoPE on dims
+    kernel applies fused ``q_norm_rope`` (weightless RMS norm, RoPE on dims
     448..511).  It is more accurate than, but not bit-exact with,
     ``fused_q_norm_rope`` followed by this kernel.
 
     The first call on a device allocates a persistent workspace, grown to the
     largest call: run the largest call before capturing a CUDA graph, and do
-    not run calls concurrently on one device.
+    not run calls concurrently on one device.  Superseded scratch stays alive,
+    so a graph captured earlier stays valid.
 
     Args:
         q: [T, 64, 512] or [T, 1, 64, 512] bfloat16, contiguous; with
             ``q_positions`` any 16 B aligned token stride is allowed (each
             token's heads contiguous).
-        swa_k_cache: [pages, page_size, 1, 584] uint8 V4 fp8 cache (448 e4m3
-            nope + 64 bf16 rope + 8 B UE8M0 scales per row, scales after a
-            page's rows); power-of-two ``page_size``, page stride a multiple
-            of 576 B.
-        swa_indices: [T, W] or [T, 1, W] int32 contiguous SWA row ids.
+        swa_k_cache: [pages, page_size, 1, row_bytes] uint8 KV cache; both
+            pools must share one format.  FP8 rows are 584 B (448
+            float8_e4m3fn NoPE + 64 bfloat16 RoPE + 8 B UE8M0 scales, one per
+            64 NoPE dims, scales after a page's rows); FP4 rows are 288 B
+            (256 B packed e2m1 codes over all 512 dims + 32 float8_e4m3fn
+            scales, one per 16 dims, scales after a page's rows).
+            ``page_size`` is a power of two and the page stride is 16 B aligned
+            and covers the page.
+        swa_indices: [T, W] or [T, 1, W] int32 contiguous SWA row ids, newest
+            first; ``W`` in [1, 128].  A negative id is an empty row.
         swa_lengths: [T] int32 valid SWA rows per token.
         c128_k_cache: Compressed cache, same layout as ``swa_k_cache``.
-        c128_indices: [T, Wc] or [T, 1, Wc] int32 contiguous row ids.
+        c128_indices: [T, Wc] or [T, 1, Wc] int32 contiguous row ids, oldest
+            first, ``Wc`` in [1, 2^29].  A negative id is an empty row, so
+            rows past the extend tokens may keep their -1 padding.
         c128_lengths: [T] int32 valid compressed rows per token.
         attn_sink: Optional [64] float32 per-head sink logits.
         softmax_scale: Scale of ``q k^T``.

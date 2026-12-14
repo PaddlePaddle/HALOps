@@ -442,7 +442,7 @@ def run_scenario(cfg: dict) -> None:
                     **MOE_SHAPE,
                     dtype_bytes=2 if name == "golden" else 1,
                     baseline_us=baseline_us,
-                    gpu_type=local.get("gpu_type", "b200"),
+                    gpu_type=local.get("gpu_type", "sm100"),
                     bytes_io=timing.bytes_io,
                 )
                 if name == "halops":
