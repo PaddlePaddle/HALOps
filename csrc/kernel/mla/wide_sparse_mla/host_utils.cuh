@@ -23,9 +23,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
+#include <limits>
 #include <optional>
-#include <unordered_map>
 
 #include "common/cuda_utils.h"
 #include "common/pdl.cuh"
@@ -36,28 +35,38 @@
 
 namespace halops::mla::wide_sparse {
 
-// Persistent per-device split-K workspace shared across decode and prefill.
 struct WideSplitWorkspace {
     torch::Tensor o_accum;
     torch::Tensor lse_accum;
     int64_t slots = 0;
 };
 
-inline WideSplitWorkspace& get_split_workspace(const torch::Tensor& q,
-                                               int64_t min_slots) {
-    static std::mutex mu;
-    static std::unordered_map<int, WideSplitWorkspace> cache;
-    const std::lock_guard<std::mutex> lock(mu);
-    WideSplitWorkspace& ws = cache[q.get_device()];
-    if (!ws.o_accum.defined() || ws.slots < min_slots) {
+inline WideSplitWorkspace allocate_split_workspace(const torch::Tensor& q,
+                                                   int64_t slots) {
+    WideSplitWorkspace ws{};
+    if (slots > 0) {
         ws.o_accum =
-            torch::empty({min_slots, WideMlaDims::kHeads, WideMlaDims::kDimV},
+            torch::empty({slots, WideMlaDims::kHeads, WideMlaDims::kDimV},
                          q.options().dtype(torch::kBFloat16));
-        ws.lse_accum = torch::empty({min_slots, WideMlaDims::kHeads},
+        ws.lse_accum = torch::empty({slots, WideMlaDims::kHeads},
                                     q.options().dtype(torch::kFloat32));
-        ws.slots = min_slots;
+        ws.slots = slots;
     }
     return ws;
+}
+
+inline int clamp_split_ctas(int64_t num_ctas, int64_t T, int64_t total_blocks) {
+    num_ctas = std::clamp<int64_t>(num_ctas, 1, total_blocks);
+    if (num_ctas > T) {
+        const int64_t max_splits = (num_ctas % T == 0)
+                                       ? WideMlaDims::kMaxSplits
+                                       : (WideMlaDims::kMaxSplits - 1);
+        const int64_t limit = T * max_splits;
+        if (num_ctas > limit) {
+            num_ctas = std::min<int64_t>(limit, total_blocks);
+        }
+    }
+    return static_cast<int>(num_ctas);
 }
 
 inline torch::Tensor validate_common_args(
@@ -74,30 +83,37 @@ inline torch::Tensor validate_common_args(
     if (q_rope.has_value()) {
         TORCH_CHECK(q.size(2) >= WideMlaDims::kDimV,
                     "q last dim must be >= 640 when q_rope is provided");
-        TORCH_CHECK(q_rope->is_cuda() && q_rope->device() == q.device() &&
-                        q_rope->scalar_type() == torch::kBFloat16 &&
-                        q_rope->dim() == 3 && q_rope->size(0) == q.size(0) &&
-                        q_rope->size(1) == WideMlaDims::kHeads &&
-                        q_rope->size(2) == WideMlaDims::kDimRope &&
-                        q_rope->stride(2) == 1,
-                    "q_rope must be bfloat16 [T, 64, 64] on the same device "
-                    "with contiguous last dim");
+        TORCH_CHECK(
+            q_rope->is_cuda() && q_rope->device() == q.device() &&
+                q_rope->scalar_type() == torch::kBFloat16 &&
+                q_rope->dim() == 3 && q_rope->size(0) == q.size(0) &&
+                q_rope->size(1) == WideMlaDims::kHeads &&
+                q_rope->size(2) == WideMlaDims::kDimRope &&
+                q_rope->stride(2) == 1 &&
+                (reinterpret_cast<uintptr_t>(q_rope->data_ptr()) % 16 == 0) &&
+                (q_rope->stride(1) * 2) % 16 == 0 &&
+                (q_rope->stride(0) * 2) % 16 == 0,
+            "q_rope must be bfloat16 [T, 64, 64] on the same device "
+            "with contiguous last dim and 16-byte alignment");
     } else {
         TORCH_CHECK(q.size(2) == WideMlaDims::kDimQk,
                     "q must have shape [T, 64, 704] when q_rope is omitted");
     }
-    TORCH_CHECK(q.stride(2) == 1 && (q.stride(1) * 2) % 16 == 0 &&
-                    (q.stride(0) * 2) % 16 == 0,
-                "q must have contiguous last dim and 16-byte aligned strides");
+    TORCH_CHECK(q.stride(2) == 1 &&
+                    (reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0) &&
+                    (q.stride(1) * 2) % 16 == 0 && (q.stride(0) * 2) % 16 == 0,
+                "q must have contiguous last dim and 16-byte alignment");
     TORCH_CHECK(std::isfinite(softmax_scale) && softmax_scale > 0.0,
                 "softmax_scale must be finite and positive");
     TORCH_CHECK(max_ctas >= 0, "max_ctas must be >= 0");
 
     const int64_t T = q.size(0);
+    TORCH_CHECK(T <= std::numeric_limits<int>::max(), "T exceeds int32 range");
     TORCH_CHECK(indices.is_cuda() && indices.device() == q.device() &&
                     indices.scalar_type() == torch::kInt32 &&
                     indices.is_contiguous() && indices.dim() == 2 &&
-                    indices.size(0) == T,
+                    indices.size(0) == T &&
+                    indices.size(1) <= std::numeric_limits<int>::max(),
                 "indices must be contiguous int32 [T, K] on the same device");
 
     if (topk_lengths.has_value()) {
@@ -123,8 +139,10 @@ inline torch::Tensor validate_common_args(
                         out.is_contiguous() && out.dim() == 3 &&
                         out.size(0) == T &&
                         out.size(1) == WideMlaDims::kHeads &&
-                        out.size(2) == WideMlaDims::kDimV,
-                    "out must be contiguous bfloat16 [T, 64, 640]");
+                        out.size(2) == WideMlaDims::kDimV &&
+                        (reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0),
+                    "out must be contiguous 16-byte aligned bfloat16 [T, 64, "
+                    "640]");
         return out;
     }
     return torch::empty({T, WideMlaDims::kHeads, WideMlaDims::kDimV},
@@ -149,8 +167,10 @@ inline void populate_common_params_and_qo_tma(
     params.sink_ptr =
         attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
     params.out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
-    params.o_accum_ptr = reinterpret_cast<bf16*>(ws.o_accum.data_ptr());
-    params.lse_accum_ptr = ws.lse_accum.data_ptr<float>();
+    params.o_accum_ptr =
+        ws.slots > 0 ? reinterpret_cast<bf16*>(ws.o_accum.data_ptr()) : nullptr;
+    params.lse_accum_ptr =
+        ws.slots > 0 ? ws.lse_accum.data_ptr<float>() : nullptr;
     params.T = static_cast<int>(T);
     params.K = static_cast<int>(K);
     params.num_kv_rows = static_cast<int>(num_kv_rows);
@@ -170,16 +190,19 @@ inline void populate_common_params_and_qo_tma(
         {64u, static_cast<uint32_t>(WideMlaDims::kHeads), 1u},
         /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_NONE);
 
-    params.tmap_o_accum = CreateTmaDesc<3, __nv_bfloat16>(
-        tag_o_accum, reinterpret_cast<const __nv_bfloat16*>(params.o_accum_ptr),
-        {static_cast<uint64_t>(WideMlaDims::kDimV),
-         static_cast<uint64_t>(WideMlaDims::kHeads),
-         static_cast<uint64_t>(ws.slots)},
-        {static_cast<uint64_t>(WideMlaDims::kDimV * sizeof(bf16)),
-         static_cast<uint64_t>(WideMlaDims::kHeads * WideMlaDims::kDimV *
-                               sizeof(bf16))},
-        {64u, static_cast<uint32_t>(WideMlaDims::kHeads), 1u},
-        /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+    if (ws.slots > 0) {
+        params.tmap_o_accum = CreateTmaDesc<3, __nv_bfloat16>(
+            tag_o_accum,
+            reinterpret_cast<const __nv_bfloat16*>(params.o_accum_ptr),
+            {static_cast<uint64_t>(WideMlaDims::kDimV),
+             static_cast<uint64_t>(WideMlaDims::kHeads),
+             static_cast<uint64_t>(ws.slots)},
+            {static_cast<uint64_t>(WideMlaDims::kDimV * sizeof(bf16)),
+             static_cast<uint64_t>(WideMlaDims::kHeads * WideMlaDims::kDimV *
+                                   sizeof(bf16))},
+            {64u, static_cast<uint32_t>(WideMlaDims::kHeads), 1u},
+            /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+    }
 
     const uint64_t q_row_bytes =
         static_cast<uint64_t>(q.stride(1)) * sizeof(bf16);

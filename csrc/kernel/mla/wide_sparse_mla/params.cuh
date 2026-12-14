@@ -60,7 +60,7 @@ struct DecodeParams : WideMlaBaseParams {
     const uint8_t* kv_fp8_ptr;
     const bf16* z_buf_ptr;
     const uint8_t* z_fp8_ptr;
-    int z_stride_bytes;
+    int64_t z_stride_bytes;
     CUtensorMap tmap_k_raw;
     CUtensorMap tmap_z;
 };

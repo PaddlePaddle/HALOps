@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "common/cuda_utils.h"
@@ -44,13 +45,17 @@ torch::Tensor DecodeWideSparseMla(
         validate_common_args(q, indices, softmax_scale, topk_lengths, attn_sink,
                              q_rope, out_opt, max_ctas);
 
-    TORCH_CHECK(kv_cache.is_cuda() && kv_cache.device() == q.device() &&
-                    kv_cache.scalar_type() == torch::kByte &&
-                    kv_cache.is_contiguous() && kv_cache.dim() >= 2 &&
-                    kv_cache.size(-1) == WideMlaDims::kFp8RowBytes,
-                "kv_cache must be contiguous uint8 with last dim 656");
+    TORCH_CHECK(
+        kv_cache.is_cuda() && kv_cache.device() == q.device() &&
+            kv_cache.scalar_type() == torch::kByte &&
+            kv_cache.is_contiguous() && kv_cache.dim() >= 2 &&
+            kv_cache.size(-1) == WideMlaDims::kFp8RowBytes &&
+            (reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0),
+        "kv_cache must be contiguous uint8 with last dim 656 and "
+        "16-byte aligned");
     const int64_t num_pool = kv_cache.numel() / WideMlaDims::kFp8RowBytes;
-    TORCH_CHECK(num_pool > 0, "kv_cache must have at least 1 row");
+    TORCH_CHECK(num_pool > 0 && num_pool <= std::numeric_limits<int>::max(),
+                "kv_cache row count must be in [1, INT32_MAX]");
 
     const bool fp8_z = (lowrank_cache.scalar_type() == torch::kByte ||
                         lowrank_cache.scalar_type() == torch::kFloat8_e4m3fn);
@@ -65,15 +70,19 @@ torch::Tensor DecodeWideSparseMla(
     TORCH_CHECK(z_rows == num_pool,
                 "lowrank_cache row count must match kv_cache row count");
     const torch::Tensor z_2d = lowrank_cache.reshape({num_pool, z_row_elems});
+    const int64_t z_stride_bytes = z_2d.stride(0) * z_2d.element_size();
+    const uintptr_t z_ptr_addr = reinterpret_cast<uintptr_t>(z_2d.data_ptr());
     if (fp8_z) {
-        TORCH_CHECK(z_row_elems >= WideMlaDims::kFp8LowrankBytes,
-                    "FP8 lowrank_cache must have >= 132 bytes per row");
+        TORCH_CHECK(z_row_elems >= WideMlaDims::kFp8LowrankBytes &&
+                        z_ptr_addr % 4 == 0 && z_stride_bytes % 4 == 0,
+                    "FP8 lowrank_cache must have >= 132 bytes per row with "
+                    "4-byte aligned base pointer and row stride");
     } else {
         TORCH_CHECK(lowrank_cache.scalar_type() == torch::kBFloat16 &&
                         z_row_elems == WideMlaDims::kDimLowrank &&
-                        (z_2d.stride(0) * 2) % 16 == 0,
+                        z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
                     "BF16 lowrank_cache must be bfloat16 with last dim 128 and "
-                    "16-byte aligned row stride");
+                    "16-byte aligned base pointer and row stride");
     }
 
     const int64_t T = q.size(0);
@@ -88,34 +97,32 @@ torch::Tensor DecodeWideSparseMla(
     const int dev = q.get_device();
     const int num_sms = halops::mla::grid_x();
 
-    const int blocks_per_tok =
-        std::max(1, static_cast<int>((K + WideMlaDims::kBlockTopk - 1) /
-                                     WideMlaDims::kBlockTopk));
-    const int total_blocks = static_cast<int>(T) * blocks_per_tok;
+    const int64_t blocks_per_tok_64 = std::max<int64_t>(
+        1, (K + WideMlaDims::kBlockTopk - 1) / WideMlaDims::kBlockTopk);
+    TORCH_CHECK(T <= std::numeric_limits<int>::max() / blocks_per_tok_64,
+                "T * blocks_per_tok exceeds int32 range");
+    const int blocks_per_tok = static_cast<int>(blocks_per_tok_64);
+    const int total_blocks = static_cast<int>(T * blocks_per_tok_64);
 
-    int num_ctas = 0;
+    int64_t num_ctas_64 = 0;
     if (max_ctas > 0) {
-        num_ctas = std::min(static_cast<int>(max_ctas), total_blocks);
+        num_ctas_64 = std::min<int64_t>(max_ctas, total_blocks);
     } else if (T <= num_sms / 2) {
         const int max_sp = (T <= 4) ? 17 : ((T <= 8) ? 14 : 16);
         const int sp = std::max(1, std::min(num_sms / static_cast<int>(T),
                                             std::min(blocks_per_tok, max_sp)));
-        num_ctas = static_cast<int>(T) * sp;
+        num_ctas_64 = T * sp;
     } else {
-        const int waves = (static_cast<int>(T) + num_sms - 1) / num_sms;
+        const int64_t waves = (T + num_sms - 1) / num_sms;
         const float wave_eff =
             static_cast<float>(T) / static_cast<float>(waves * num_sms);
         if ((T <= num_sms && T >= 112) || (T >= 1024 && wave_eff >= 0.90f)) {
-            num_ctas = static_cast<int>(T);
+            num_ctas_64 = T;
         } else {
-            num_ctas = std::min(num_sms, total_blocks);
+            num_ctas_64 = std::min<int64_t>(num_sms, total_blocks);
         }
     }
-    num_ctas = std::max(1, num_ctas);
-    if (num_ctas > static_cast<int>(T) * WideMlaDims::kMaxSplits) {
-        num_ctas = std::min(static_cast<int>(T) * WideMlaDims::kMaxSplits,
-                            total_blocks);
-    }
+    const int num_ctas = clamp_split_ctas(num_ctas_64, T, total_blocks);
 
     const bool exact_split =
         (num_ctas > T) && (num_ctas % static_cast<int>(T) == 0);
@@ -125,9 +132,8 @@ torch::Tensor DecodeWideSparseMla(
         (l2_swizzle && T > num_ctas && num_ctas <= num_sms) ? num_ctas : 0;
     const bool evict_first = evict_first_opt.value_or(T <= 128);
 
-    const int64_t ws_slots =
-        std::max<int64_t>(2 * std::max(num_sms, num_ctas), 2);
-    WideSplitWorkspace& ws = get_split_workspace(q, ws_slots);
+    const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
 
     DecodeParams params{};
     populate_common_params_and_qo_tma(
@@ -141,8 +147,7 @@ torch::Tensor DecodeWideSparseMla(
         fp8_z ? nullptr : reinterpret_cast<const bf16*>(z_2d.data_ptr());
     params.z_fp8_ptr =
         fp8_z ? reinterpret_cast<const uint8_t*>(z_2d.data_ptr()) : nullptr;
-    params.z_stride_bytes =
-        fp8_z ? static_cast<int>(z_2d.stride(0) * z_2d.element_size()) : 0;
+    params.z_stride_bytes = fp8_z ? z_stride_bytes : 0;
 
     params.tmap_k_raw = CreateTmaDesc<2, uint32_t>(
         "decode_wide_sparse_mla.k_raw",

@@ -333,6 +333,7 @@ __global__ void __launch_bounds__(kHeadsPerBlock* KernelBase::WarpSize)
 
     const int phys_tok = map_logical_to_phys_tok(ltok, T, swizzle_P);
     const int num_splits = p_last - p_first + 1;
+    if (num_splits <= 0 || num_splits > WideMlaDims::kMaxSplits) return;
     const int warp_idx = threadIdx.x >> 5;
     const int lane_idx = threadIdx.x & 31;
     const int h = blockIdx.y * kHeadsPerBlock + warp_idx;

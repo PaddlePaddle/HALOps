@@ -435,6 +435,7 @@ def test_gather_unpack_lowrank_128(src_mode, use_row_map):
         ("bad_kv_width", "kv_cache must be contiguous uint8 with last dim 656"),
         ("bad_z_rows", "lowrank_cache row count must match kv_cache row count"),
         ("bad_z_fp8_bytes", "FP8 lowrank_cache must have >= 132 bytes"),
+        ("bad_z_fp8_align", "4-byte aligned"),
         ("bad_indices_dtype", "indices must be contiguous int32"),
         ("bad_sink_shape", "attn_sink must be contiguous float32"),
     ],
@@ -459,6 +460,8 @@ def test_decode_wide_sparse_mla_invalid_inputs(case, match):
         z = torch.zeros(32, D_LOWRANK, dtype=torch.bfloat16)
     elif case == "bad_z_fp8_bytes":
         z = torch.zeros(64, 128, dtype=torch.uint8)
+    elif case == "bad_z_fp8_align":
+        z = torch.zeros(64, 133, dtype=torch.uint8)
     elif case == "bad_indices_dtype":
         idx = idx.long()
     elif case == "bad_sink_shape":
@@ -466,3 +469,68 @@ def test_decode_wide_sparse_mla_invalid_inputs(case, match):
 
     with pytest.raises(RuntimeError, match=match):
         decode_wide_sparse_mla(q, kv, z, idx, scale, attn_sink=sink)
+
+
+def test_gather_unpack_lowrank_128_misaligned_rejected():
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        gather_unpack_lowrank_128(torch.zeros(8, 133, dtype=torch.uint8))
+    bf16_unaligned = torch.zeros(8, 130, dtype=torch.bfloat16)[:, :D_LOWRANK]
+    with pytest.raises(RuntimeError, match="8-byte aligned"):
+        gather_unpack_lowrank_128(bf16_unaligned)
+
+
+def test_non_exact_max_splits_boundary():
+    torch.manual_seed(7)
+    T, K, num_pool, max_ctas = 3, 6144, 256, 191
+    q = torch.randn(T, HEADS, D_QK, dtype=torch.bfloat16) * 0.25
+    kv_fp8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(num_pool)
+    z_bf16 = torch.randn(num_pool, D_LOWRANK, dtype=torch.bfloat16) * 0.25
+    indices = torch.randint(0, num_pool, (T, K), dtype=torch.int32)
+    ref = _reference_wide_sparse_mla(q, k_c_ref, z_bf16, k_rope_ref, indices, SCALE)
+
+    out_dec = decode_wide_sparse_mla(
+        q, kv_fp8, z_bf16, indices, SCALE, max_ctas=max_ctas
+    )
+    torch.testing.assert_close(out_dec, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    out_pre = prefill_wide_sparse_mla(
+        q, k_c_ref, z_bf16, k_rope_ref, indices, SCALE, max_ctas=max_ctas
+    )
+    torch.testing.assert_close(out_pre, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+
+def test_decode_cuda_graph_and_multistream():
+    torch.manual_seed(11)
+    T, K, num_pool = 4, 512, 256
+    q = torch.randn(T, HEADS, D_QK, dtype=torch.bfloat16) * 0.25
+    kv_fp8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(num_pool)
+    z_bf16 = torch.randn(num_pool, D_LOWRANK, dtype=torch.bfloat16) * 0.25
+    indices = torch.randint(0, num_pool, (T, K), dtype=torch.int32)
+    out = torch.empty(T, HEADS, D_V, dtype=torch.bfloat16)
+    ref = _reference_wide_sparse_mla(q, k_c_ref, z_bf16, k_rope_ref, indices, SCALE)
+
+    decode_wide_sparse_mla(q, kv_fp8, z_bf16, indices, SCALE, out=out, max_ctas=16)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        decode_wide_sparse_mla(q, kv_fp8, z_bf16, indices, SCALE, out=out, max_ctas=16)
+
+    q_big = torch.randn(8, HEADS, D_QK, dtype=torch.bfloat16) * 0.25
+    idx_big = torch.randint(0, num_pool, (8, 2048), dtype=torch.int32)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(s1):
+        out1 = decode_wide_sparse_mla(
+            q_big, kv_fp8, z_bf16, idx_big, SCALE, max_ctas=200
+        )
+    with torch.cuda.stream(s2):
+        out2 = decode_wide_sparse_mla(
+            q_big, kv_fp8, z_bf16, idx_big, SCALE, max_ctas=200
+        )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out1, out2, atol=0.0, rtol=0.0)
+
+    out.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)

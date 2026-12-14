@@ -235,6 +235,7 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                                             &smem.tmem_start_addr);
         cute::TMEM::Allocator1Sm().release_allocation_lock();
     }
+    halops::pdl_wait();
     __syncthreads();
 
     if (wg_idx == 0) {

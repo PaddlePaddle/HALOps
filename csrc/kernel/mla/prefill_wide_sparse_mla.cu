@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "common/cuda_utils.h"
@@ -50,7 +51,17 @@ torch::Tensor GatherUnpackLowrank128(
     }
 
     const int64_t num_src = lowrank_buf.numel() / row_elems;
+    TORCH_CHECK(num_src <= std::numeric_limits<int>::max(),
+                "lowrank_buf row count exceeds int32 range");
     const torch::Tensor src_2d = lowrank_buf.reshape({num_src, row_elems});
+    const int64_t src_stride_bytes = src_2d.stride(0) * src_2d.element_size();
+    const uintptr_t src_ptr_addr =
+        reinterpret_cast<uintptr_t>(src_2d.data_ptr());
+    const size_t req_align = fp8_src ? 4 : 8;
+    TORCH_CHECK(src_ptr_addr % req_align == 0 &&
+                    src_stride_bytes % static_cast<int64_t>(req_align) == 0,
+                "lowrank_buf base pointer and row stride must be ", req_align,
+                "-byte aligned");
     int64_t n = num_src;
     if (row_map.has_value()) {
         TORCH_CHECK(row_map->is_cuda() &&
@@ -60,6 +71,8 @@ torch::Tensor GatherUnpackLowrank128(
                     "row_map must be contiguous int32 on the same device");
         n = row_map->numel();
     }
+    TORCH_CHECK(n <= std::numeric_limits<int>::max(),
+                "gather_unpack_lowrank_128 output rows exceed int32 range");
 
     torch::Tensor out =
         torch::empty({n, WideMlaDims::kDimLowrank},
@@ -67,7 +80,6 @@ torch::Tensor GatherUnpackLowrank128(
     if (n == 0) return out;
 
     CudaDeviceGuard device_guard(lowrank_buf.device());
-    const int64_t src_stride_bytes = src_2d.stride(0) * src_2d.element_size();
     const int* map_ptr =
         row_map.has_value() ? row_map->data_ptr<int>() : nullptr;
     const uint8_t* src_ptr =
@@ -104,21 +116,22 @@ torch::Tensor PrefillWideSparseMla(
 
     auto check_kv_mat = [&](const torch::Tensor& t, int64_t cols,
                             const char* name) {
-        TORCH_CHECK(
-            t.is_cuda() && t.device() == q.device() &&
-                t.scalar_type() == torch::kBFloat16 && t.dim() == 2 &&
-                t.size(1) == cols && t.stride(1) == 1 &&
-                (t.stride(0) * 2) % 16 == 0,
-            name, " must be bfloat16 [N_kv, ", cols,
-            "] with contiguous last dim and 16-byte aligned row stride");
+        TORCH_CHECK(t.is_cuda() && t.device() == q.device() &&
+                        t.scalar_type() == torch::kBFloat16 && t.dim() == 2 &&
+                        t.size(1) == cols && t.stride(1) == 1 &&
+                        (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0) &&
+                        (t.stride(0) * 2) % 16 == 0,
+                    name, " must be bfloat16 [N_kv, ", cols,
+                    "] with contiguous last dim and 16-byte alignment");
     };
     check_kv_mat(k_c, WideMlaDims::kDimC, "k_c");
     check_kv_mat(k_lowrank, WideMlaDims::kDimLowrank, "k_lowrank");
     check_kv_mat(k_rope, WideMlaDims::kDimRope, "k_rope");
     const int64_t num_kv = k_c.size(0);
-    TORCH_CHECK(
-        num_kv > 0 && k_lowrank.size(0) == num_kv && k_rope.size(0) == num_kv,
-        "k_c, k_lowrank, and k_rope must have matching N_kv > 0");
+    TORCH_CHECK(num_kv > 0 && num_kv <= std::numeric_limits<int>::max() &&
+                    k_lowrank.size(0) == num_kv && k_rope.size(0) == num_kv,
+                "k_c, k_lowrank, and k_rope must have matching N_kv in [1, "
+                "INT32_MAX]");
 
     const int64_t T = q.size(0);
     const int64_t K = indices.size(1);
@@ -135,36 +148,36 @@ torch::Tensor PrefillWideSparseMla(
     const bool use_bn64 =
         (max_ctas == 0) && (T >= 512) && (num_kv <= 32768) && (K >= 256);
 
-    const int blocks_per_tok =
-        std::max(1, static_cast<int>((K + WideMlaDims::kBlockTopk - 1) /
-                                     WideMlaDims::kBlockTopk));
-    const int total_blocks = static_cast<int>(T) * blocks_per_tok;
+    const int64_t blocks_per_tok_64 = std::max<int64_t>(
+        1, (K + WideMlaDims::kBlockTopk - 1) / WideMlaDims::kBlockTopk);
+    TORCH_CHECK(T <= std::numeric_limits<int>::max() / blocks_per_tok_64,
+                "T * blocks_per_tok exceeds int32 range");
+    const int blocks_per_tok = static_cast<int>(blocks_per_tok_64);
+    const int total_blocks = static_cast<int>(T * blocks_per_tok_64);
 
     int num_ctas = 0;
     if (use_bn64) {
-        num_ctas = std::min(num_sms, static_cast<int>(T));
-    } else if (max_ctas > 0) {
-        num_ctas = std::min(static_cast<int>(max_ctas), total_blocks);
+        num_ctas = static_cast<int>(std::min<int64_t>(num_sms, T));
     } else {
-        const int waves = (static_cast<int>(T) + num_sms - 1) / num_sms;
-        const float wave_eff =
-            static_cast<float>(T) / static_cast<float>(waves * num_sms);
-        num_ctas = (T >= 1024 && wave_eff >= 0.90f)
-                       ? static_cast<int>(T)
-                       : std::min(num_sms, total_blocks);
-    }
-    num_ctas = std::max(1, num_ctas);
-    if (!use_bn64 && num_ctas > static_cast<int>(T) * WideMlaDims::kMaxSplits) {
-        num_ctas = std::min(static_cast<int>(T) * WideMlaDims::kMaxSplits,
-                            total_blocks);
+        int64_t num_ctas_64 = 0;
+        if (max_ctas > 0) {
+            num_ctas_64 = std::min<int64_t>(max_ctas, total_blocks);
+        } else {
+            const int64_t waves = (T + num_sms - 1) / num_sms;
+            const float wave_eff =
+                static_cast<float>(T) / static_cast<float>(waves * num_sms);
+            num_ctas_64 = (T >= 1024 && wave_eff >= 0.90f)
+                              ? T
+                              : std::min<int64_t>(num_sms, total_blocks);
+        }
+        num_ctas = clamp_split_ctas(num_ctas_64, T, total_blocks);
     }
     const bool has_split =
         !use_bn64 && ((num_ctas > T) || (total_blocks % num_ctas != 0) ||
                       (static_cast<int>(T) % num_ctas != 0));
 
-    const int64_t ws_slots =
-        std::max<int64_t>(2 * std::max(num_sms, num_ctas), 2);
-    WideSplitWorkspace& ws = get_split_workspace(q, ws_slots);
+    const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
 
     PrefillParams params{};
     populate_common_params_and_qo_tma(

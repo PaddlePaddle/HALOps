@@ -41,6 +41,7 @@ CUTE_DEVICE void zero_k_rope_pad(
                                          WideMlaDims::kDimRope)[tid] = zero4;
         }
     }
+    cutlass::arch::fence_view_async_shared();
 }
 
 // Loads Q_cz (64x640) and Q_rope (64x64) via 3D TMA and copies Q_cz into TMEM.

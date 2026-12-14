@@ -73,7 +73,9 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                 cute::prefetch_tma_descriptor(&params.tmap_z);
             }
             cute::prefetch_tma_descriptor(&params.tmap_o);
-            cute::prefetch_tma_descriptor(&params.tmap_o_accum);
+            if (params.o_accum_ptr != nullptr) {
+                cute::prefetch_tma_descriptor(&params.tmap_o_accum);
+            }
             cute::prefetch_tma_descriptor(&params.tmap_q_cz);
             cute::prefetch_tma_descriptor(&params.tmap_q_rope);
 
@@ -102,6 +104,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                                             &smem.tmem_start_addr);
         cute::TMEM::Allocator1Sm().release_allocation_lock();
     }
+    halops::pdl_wait();
     __syncthreads();
 
     if (wg_idx == 0) {
