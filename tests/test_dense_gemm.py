@@ -455,6 +455,9 @@ def test_gemm_mxfp4_bad_scale_shape():
         pytest.param(512, 1536, 4096, id="n96-512x1536x4096"),
         pytest.param(512, 1600, 4096, id="n96_tail-512x1600x4096"),
         pytest.param(128, 4096, 3584, id="deep_n64-128x4096x3584"),
+        pytest.param(1024, 7168, 4096, id="pair192_tail-1024x7168x4096"),
+        pytest.param(16384, 1536, 4096, id="pair192-16384x1536x4096"),
+        pytest.param(14336, 1856, 3584, id="long_grid_tail-14336x1856x3584"),
     ],
 )
 def test_gemm_bf16(m, n, k):

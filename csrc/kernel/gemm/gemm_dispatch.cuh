@@ -873,14 +873,47 @@ inline int SelectSwapABTile(int m, int n, int k, int target) {
     return kSwap128x64;
 }
 
+// Compare the N work on the busiest SM (waves * tile width). A 192-wide
+// tile saves A loads vs 128, but costs extra loads vs 256. Only narrow a
+// 256-wide tile when it saves at least 10% of that work.
+inline bool PreferPair192(int cfg, int m, int n, int k, int target) {
+    const bool from128 = cfg == kPair256x128 || cfg == kPair256x128Ntail ||
+                         cfg == kPair256x128P9 || cfg == kPair256x128P9Ntail;
+    const bool from256 = cfg == kPair256x256P7 && m >= n;
+    if ((!from128 && !from256) || m % 256 != 0 || n <= kSmallNMaxN ||
+        n % 64 != 0 || k % kBlockK != 0 || k / kBlockK < 32 ||
+        k / kBlockK > kNarrowPairMaxKTiles) {
+        return false;
+    }
+
+    // A pair consumes two SMs. The launcher drops an odd trailing SM.
+    const int pairs = target / 2;
+    if (pairs <= 0) {
+        return false;
+    }
+    auto tiles = [&](int width) {
+        return int64_t(m / 256) * CeilDiv(n, width);
+    };
+    auto waves = [&](int64_t count) { return (count + pairs - 1) / pairs; };
+    const int64_t count = tiles(192);
+    const int64_t w = waves(count);
+    if (from128) {
+        // Limit ties to four waves. With a longer grid, require less work
+        // to offset tail handling on the non-power-of-two tile.
+        const int64_t old_work = 2 * waves(tiles(128));
+        return 5 * count >= 4 * w * pairs &&
+               (3 * w < old_work || (3 * w == old_work && w <= 4));
+    }
+    return 10 * count >= 9 * w * pairs && 5 * w <= 6 * waves(tiles(256));
+}
+
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
-    if (m >= 4096) {
-        return SelectLargeMTile(m, n, k, target);
-    }
     if (m >= 128) {
-        return SelectMidMTile(m, n, k, target);
+        const int cfg = m >= 4096 ? SelectLargeMTile(m, n, k, target)
+                                  : SelectMidMTile(m, n, k, target);
+        return PreferPair192(cfg, m, n, k, target) ? kPair256x192 : cfg;
     }
     if (SkipSwapForThinM(m, n, k, sm_count)) {
         return SelectThinMTile(m, n, k, target);
