@@ -35,9 +35,14 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
     for (int i = 0; i < C::kMergeBuf; ++i)
         cutlass::arch::ClusterBarrier::init(&sm.merge_full[i], 1);
     cutlass::arch::ClusterBarrier::init(&sm.qs_full, 1);
-    if constexpr (C::kQst) {
+    if constexpr (C::kQst || C::kPostmix) {
         for (int b = 0; b < 2; ++b)
-            cutlass::arch::ClusterBarrier::init(&sm.qb.qb_full[b], 1);
+            cutlass::arch::ClusterBarrier::init(&sm.qb_full[b], 1);
+    }
+    if constexpr (C::kPostmix) {
+        cutlass::arch::ClusterBarrier::init(&sm.pm_stage_ready, kPairWarps);
+        for (int b = 0; b < 2; ++b)
+            cutlass::arch::ClusterBarrier::init(&sm.pm_done[b], 1);
     }
     for (int b = 0; b < 2; ++b) {
         cutlass::arch::ClusterBarrier::init(&sm.o_empty[b], kPairWarps);
@@ -132,11 +137,11 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
 // CTA c holds token c's Q and dims [256c, +256) of every key. A pair's keys
 // stream as its c128 then SWA rows in 64-key tiles; a pair split over
 // clusters is merged in store_o or by pair_mla_combine_kernel.
-template <bool kQst, bool kQnr, class Dims>
+template <bool kQst, bool kQnr, bool kPostmix = false, class Dims = ModelDims>
 static __global__ void __launch_bounds__(PairMlaTraits<Dims>::kThreads, 1)
     pair_mla_kernel(const __grid_constant__ PairMlaParams p,
                     const __grid_constant__ PairMlaMaps maps) {
-    run_attention<Cfg<kQst, kQnr, Dims>>(p, maps);
+    run_attention<Cfg<kQst, kQnr, kPostmix, Dims>>(p, maps);
 }
 
 // Combine kernel: block (plane, cta, c) merges the parts of the pair split
