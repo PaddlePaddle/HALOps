@@ -87,6 +87,7 @@ struct TileSpec {
     int epi_warp_groups = 0;   // 0 = auto
     bool force_ntail = false;  // Predicate stores even for power-of-2 N tiles.
     bool dual_m = false;       // Two MMA tiles along M share one B tile.
+    int group_m = 1;           // Consecutive M tiles per N position.
 
     constexpr bool pair() const { return cluster_m * cluster_n > 1; }
     // Activation-tile rows/cols; SwapAB swaps the two MMA dimensions.
@@ -94,6 +95,7 @@ struct TileSpec {
         return swap_ab ? block_n : block_m * (dual_m ? 2 : 1);
     }
     constexpr int act_n() const { return swap_ab ? block_m : block_n; }
+    constexpr int m_divisor() const { return act_m() * group_m; }
     constexpr bool quantizes() const {
         return !bias &&
                (swap_ab
@@ -200,11 +202,17 @@ struct DualMTile : Tile {
     static constexpr bool KDualM = true;
 };
 
+template <class Tile, int GroupM>
+struct GroupedMTile : Tile {
+    static constexpr int KGroupM = GroupM;
+};
+
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
-using MakeTile =
+using MakeTile = cute::conditional_t<
+    (S.group_m > 1), GroupedMTile<BaseTile<Kind, Mode, S, Op>, S.group_m>,
     cute::conditional_t<S.dual_m, DualMTile<BaseTile<Kind, Mode, S, Op>>,
-                        BaseTile<Kind, Mode, S, Op>>;
+                        BaseTile<Kind, Mode, S, Op>>>;
 
 // Fp8
 constexpr TileSpec kFp8_128x256 = {.block_m = 128,
@@ -613,7 +621,17 @@ constexpr TileSpec kBF16_256x224_pair = {.block_m = 256,
                                          .searchable = false,
                                          .epi_warp_groups = 2};
 
-inline constexpr std::array<TileSpec, 30> kBF16Tiles = {
+constexpr TileSpec kBF16_256x256_pair_group16 = {
+    .block_m = 256,
+    .block_n = 256,
+    .block_k = 64,
+    .main_stages = 7,
+    .cluster_m = 2,
+    .dense_only = true,
+    .searchable = false,
+    .group_m = 16};
+
+inline constexpr std::array<TileSpec, 31> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -629,6 +647,7 @@ inline constexpr std::array<TileSpec, 30> kBF16Tiles = {
     kBF16_128x64x128_swap, kBF16_128x256_ovlp16,
     kBF16_128x128_p6,      kBF16_128x64_ovlp16,
     kBF16_256x256_pair_dual_m, kBF16_256x224_pair,
+    kBF16_256x256_pair_group16,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {
@@ -667,6 +686,8 @@ static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
                             kBF16_256x256_pair_dual_m, 256, 256, 64, 4, 2>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
                             kBF16_256x224_pair, 256, 224, 64, 7, 2, 1, 0, 2>());
+static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
+                            kBF16_256x256_pair_group16, 256, 256, 64, 7, 2>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
                             kBF16_256x128_pair, 256, 128, 64, 8, 2>());
 static_assert(

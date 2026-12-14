@@ -94,6 +94,11 @@ struct GemmKernelTraits {
     static constexpr bool KIsFP4 = KernelConfig_::KIsFP4;
     static constexpr bool KIsBF16 = KernelConfig_::KIsBF16;
     static constexpr bool KDualM = KernelConfig_::KDualM;
+    static constexpr int KGroupM = KernelConfig_::KGroupM;
+    static_assert(KGroupM == 1 ||
+                  (KGroupM > 1 && KIsDense && KIsBF16 && !SwapAB &&
+                   !UseTileSwizzle && !KDualM && IsPairUmma &&
+                   KClusterM == 2 && KClusterN == 1));
     static constexpr int KMTiles = KDualM ? 2 : 1;
     static constexpr int KScheduledM = KMTiles * KBlockM;
     static_assert(!KDualM ||
@@ -114,7 +119,7 @@ struct GemmKernelTraits {
     // Stream-K partials require non-SwapAB traversal and unpredicated N.
     static constexpr bool KSupportsStreamK =
         KernelType == KernelMode::Dense && KIsBF16 && !AddBias && !HasAlpha &&
-        !SwapAB && !KDualM &&
+        !SwapAB && !KDualM && KGroupM == 1 &&
         (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
         !KernelConfig_::KForceEpiNPredicate;
     static constexpr int kItersK = KBlockK / KMmaK;

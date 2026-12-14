@@ -73,7 +73,7 @@ constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
                              KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
     if (kind == MmaKind::BF16) {
         const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
-        return s.op == EpilogueOp::Identity && s.m % t.act_m() == 0 &&
+        return s.op == EpilogueOp::Identity && s.m % t.m_divisor() == 0 &&
                s.n % n_div == 0 && s.k % t.block_k == 0;
     }
     // A small tile only pays off when the grid would otherwise be too small.
@@ -400,7 +400,7 @@ using TileLauncher = void (*)(GemmParams&, const GemmShape&, cudaStream_t);
 // SwapAB exchanges the output M/N divisibility rules.
 inline void CheckBF16TileShape(const char* what, const TileSpec& t, int m,
                                int n, int k) {
-    const int m_div = t.act_m();
+    const int m_div = t.m_divisor();
     const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
     TORCH_CHECK(m % m_div == 0, what, " requires M to be divisible by ", m_div,
                 ", got ", m);
@@ -618,6 +618,7 @@ enum DenseTile : int {
     kPair256x256P7 = Bf16TileId(kBF16_256x256_pair_p7),
     kPair256x256DualM = Bf16TileId(kBF16_256x256_pair_dual_m),
     kPair256x224 = Bf16TileId(kBF16_256x224_pair),
+    kPair256x256Group16 = Bf16TileId(kBF16_256x256_pair_group16),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
     kPair256x128Ntail = Bf16TileId(kBF16_256x128_pair_ntail),
     kPair256x128P9 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -942,6 +943,23 @@ constexpr bool UseDualM(int m, int n, int k, int target) {
     return waves % 2 == 0 && 20 * tiles > 19 * pairs * waves;
 }
 
+// Grouping M improves B reuse in the measured 52-88 MiB range. Leave
+// grids with >=5% idle time to the linear scheduler and its Stream-K tail.
+constexpr bool UseGroup16(int m, int n, int k, int target) {
+    constexpr auto t = kBF16_256x256_pair_group16;
+    if (target != 152 || m < 8192 || m > 16384 || m % t.m_divisor() ||
+        n < 6144 || n > 9216 || n > m || n % t.block_n ||
+        k < 3584 || k > 6144 || k % t.block_k) {
+        return false;
+    }
+    constexpr int mib = 1024 * 1024;
+    const int bytes_b = n * k * sizeof(cutlass::bfloat16_t);
+    const int pairs = target / 2;
+    const int tiles = (m / t.block_m) * (n / t.block_n);
+    return bytes_b >= 52 * mib && bytes_b <= 88 * mib &&
+           20 * tiles > 19 * pairs * CeilDiv(tiles, pairs);
+}
+
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
@@ -954,7 +972,12 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
         if (cfg == kPair256x256P7 && UseDualM(m, n, k, target)) {
             return kPair256x256DualM;
         }
-        return PreferPair192(cfg, m, n, k, target) ? kPair256x192 : cfg;
+        if (PreferPair192(cfg, m, n, k, target)) {
+            return kPair256x192;
+        }
+        return cfg == kPair256x256P7 && UseGroup16(m, n, k, target)
+                   ? kPair256x256Group16
+                   : cfg;
     }
     if (SkipSwapForThinM(m, n, k, sm_count)) {
         return SelectThinMTile(m, n, k, target);

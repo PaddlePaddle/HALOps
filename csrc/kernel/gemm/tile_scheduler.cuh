@@ -167,7 +167,7 @@ struct TileScheduler {
         // N-fast.
         bool traverse_m_fast = false;
         if constexpr (KernelTraits::KernelType == KernelMode::Dense &&
-                      !SwapAB) {
+                      !SwapAB && KernelTraits::KGroupM == 1) {
             static const bool mfast_enabled = [] {
                 const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");
                 return e == nullptr || e[0] != '0';
@@ -609,6 +609,15 @@ struct TileScheduler {
 
         // Normal: q = local m, r = local n; SwapAB: swapped.
         int q, r;
+        if constexpr (KernelTraits::KGroupM > 1) {
+            // Visit a full group of M tiles before advancing along N.
+            // The dispatch alignment check guarantees no partial group.
+            constexpr int group = KernelTraits::KGroupM;
+            divmod_blocks_.fast_divmod(q, r, local_tile / group);
+            cluster_m = q * group + local_tile % group;
+            cluster_n = r;
+            return true;
+        }
         divmod_blocks_.fast_divmod(q, r, local_tile);
 
         if constexpr (SwapAB) {

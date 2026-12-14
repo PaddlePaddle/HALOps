@@ -462,6 +462,9 @@ def test_gemm_mxfp4_bad_scale_shape():
         pytest.param(1024, 4352, 4096, id="pair224-extra-wave-fallback"),
         pytest.param(14336, 1856, 3584, id="long_grid_tail-14336x1856x3584"),
         pytest.param(16384, 4096, 8192, id="dual_m-16384x4096x8192"),
+        pytest.param(8192, 7168, 4096, id="group16-two-groups"),
+        pytest.param(16384, 7168, 4096, id="group16-four-groups"),
+        pytest.param(8192, 6912, 4096, id="group16-stream-k-fallback"),
         pytest.param(8192, 3072, 8192, id="stream_k_tail-8192x3072x8192"),
     ],
 )
@@ -473,6 +476,22 @@ def test_gemm_bf16(m, n, k):
         **tol,
         msg=lambda s: f"BF16 dense_gemm m={m}, n={n}, k={k}: {s}",
     )
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_gemm_bf16_group16(monkeypatch, use_pdl):
+    # Force the grouped order even outside the tuned SM count. Cross a
+    # group boundary with an odd number of N tiles and a short K loop.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "30")
+    output, ref_out, tol = run_mode_gemm("bf16", 8192, 768, 448, use_pdl=use_pdl)
+    torch.testing.assert_close(output.float(), ref_out.float(), **tol)
+
+
+def test_gemm_bf16_group16_rejects_partial_group(monkeypatch):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "30")
+    x, w, _, _, out, _ = make_empty_inputs(4352, 256, 256, "bf16")
+    with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
+        dense_gemm(x, w, None, None, out, mode="bf16")
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])
