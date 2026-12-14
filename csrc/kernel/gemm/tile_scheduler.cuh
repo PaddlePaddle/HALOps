@@ -106,7 +106,9 @@ struct TileScheduler {
                                           int const* expert_ids = nullptr,
                                           int num_clusters = 0,
                                           int k_tiles = 0) {
-        constexpr int kTileM = cute::size<0>(TileShape{});
+        // Only the grid changes for dual M. Traversal still compares the
+        // physical operand sizes (m and n) for L2 reuse.
+        constexpr int kTileM = KernelTraits::KScheduledM;
         constexpr int kTileN = cute::size<1>(TileShape{});
 
         int tile_num_m = (m + kTileM - 1) / kTileM;

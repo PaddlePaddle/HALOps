@@ -93,6 +93,15 @@ struct GemmKernelTraits {
     // MMA K step: 64 for FP4, 32 for FP8, 16 for BF16.
     static constexpr bool KIsFP4 = KernelConfig_::KIsFP4;
     static constexpr bool KIsBF16 = KernelConfig_::KIsBF16;
+    static constexpr bool KDualM = KernelConfig_::KDualM;
+    static constexpr int KMTiles = KDualM ? 2 : 1;
+    static constexpr int KScheduledM = KMTiles * KBlockM;
+    static_assert(!KDualM ||
+                  (KIsBF16 && KIsDense && !SwapAB && IsPairUmma &&
+                   KClusterM == 2 && KClusterN == 1 && KBlockM == 256 &&
+                   KBlockN == 256 && KBlockK == 64 && KEpilogueStages == 2 &&
+                   KTmemOverlapCols == 0 && !UseTileSwizzle &&
+                   KernelConfig_::KEpiOp == EpilogueOp::Identity));
     // Narrow the A TMA box to the real M below KBlockM (the UMMA still reads
     // KBlockM rows; the epilogue drops D past M).
     static constexpr bool KNarrowA =
@@ -105,7 +114,8 @@ struct GemmKernelTraits {
     // Stream-K partials require non-SwapAB traversal and unpredicated N.
     static constexpr bool KSupportsStreamK =
         KernelType == KernelMode::Dense && KIsBF16 && !AddBias && !HasAlpha &&
-        !SwapAB && (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
+        !SwapAB && !KDualM &&
+        (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
         !KernelConfig_::KForceEpiNPredicate;
     static constexpr int kItersK = KBlockK / KMmaK;
     static constexpr bool KBFp4Unpack =
@@ -466,7 +476,7 @@ struct GemmKernelTraits {
 
     using SmemLayoutA = decltype(cute::UMMA::tile_to_mma_shape(
         SmemLayoutAtomA{},
-        cute::append(MmaShapeA_MK{}, cute::Int<KPrologueStages>{}),
+        cute::append(MmaShapeA_MK{}, cute::Int<KPrologueStages * KMTiles>{}),
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
     using SmemLayoutB = decltype(cute::UMMA::tile_to_mma_shape(
         SmemLayoutAtomB{},

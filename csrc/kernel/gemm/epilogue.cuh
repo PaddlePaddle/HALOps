@@ -955,8 +955,13 @@ class CollectiveEpilogue {
             BiasPipelineState bias_pipe_consumer_state;
             while (scheduler.is_valid()) {
                 const uint32_t n_idx = scheduler.n_idx();
+                // Each CTA loads adjacent A tiles. Its accumulator stages
+                // must write the corresponding adjacent rows of D.
                 const uint32_t block_m_idx =
-                    scheduler.m_idx() * KNumCTA + cta_v;
+                    (scheduler.m_idx() * KNumCTA + cta_v) *
+                        KernelTraits::KMTiles +
+                    (KernelTraits::KDualM ? acc_pipe_consumer_state.index()
+                                          : 0);
                 const TileRows rows =
                     tile_rows(scheduler, out_m, block_m_idx, n_idx);
                 const float alpha = tile_alpha(shared_storage, scheduler);
@@ -1175,7 +1180,10 @@ class CollectiveEpilogue {
                     store_quant(vals, rows, row, row_ok, bcol0, col0,
                                 scheduler.expert_idx());
                 }
-                scheduler.advance();
+                if (!KernelTraits::KDualM ||
+                    acc_pipe_consumer_state.index() == 0) {
+                    scheduler.advance();
+                }
             }
             if (issuer) {
                 bulk_store_wait_all();

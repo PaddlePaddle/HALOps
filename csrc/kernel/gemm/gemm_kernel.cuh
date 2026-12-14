@@ -86,8 +86,12 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     bool is_load_ab_warp = (warp_idx == KernelTraits::KLoadABWarpId);
 
     if (is_load_ab_warp && lane_predicate) {
-        cute::prefetch_tma_descriptor(
-            mainloop_params.tma_load_A.get_tma_descriptor());
+        if constexpr (KernelTraits::KDualM) {
+            cute::prefetch_tma_descriptor(&mainloop_params.a_run_desc);
+        } else {
+            cute::prefetch_tma_descriptor(
+                mainloop_params.tma_load_A.get_tma_descriptor());
+        }
         cute::prefetch_tma_descriptor(
             mainloop_params.tma_load_B.get_tma_descriptor());
         if constexpr (!KernelTraits::KIsBF16) {
@@ -336,6 +340,10 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
     }
 
     if constexpr (KernelTraits::KernelType == KernelMode::Dense) {
+        if constexpr (KernelTraits::KDualM) {
+            TORCH_CHECK(params.m % KernelTraits::KScheduledM == 0,
+                        "Dual-M GEMM requires whole M tiles");
+        }
         TORCH_CHECK(params.num_experts == 1,
                     "Dense gemm_impl requires num_experts == 1, got ",
                     params.num_experts);

@@ -616,6 +616,7 @@ inline SmallNTile PickSmallNTile(int m, int n, int64_t target) {
 enum DenseTile : int {
     kPair256x256 = Bf16TileId(kBF16_256x256_pair),
     kPair256x256P7 = Bf16TileId(kBF16_256x256_pair_p7),
+    kPair256x256DualM = Bf16TileId(kBF16_256x256_pair_dual_m),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
     kPair256x128Ntail = Bf16TileId(kBF16_256x128_pair_ntail),
     kPair256x128P9 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -907,12 +908,30 @@ inline bool PreferPair192(int cfg, int m, int n, int k, int target) {
     return 10 * count >= 9 * w * pairs && 5 * w <= 6 * waves(tiles(256));
 }
 
+// Calibrated on 152 SMs. Each pair computes two M tiles per iteration.
+// An odd wave count adds half a wave of work, and at >=5% idle time
+// the original tile can use Stream-K to split the tail.
+constexpr bool UseDualM(int m, int n, int k, int target) {
+    constexpr auto t = kBF16_256x256_pair_dual_m;
+    if (target != 152 || m < 4096 || m < n || n <= 0 || k < 8192 ||
+        m % t.act_m() || n % t.act_n() || k % t.block_k) {
+        return false;
+    }
+    const int pairs = target / 2;
+    const int64_t tiles = int64_t(m / t.block_m) * (n / t.block_n);
+    const int64_t waves = (tiles + pairs - 1) / pairs;
+    return waves % 2 == 0 && 20 * tiles > 19 * pairs * waves;
+}
+
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
     if (m >= 128) {
         const int cfg = m >= 4096 ? SelectLargeMTile(m, n, k, target)
                                   : SelectMidMTile(m, n, k, target);
+        if (cfg == kPair256x256P7 && UseDualM(m, n, k, target)) {
+            return kPair256x256DualM;
+        }
         return PreferPair192(cfg, m, n, k, target) ? kPair256x192 : cfg;
     }
     if (SkipSwapForThinM(m, n, k, sm_count)) {
