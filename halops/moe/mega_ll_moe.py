@@ -103,7 +103,6 @@ def get_workspace_for_moe(
     group_name: str,
     tp_rank: int,
     tp_size: int,
-    *,
     hidden_size: int = 4096,
     intermediate_size: int = 512,
     latent_size: int = 2048,

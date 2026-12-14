@@ -21,18 +21,18 @@
 
 namespace halops::moe {
 namespace tail {
-template <int ROWS, int L, int PAD>
+template <int Rows, int TileColumns, int Padding>
 constexpr int stage_smem_bytes() {
-    return ROWS * (L + PAD);
+    return Rows * (TileColumns + Padding);
 }
 
-template <class TC, int L>
+template <class TC>
 struct Fp8Block128 {
     using Scale = float;
     using Frag = uint4;
     static constexpr int kTigStride = 16;
     static constexpr int SCALE_BLOCK = TC::kScaleBlock;
-    static constexpr int KR = L / TC::kKSplitCount;
+    static constexpr int KR = TC::kKTileCols / TC::kKSplitCount;
     static constexpr int kNG = KR / SCALE_BLOCK;
     static_assert(SCALE_BLOCK == 128, "scale group = two 64-wide super-blocks");
     static_assert(KR % SCALE_BLOCK == 0 &&
@@ -42,17 +42,20 @@ struct Fp8Block128 {
 
     struct State {
         const float* scale_row;
+        int scale_columns;
         int first_group;
         float4 g0;
         float4 g1;
     };
 
     __device__ static State init(const float* scale, int row, int ks,
-                                 uint32_t /*tig*/, int grow, int hidden_size) {
+                                 uint32_t /*tig*/, int grow, int hidden_size,
+                                 int scale_columns) {
         State s;
         const int r =
             (grow + row < hidden_size) ? (grow + row) : (hidden_size - 1);
-        s.scale_row = scale + (r / SCALE_BLOCK) * TC::kScaleCols;
+        s.scale_row = scale + (r / SCALE_BLOCK) * scale_columns;
+        s.scale_columns = scale_columns;
         s.first_group = ks * kNG;
         s.g0 = make_float4(0.f, 0.f, 0.f, 0.f);
         s.g1 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -114,9 +117,8 @@ struct Fp8Block128 {
         }
         if (sb & 1) {
             const int group = s.first_group + (sb >> 1);
-            const float sc = (L == TC::L || group < TC::kScaleCols)
-                                 ? __ldg(s.scale_row + group)
-                                 : 0.f;
+            const float sc =
+                group < s.scale_columns ? __ldg(s.scale_row + group) : 0.f;
             total.x += sc * (s.g0.x + s.g1.x);
             total.y += sc * (s.g0.y + s.g1.y);
             total.z += sc * (s.g0.z + s.g1.z);
@@ -127,12 +129,12 @@ struct Fp8Block128 {
     }
 };
 
-template <class TC, int L>
+template <class TC>
 struct Mxfp8 {
     using Scale = uint8_t;
     using Frag = uint4;
     static constexpr int kTigStride = 16;
-    static constexpr int KR = L / TC::kKSplitCount;
+    static constexpr int KR = TC::kKTileCols / TC::kKSplitCount;
     static constexpr int kNG = KR / 32;
     static_assert(TC::kTpg == 2 || TC::kTpg == 4,
                   "both group parities must fit the 8 mma columns");
@@ -141,9 +143,10 @@ struct Mxfp8 {
                           0,
                   "K blocks must tile into batches");
 
+    static_assert(kNG % 4 == 0);
     struct State {
-        const uint8_t* sfa;
-        const uint8_t* sfb;
+        uint32_t sfa[kNG / 4];
+        uint32_t sfb[kNG / 4];
     };
 
     __device__ static uint32_t parity(uint32_t tig) {
@@ -152,9 +155,18 @@ struct Mxfp8 {
 
     __device__ static State init(const uint8_t* sf, int row, int ks,
                                  uint32_t tig, int /*grow*/,
-                                 int /*hidden_size*/) {
-        const uint8_t* const a = sf + row * (L / 32) + ks * kNG + parity(tig);
-        return State{a, a + 8 * (L / 32)};
+                                 int /*hidden_size*/, int) {
+        const auto* scales = reinterpret_cast<const uint32_t*>(
+            sf + row * (TC::kKTileCols / 32) + ks * kNG);
+        const uint32_t shift = parity(tig) * 8u;
+        State state;
+#pragma unroll
+        for (int word = 0; word < kNG / 4; ++word) {
+            state.sfa[word] = scales[word] >> shift;
+            state.sfb[word] =
+                scales[word + 8 * (TC::kKTileCols / 128)] >> shift;
+        }
+        return state;
     }
 
     __device__ static int x_row(uint32_t grp, uint32_t tig) {
@@ -195,8 +207,9 @@ struct Mxfp8 {
         xb[7] = xhi.w;
     }
 
-    __device__ static float scale_of(const uint8_t* sf, int sb) {
-        return __uint_as_float(static_cast<uint32_t>(sf[2 * sb]) << 23);
+    __device__ static float scale_of(const uint32_t* sf, int sb) {
+        const uint32_t exponent = (sf[sb / 2] >> (16 * (sb % 2))) & 0xffu;
+        return __uint_as_float(exponent << 23);
     }
 
     __device__ static void step(State& s, float4& total, int sb, const Frag& A,
@@ -231,24 +244,23 @@ struct Mxfp8 {
     }
 };
 
-template <template <class, int> class Recipe, class TC, int PaddedL,
-          bool STAGED = false, int LD = PaddedL, int LTRUE = PaddedL>
+template <template <class> class Recipe, class TC, bool STAGED>
 __device__ __forceinline__ void run_mma_gemv(
     const uint8_t* __restrict__ w,
-    const typename Recipe<TC, PaddedL>::Scale* __restrict__ sf,
-    const uint16_t* s_x, const uint8_t* s_w, float* s_part, int x_stride,
-    int w_stride, uint32_t warp, uint32_t lane, int grow, int rows_in_tile,
-    int part_row_stride, int hidden_size) {
-    constexpr int KR = PaddedL / TC::kKSplitCount;
+    const typename Recipe<TC>::Scale* __restrict__ sf, const uint16_t* s_x,
+    const uint8_t* s_w, float* s_part, int x_stride, int w_stride,
+    uint32_t warp, uint32_t lane, int grow, int rows_in_tile,
+    int part_row_stride, int hidden_size, int latent_size, int scale_columns) {
+    constexpr int KR = TC::kKTileCols / TC::kKSplitCount;
     constexpr int kNSB = KR / TC::kKSuperBlockSize;
     constexpr int kNC = kNSB / TC::kSuperBlocksPerKChunk;
-    constexpr bool kMask = !STAGED && LTRUE < PaddedL;
+    constexpr bool kMask = !STAGED;
     constexpr bool kExactMmaWork = TC::kTotalMmaWorkItems % TC::kWarps == 0;
     static_assert(TC::kTpg >= 1 && TC::kTpg <= 8, "mma N <= 8");
 
     const uint32_t grp = lane >> 2;
     const uint32_t tig = lane & 3;
-    const int x_row = Recipe<TC, PaddedL>::x_row(grp, tig);
+    const int x_row = Recipe<TC>::x_row(grp, tig);
     const bool has_x = x_row >= 0;
 #pragma unroll
     for (int i = 0; i < TC::kMmaWorkItemsPerWarp; ++i) {
@@ -263,53 +275,50 @@ __device__ __forceinline__ void run_mma_gemv(
         if constexpr (!STAGED) {
             if (row >= rows_in_tile) continue;
         }
-        const int row_stride = STAGED ? w_stride : LD;
+        const int row_stride = STAGED ? w_stride : latent_size;
         const uint8_t* wa = (STAGED ? s_w : w) +
                             static_cast<int64_t>(row) * row_stride + ks * KR +
-                            tig * Recipe<TC, PaddedL>::kTigStride;
+                            tig * Recipe<TC>::kTigStride;
         const uint8_t* wb = wa + static_cast<int64_t>(8) * row_stride;
         const uint16_t* xs = s_x + (has_x ? x_row : 0) * x_stride + ks * KR +
-                             tig * Recipe<TC, PaddedL>::kTigStride;
+                             tig * Recipe<TC>::kTigStride;
         float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
-        auto load_chunk = [&](int c,
-                              typename Recipe<TC, PaddedL>::Frag(
-                                  &da)[TC::kSuperBlocksPerKChunk],
-                              typename Recipe<TC, PaddedL>::Frag(
-                                  &db)[TC::kSuperBlocksPerKChunk]) {
+        auto load_chunk =
+            [&](int c,
+                typename Recipe<TC>::Frag(&da)[TC::kSuperBlocksPerKChunk],
+                typename Recipe<TC>::Frag(&db)[TC::kSuperBlocksPerKChunk]) {
 #pragma unroll
-            for (int k = 0; k < TC::kSuperBlocksPerKChunk; ++k) {
-                const int sb = c * TC::kSuperBlocksPerKChunk + k;
-                const int col =
-                    ks * KR +
-                    static_cast<int>(tig) * Recipe<TC, PaddedL>::kTigStride +
-                    sb * TC::kKSuperBlockSize;
-                if (kMask && col >= LTRUE) {
-                    da[k] = make_uint4(0u, 0u, 0u, 0u);
-                    db[k] = make_uint4(0u, 0u, 0u, 0u);
-                } else {
-                    da[k] =
-                        Recipe<TC, PaddedL>::template load_w<STAGED>(wa, sb);
-                    db[k] =
-                        Recipe<TC, PaddedL>::template load_w<STAGED>(wb, sb);
+                for (int k = 0; k < TC::kSuperBlocksPerKChunk; ++k) {
+                    const int sb = c * TC::kSuperBlocksPerKChunk + k;
+                    const int col =
+                        ks * KR +
+                        static_cast<int>(tig) * Recipe<TC>::kTigStride +
+                        sb * TC::kKSuperBlockSize;
+                    if (kMask && col >= latent_size) {
+                        da[k] = make_uint4(0u, 0u, 0u, 0u);
+                        db[k] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        da[k] = Recipe<TC>::template load_w<STAGED>(wa, sb);
+                        db[k] = Recipe<TC>::template load_w<STAGED>(wb, sb);
+                    }
                 }
-            }
-        };
-        typename Recipe<TC, PaddedL>::Frag ca[TC::kSuperBlocksPerKChunk];
-        typename Recipe<TC, PaddedL>::Frag cb[TC::kSuperBlocksPerKChunk];
+            };
+        typename Recipe<TC>::Frag ca[TC::kSuperBlocksPerKChunk];
+        typename Recipe<TC>::Frag cb[TC::kSuperBlocksPerKChunk];
         load_chunk(0, ca, cb);
-        typename Recipe<TC, PaddedL>::State state =
-            Recipe<TC, PaddedL>::init(sf, row, ks, tig, grow, hidden_size);
+        typename Recipe<TC>::State state = Recipe<TC>::init(
+            sf, row, ks, tig, grow, hidden_size, scale_columns);
 #pragma unroll 2
         for (int c = 0; c < kNC; ++c) {
-            typename Recipe<TC, PaddedL>::Frag na[TC::kSuperBlocksPerKChunk];
-            typename Recipe<TC, PaddedL>::Frag nb[TC::kSuperBlocksPerKChunk];
+            typename Recipe<TC>::Frag na[TC::kSuperBlocksPerKChunk];
+            typename Recipe<TC>::Frag nb[TC::kSuperBlocksPerKChunk];
             if (c + 1 < kNC) load_chunk(c + 1, na, nb);
 #pragma unroll
             for (int k = 0; k < TC::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * TC::kSuperBlocksPerKChunk + k;
                 uint32_t xb[8];
-                Recipe<TC, PaddedL>::load_x(xs, sb, has_x, xb);
-                Recipe<TC, PaddedL>::step(state, total, sb, ca[k], cb[k], xb);
+                Recipe<TC>::load_x(xs, sb, has_x, xb);
+                Recipe<TC>::step(state, total, sb, ca[k], cb[k], xb);
             }
             if (c + 1 < kNC) {
 #pragma unroll
@@ -319,7 +328,7 @@ __device__ __forceinline__ void run_mma_gemv(
                 }
             }
         }
-        Recipe<TC, PaddedL>::finish(total);
+        Recipe<TC>::finish(total);
         float* dst = s_part + ks * (TC::kTpg * part_row_stride);
         const int r = tile * 16 + static_cast<int>(grp);
         if (2 * static_cast<int>(tig) < TC::kTpg) {
@@ -333,27 +342,24 @@ __device__ __forceinline__ void run_mma_gemv(
     }
 }
 
-template <int WORLD, int L, int MAXM, class TC, class P>
+template <int WORLD, int MAXM, class TC, class P>
 struct TailGroup {
     // Round-A latent input and x-buffer geometry.
-    static constexpr int kLGV = TC::Lg / static_cast<int>(kElementsPerVector);
-    static constexpr int kXBufBytes = MAXM * L * 2;
-    static constexpr int kXBufVec = kXBufBytes / kVectorBytes;
+    static constexpr int kXBufMaxBytes = MAXM * TC::kKTileCols * 2;
+    static constexpr int kXBufMaxVec = kXBufMaxBytes / kVectorBytes;
     static constexpr int kSliceVec =
-        (kXBufVec + static_cast<int>(TC::kNumCtas) - 1) /
+        (kXBufMaxVec + static_cast<int>(TC::kNumCtas) - 1) /
         static_cast<int>(TC::kNumCtas);
-    static constexpr int kLV = L / static_cast<int>(kElementsPerVector);
-    static constexpr int kLIters = (kLV + static_cast<int>(TC::kThreads) - 1) /
-                                   static_cast<int>(TC::kThreads);
+    static constexpr int kLIters = TC::kInputVectorsPerThread;
 
     // Round-B weight staging and scale-factor geometry.
     static constexpr bool kStageSf = TC::kMxfp8;
     static constexpr bool kStaged = TC::kStage != 0 || kStageSf;
-    static constexpr int kSfStride = TC::Lg / 32;
+    static constexpr int kSfStride = TC::kKTileCols / 32;
 
-    static_assert(WORLD == TC::kTpSize && L == TC::L &&
-                      TC::kXStride == TC::Lg + TC::kXPad,
-                  "TC geometry must match the WORLD/L template arguments");
+    static_assert(WORLD == TC::kTpSize &&
+                      TC::kXStride == TC::kKTileCols + TC::kXPad,
+                  "TC geometry must match WORLD and the fixed K tile");
     static_assert(kElementsPerVector * sizeof(__nv_bfloat16) == sizeof(Vec16),
                   "kElementsPerVector bf16 fill exactly one 16B vector");
     static_assert(MAXM % TC::kTpg == 0, "group tiling");
@@ -375,11 +381,49 @@ struct TailGroup {
         uint32_t grank;
         uint32_t t0;
         uint32_t own_beg;
-        int hidden_rows;
-        int padded_rows;
-        int num_tiles;
+        uint32_t hidden_rows;
+        uint32_t padded_rows;
+        uint32_t num_tiles;
         int launchParity;
     };
+
+    __device__ static __forceinline__ uint32_t latent_columns(const Ctx& c) {
+        return c.p.problem_size.latent_size;
+    }
+
+    __device__ static __forceinline__ uint32_t hidden_columns(const Ctx& c) {
+        return c.p.problem_size.hidden_size;
+    }
+
+    __device__ static __forceinline__ uint32_t fc2_scale_columns(const Ctx& c) {
+        return c.p.tail_runtime.fc2_scale_columns;
+    }
+
+    __device__ static __forceinline__ uint32_t fc2_sf_atom_bytes(const Ctx& c) {
+        return c.p.tail_runtime.fc2_sf_atom_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t xbuf_row_bytes(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_row_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t xbuf_parity_bytes(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_parity_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    xbuf_total_vectors(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_vector_count;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    xbuf_slice_vectors(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_vectors_per_cta;
+    }
+
+    __device__ static __forceinline__ float inverse_latent_size(const Ctx& c) {
+        return c.p.tail_runtime.inverse_latent_size;
+    }
 
     __device__ static __forceinline__ uint8_t* s_wstage(const Ctx& c) {
         return c.scratch + TC::kSmemWStage;
@@ -411,10 +455,10 @@ struct TailGroup {
         const uint32_t grank = cta % TC::kGroupSize;
         const uint32_t chunk = p.tail_rank * TC::kGroupSize + grank;
         const uint32_t own_beg = p.tail_runtime.chunk_start_vector(chunk);
-        const int hidden_rows = p.tail_runtime.chunk_row_count(chunk);
-        const int num_tiles =
-            (hidden_rows + TC::kHiddenTileRows - 1) / TC::kHiddenTileRows;
-        const int padded_rows = num_tiles * TC::kHiddenTileRows;
+        const uint32_t hidden_rows = p.tail_runtime.chunk_row_count(chunk);
+        const uint32_t num_tiles =
+            (hidden_rows + TC::kHiddenTileRows - 1u) / TC::kHiddenTileRows;
+        const uint32_t padded_rows = num_tiles * TC::kHiddenTileRows;
         return Ctx{p,
                    shared,
                    scratch,
@@ -434,13 +478,14 @@ struct TailGroup {
         return static_cast<int64_t>(kElementsPerVector) * c.own_beg;
     }
 
-    __device__ static __forceinline__ int tile_rows(const Ctx& c, int tile) {
-        const int rem = c.hidden_rows - tile * TC::kHiddenTileRows;
+    __device__ static __forceinline__ uint32_t tile_rows(const Ctx& c,
+                                                         uint32_t tile) {
+        const uint32_t rem = c.hidden_rows - tile * TC::kHiddenTileRows;
         return rem < TC::kHiddenTileRows ? rem : TC::kHiddenTileRows;
     }
 
     __device__ static __forceinline__ bool gathers_sf(const Ctx& c) {
-        return kStageSf && (!TC::kSfBulk ||
+        return kStageSf && (c.p.tail_runtime.stage_padding_vectors != 0u ||
                             c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom);
     }
 
@@ -449,7 +494,7 @@ struct TailGroup {
         const int rows = tile_rows(c, tile);
         mbar_expect_tx(s_wbar(c) + buf,
                        TC::kStage != 0
-                           ? static_cast<uint32_t>(rows) * TC::kTailFc2Ld
+                           ? static_cast<uint32_t>(rows) * latent_columns(c)
                            : 0u);
     }
 
@@ -459,30 +504,33 @@ struct TailGroup {
         const bool gather_sf = tile == 0 && gathers_sf(c);
         mbar_expect_tx(
             s_wbar(c) + buf,
-            (TC::kStage != 0 ? static_cast<uint32_t>(rows) * TC::kTailFc2Ld
+            (TC::kStage != 0 ? static_cast<uint32_t>(rows) * latent_columns(c)
                              : 0u) +
                 (kStageSf && tile == 0 && !gather_sf
-                     ? static_cast<uint32_t>(c.hidden_rows) * (L / 32)
+                     ? static_cast<uint32_t>(c.hidden_rows) *
+                           fc2_scale_columns(c)
                      : 0u));
     }
 
     __device__ static __forceinline__ void load_block_w(const Ctx& c, int tile,
                                                         int buf) {
         if constexpr (TC::kStage != 0) {
-            constexpr int kLd = TC::kTailFc2Ld;
+            const uint32_t latent_size = latent_columns(c);
             const int rows = tile_rows(c, tile);
             const int r =
                 static_cast<int>(c.tid & 31u) * static_cast<int>(TC::kWarps) +
                 static_cast<int>(c.tid >> 5);
-            if (r < rows)
-                bulk_g2s(
-                    s_wstage(c) + buf * TC::kStageBufBytes +
-                        r * (TC::kStageLd + TC::kWStagePad),
-                    reinterpret_cast<const uint8_t*>(c.p.tail_fc2_w8) +
-                        (row0(c) +
-                         static_cast<int64_t>(tile) * TC::kHiddenTileRows + r) *
-                            kLd,
-                    kLd, s_wbar(c) + buf);
+            if (r < rows) {
+                const uint32_t output_row =
+                    static_cast<uint32_t>(row0(c)) +
+                    static_cast<uint32_t>(tile) * TC::kHiddenTileRows +
+                    static_cast<uint32_t>(r);
+                bulk_g2s(s_wstage(c) + buf * TC::kStageBufBytes +
+                             r * (TC::kStageLd + TC::kWStagePad),
+                         reinterpret_cast<const uint8_t*>(c.p.tail_fc2_w8) +
+                             static_cast<uint64_t>(output_row) * latent_size,
+                         latent_size, s_wbar(c) + buf);
+            }
         }
     }
 
@@ -490,54 +538,64 @@ struct TailGroup {
         if constexpr (!kStageSf) return;
         uint8_t* const sf_dst = s_sf(c);
         if (gathers_sf(c)) {
-            constexpr int kGroups = TC::kScaleCols;
-            constexpr int kAtomBytes = (TC::kSfAtomGroups / 4) * 512;
+            const uint32_t scale_columns = fc2_scale_columns(c);
+            const uint32_t atom_bytes = fc2_sf_atom_bytes(c);
             const auto* sf =
                 reinterpret_cast<const uint8_t*>(c.p.tail_fc2_scale);
             const bool atom =
                 c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom;
 #pragma unroll 1
-            for (int i = static_cast<int>(c.tid); i < c.hidden_rows * kSfStride;
-                 i += static_cast<int>(TC::kThreads)) {
-                const int r = i / kSfStride;
-                const int64_t row = row0(c) + r;
-                const int g = i % kSfStride;
+            for (uint32_t i = c.tid; i < c.hidden_rows * kSfStride;
+                 i += TC::kThreads) {
+                const uint32_t r = i / kSfStride;
+                const uint32_t row =
+                    static_cast<uint32_t>(row0(c)) + static_cast<uint32_t>(r);
+                const uint32_t g = i % kSfStride;
                 std::uint8_t s = 0;
-                if (g < kGroups) {
-                    s = atom ? sf[(row / 128) * kAtomBytes +
-                                  sf_atom_offset(
-                                      static_cast<uint32_t>(row % 128),
-                                      static_cast<uint32_t>(g))]
-                             : sf[row * kGroups + g];
+                if (g < scale_columns) {
+                    s = atom
+                            ? sf[static_cast<uint64_t>(row / 128) * atom_bytes +
+                                 sf_atom_offset(
+                                     static_cast<uint32_t>(row % 128),
+                                     static_cast<uint32_t>(g))]
+                            : sf[static_cast<uint64_t>(row) * scale_columns +
+                                 g];
                 }
                 sf_dst[i] = s;
             }
         } else if (c.tid == 0u) {
-            bulk_g2s(sf_dst, c.p.tail_fc2_scale + row0(c) * (L / 32),
-                     static_cast<uint32_t>(c.hidden_rows) * (L / 32),
-                     s_wbar(c));
+            bulk_g2s(
+                sf_dst, c.p.tail_fc2_scale + row0(c) * fc2_scale_columns(c),
+                static_cast<uint32_t>(c.hidden_rows) * fc2_scale_columns(c),
+                s_wbar(c));
         }
     }
 
     __device__ static __forceinline__ void zero_stage_padding(const Ctx& c) {
-        if constexpr (TC::kStage != 0 && TC::kStageLd > TC::kTailFc2Ld) {
-            constexpr int kPadVec =
-                (TC::kStageLd - TC::kTailFc2Ld) / kVectorBytes;
+        if constexpr (TC::kStage != 0) {
+            const uint32_t padding_vectors =
+                c.p.tail_runtime.stage_padding_vectors;
+            if (padding_vectors == 0u) return;
             constexpr int kRowStride = TC::kStageLd + TC::kWStagePad;
             const int stage_bufs = c.num_tiles < TC::kMaxStageBufs
                                        ? c.num_tiles
                                        : TC::kMaxStageBufs;
-            for (int i = static_cast<int>(c.tid);
-                 i < stage_bufs * TC::kHiddenTileRows * kPadVec;
-                 i += static_cast<int>(TC::kThreads)) {
-                const int row = i / kPadVec;
-                const int j = i % kPadVec;
-                const int buf = row / TC::kHiddenTileRows;
-                const int r = row % TC::kHiddenTileRows;
-                *reinterpret_cast<uint4*>(
-                    s_wstage(c) + buf * TC::kStageBufBytes + r * kRowStride +
-                    TC::kTailFc2Ld + j * kVectorBytes) =
-                    make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t lane_index = c.tid & 31u;
+            const uint32_t warp_index = c.tid >> 5;
+            for (int buf = 0; buf < stage_bufs; ++buf) {
+#pragma unroll
+                for (uint32_t row = lane_index; row < TC::kHiddenTileRows;
+                     row += WarpRole::kThreadsPerWarp) {
+                    for (uint32_t vector_index = warp_index;
+                         vector_index < padding_vectors;
+                         vector_index += TC::kWarps) {
+                        *reinterpret_cast<uint4*>(
+                            s_wstage(c) + buf * TC::kStageBufBytes +
+                            row * kRowStride + c.p.problem_size.latent_size +
+                            vector_index * kVectorBytes) =
+                            make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
             }
         }
     }
@@ -569,15 +627,15 @@ struct TailGroup {
         for (int i = 0; i < (kSliceVec + static_cast<int>(TC::kThreads) - 1) /
                                 static_cast<int>(TC::kThreads);
              ++i) {
-            const int v =
-                static_cast<int>(c.tid) + i * static_cast<int>(TC::kThreads);
-            const int idx = static_cast<int>(c.cta) * kSliceVec + v;
-            if (v < kSliceVec && idx < kXBufVec)
-                st_global_16B(
-                    z,
-                    c.p.tail_runtime.xbuf +
-                        static_cast<int64_t>(c.launchParity ^ 1) * kXBufBytes,
-                    idx);
+            const uint32_t vector_index =
+                c.tid + static_cast<uint32_t>(i) * TC::kThreads;
+            const uint32_t idx = c.cta * kSliceVec + vector_index;
+            if (vector_index < kSliceVec && idx < xbuf_total_vectors(c))
+                st_global_16B(z,
+                              c.p.tail_runtime.xbuf +
+                                  static_cast<uint32_t>(c.launchParity ^ 1) *
+                                      xbuf_parity_bytes(c),
+                              idx);
         }
     }
 
@@ -590,22 +648,22 @@ struct TailGroup {
         const uint32_t t = c.t0 + c.grank;
         if (t < c.m) {
             Vec16 lat[kLIters];
+            Vec16 norm_weights[kLIters];
             float sq = 0.f;
 #pragma unroll
             for (int i = 0; i < kLIters; ++i) {
                 const int v =
                     static_cast<int>(tid) + i * static_cast<int>(TC::kThreads);
-                if (v >= kLV) continue;
-                lat[i] = poll_reduce<WORLD, L, MAXM>(p, /*round=*/0,
-                                                     c.launchParity, t, L, v);
+                if (static_cast<uint32_t>(v) >=
+                    p.tail_runtime.latent_vector_count)
+                    continue;
+                ld_global_16B(norm_weights[i], p.tail_norm_weight, v);
+                lat[i] = poll_reduce<WORLD, MAXM>(
+                    p, /*round=*/0, c.launchParity, t, latent_columns(c), v);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const auto f = cast<float2>(lat[i][j]);
-                    const float a =
-                        static_cast<float>(static_cast<__nv_bfloat16>(f.x));
-                    const float b =
-                        static_cast<float>(static_cast<__nv_bfloat16>(f.y));
-                    sq += a * a + b * b;
+                    sq += f.x * f.x + f.y * f.y;
                 }
             }
             sq = warp_reduce_sum(sq);
@@ -615,19 +673,19 @@ struct TailGroup {
 #pragma unroll
             for (int w = 0; w < TC::kWarps; ++w) total += s_warp(c)[w];
             const float inv =
-                rsqrtf(total / static_cast<float>(L) + p.tail_eps);
+                rsqrtf(total * inverse_latent_size(c) + p.tail_eps);
 #pragma unroll
             for (int i = 0; i < kLIters; ++i) {
                 const int v =
                     static_cast<int>(tid) + i * static_cast<int>(TC::kThreads);
-                if (v >= kLV) continue;
-                Vec16 nw;
-                ld_global_16B(nw, p.tail_norm_weight, v);
+                if (static_cast<uint32_t>(v) >=
+                    p.tail_runtime.latent_vector_count)
+                    continue;
                 Vec16 normed;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const auto x = cast<float2>(lat[i][j]);
-                    const auto g = cast<float2>(nw[j]);
+                    const auto g = cast<float2>(norm_weights[i][j]);
                     normed[j] = cast<__nv_bfloat162>(
                         float2{x.x * inv * g.x, x.y * inv * g.y});
                 }
@@ -646,52 +704,58 @@ struct TailGroup {
         for (int i = 0; i < kLIters; ++i) {
             const int v =
                 static_cast<int>(tid) + i * static_cast<int>(TC::kThreads);
-            if (v >= kLV) continue;
             *reinterpret_cast<uint4*>(
                 reinterpret_cast<uint8_t*>(&s_x(c)[c.grank * TC::kXStride]) +
                 v * kVectorBytes) = xrow[i];
             Vec16 pv = *reinterpret_cast<const Vec16*>(&xrow[i]);
             sanitize(pv);
-            if (t < c.m)
-                st_global_16B(
-                    pv,
-                    c.p.tail_runtime.xbuf +
-                        (static_cast<int64_t>(c.launchParity) * MAXM + t) *
-                            (L * 2),
-                    v);
+            if (t < c.m &&
+                static_cast<uint32_t>(v) < p.tail_runtime.latent_vector_count)
+                st_global_16B(pv,
+                              c.p.tail_runtime.xbuf +
+                                  static_cast<uint32_t>(c.launchParity) *
+                                      xbuf_parity_bytes(c) +
+                                  t * xbuf_row_bytes(c),
+                              v);
         }
     }
 
     __device__ static __forceinline__ void round_a_gather(const Ctx& c) {
+        static_assert(TC::kWarps % TC::kTpg == 0);
+        constexpr uint32_t kThreadsPerRow = TC::kThreads / TC::kTpg;
+        constexpr uint32_t kVectors = kLIters * TC::kTpg;
+        const uint32_t row = c.tid / kThreadsPerRow;
+        if (row == c.grank) return;
+        const uint32_t token = c.t0 + row;
+        const uint32_t first = c.tid % kThreadsPerRow;
+        uint4 values[kVectors]{};
+        if (token < c.m) {
+            const uint8_t* const xbuf = c.p.tail_runtime.xbuf +
+                                        c.launchParity * xbuf_parity_bytes(c) +
+                                        token * xbuf_row_bytes(c);
+            bool waiting;
+            do {
+                waiting = false;
 #pragma unroll
-        for (int r = 0; r < TC::kTpg; ++r) {
-            if (c.grank == static_cast<uint32_t>(r)) continue;
-#pragma unroll
-            for (int i = 0; i < kLIters; ++i) {
-                const int v = static_cast<int>(c.tid) +
-                              i * static_cast<int>(TC::kThreads);
-                if (v >= kLV) continue;
-                uint4 row = make_uint4(0u, 0u, 0u, 0u);
-                if (c.t0 + r < c.m) {
-                    Vec16 pv;
-                    do {
-                        ld_relaxed_16B(
-                            pv,
-                            c.p.tail_runtime.xbuf +
-                                (static_cast<int64_t>(c.launchParity) * MAXM +
-                                 c.t0 + r) *
-                                    (L * 2),
-                            v);
-                        const auto b = *reinterpret_cast<const uint4*>(&pv);
-                        if ((b.x != 0) & (b.y != 0) & (b.z != 0) & (b.w != 0))
-                            break;
-                    } while (true);
-                    row = *reinterpret_cast<const uint4*>(&pv);
+                for (uint32_t index = 0; index < kVectors; ++index) {
+                    const uint32_t vector = first + index * kThreadsPerRow;
+                    if (vector < c.p.tail_runtime.latent_vector_count)
+                        ld_relaxed_16B(values[index], xbuf, vector);
                 }
-                *reinterpret_cast<uint4*>(
-                    reinterpret_cast<uint8_t*>(&s_x(c)[r * TC::kXStride]) +
-                    v * kVectorBytes) = row;
-            }
+#pragma unroll
+                for (uint32_t index = 0; index < kVectors; ++index) {
+                    const uint32_t vector = first + index * kThreadsPerRow;
+                    const uint4 data = values[index];
+                    if (vector < c.p.tail_runtime.latent_vector_count)
+                        waiting |= (data.x == 0) | (data.y == 0) |
+                                   (data.z == 0) | (data.w == 0);
+                }
+            } while (waiting);
+        }
+        auto* dst = reinterpret_cast<uint4*>(s_x(c) + row * TC::kXStride);
+#pragma unroll
+        for (uint32_t index = 0; index < kVectors; ++index) {
+            dst[first + index * kThreadsPerRow] = values[index];
         }
     }
 
@@ -720,9 +784,9 @@ struct TailGroup {
     round_c_vec(const Ctx& c, const RoundCPlan& plan, uint32_t j) {
         if (j < plan.own_hv) return c.own_beg + j;
         const uint32_t q = plan.non_beg + (j - plan.own_hv);
-        return q < c.p.tail_runtime.rank_shard_start_vector
-                   ? q
-                   : q + c.p.tail_runtime.rank_shard_vector_count;
+        const uint32_t shard_vectors = c.p.tail_runtime.rank_shard_vector_count;
+        const uint32_t shard_start = c.p.tail_runtime.rank_shard_start_vector;
+        return q < shard_start ? q : q + shard_vectors;
     }
 
     __device__ static __forceinline__ void decode_round_c_idx(uint32_t i,
@@ -757,7 +821,7 @@ struct TailGroup {
             if (c.t0 + tt < c.m) {
                 ld_global_16B(vpre,
                               c.shared + static_cast<int64_t>(c.t0 + tt) *
-                                             c.p.problem_size.hidden_size,
+                                             hidden_columns(c),
                               round_c_vec(c, plan, j));
             }
         }
@@ -769,15 +833,17 @@ struct TailGroup {
                                                             float* part_base,
                                                             int tile, int buf) {
         const P& p = c.p;
-        constexpr int kLd = TC::kTailFc2Ld;
+        const int latent_size = static_cast<int>(latent_columns(c));
+        const int scale_columns = static_cast<int>(fc2_scale_columns(c));
         constexpr int kWStride = TC::kStageLd + TC::kWStagePad;
         const uint8_t* w_global =
             reinterpret_cast<const uint8_t*>(p.tail_fc2_w8) +
-            (row0(c) + static_cast<int64_t>(tile) * TC::kHiddenTileRows) * kLd;
+            (row0(c) + static_cast<int64_t>(tile) * TC::kHiddenTileRows) *
+                latent_size;
         const uint8_t* s_w = s_wstage(c) + buf * TC::kStageBufBytes;
         const int grow = static_cast<int>(row0(c)) + tile * TC::kHiddenTileRows;
         const int rows = tile_rows(c, tile);
-        const int H = static_cast<int>(p.problem_size.hidden_size);
+        const int H = static_cast<int>(hidden_columns(c));
         float* const part = part_base + tile * (TC::kKSplitCount * TC::kTpg *
                                                 TC::kHiddenTileRows);
         const uint32_t warp = c.tid >> 5;
@@ -786,24 +852,28 @@ struct TailGroup {
             const uint8_t* sf =
                 s_sf(c) + tile * TC::kHiddenTileRows * kSfStride;
             if constexpr (TC::kStage != 0) {
-                run_mma_gemv<Mxfp8, TC, TC::Lg, true, TC::Lg, L>(
+                run_mma_gemv<Mxfp8, TC, true>(
                     nullptr, sf, sx, s_w, part, TC::kXStride, kWStride, warp,
-                    lane, grow, rows, TC::kHiddenTileRows, H);
+                    lane, grow, rows, TC::kHiddenTileRows, H, latent_size,
+                    scale_columns);
             } else {
-                run_mma_gemv<Mxfp8, TC, TC::Lg, false, kLd, L>(
-                    w_global, sf, sx, nullptr, part, TC::kXStride, 0, warp,
-                    lane, grow, rows, TC::kHiddenTileRows, H);
+                run_mma_gemv<Mxfp8, TC, false>(w_global, sf, sx, nullptr, part,
+                                               TC::kXStride, 0, warp, lane,
+                                               grow, rows, TC::kHiddenTileRows,
+                                               H, latent_size, scale_columns);
             }
         } else {
             const float* sf = p.tail_fc2_scale;
             if constexpr (TC::kStage != 0) {
-                run_mma_gemv<Fp8Block128, TC, TC::Lg, true, TC::Lg, L>(
+                run_mma_gemv<Fp8Block128, TC, true>(
                     nullptr, sf, sx, s_w, part, TC::kXStride, kWStride, warp,
-                    lane, grow, rows, TC::kHiddenTileRows, H);
+                    lane, grow, rows, TC::kHiddenTileRows, H, latent_size,
+                    scale_columns);
             } else {
-                run_mma_gemv<Fp8Block128, TC, TC::Lg, false, kLd, L>(
+                run_mma_gemv<Fp8Block128, TC, false>(
                     w_global, sf, sx, nullptr, part, TC::kXStride, 0, warp,
-                    lane, grow, rows, TC::kHiddenTileRows, H);
+                    lane, grow, rows, TC::kHiddenTileRows, H, latent_size,
+                    scale_columns);
             }
         }
     }
@@ -811,10 +881,10 @@ struct TailGroup {
     __device__ static __forceinline__ void round_b(const Ctx& c) {
         const uint16_t* sx = reinterpret_cast<const uint16_t*>(s_x(c));
         float* const part_base = s_part(c);
-        const int num_tiles = c.num_tiles;
+        const uint32_t num_tiles = c.num_tiles;
 #pragma unroll 1
-        for (int tile = 0; tile < num_tiles; ++tile) {
-            const int buf = tile & 1;
+        for (uint32_t tile = 0; tile < num_tiles; ++tile) {
+            const uint32_t buf = tile & 1u;
             if constexpr (kStaged) {
                 mbar_wait_parity(s_wbar(c) + buf,
                                  static_cast<uint32_t>(tile >> 1) & 1u);
@@ -831,12 +901,11 @@ struct TailGroup {
         }
         WarpRole::sync_calc_threads();
         float* const col_base = s_col(c);
-        constexpr int kTileElements = TC::kTpg * TC::kHiddenTileRows;
-        const int n = TC::kTpg * c.padded_rows;
+        constexpr uint32_t kTileElements = TC::kTpg * TC::kHiddenTileRows;
+        const uint32_t n = TC::kTpg * c.padded_rows;
 #pragma unroll 1
-        for (int i = static_cast<int>(c.tid); i < n;
-             i += static_cast<int>(TC::kThreads)) {
-            const int part_index =
+        for (uint32_t i = c.tid; i < n; i += TC::kThreads) {
+            const uint32_t part_index =
                 (i / kTileElements) * (TC::kKSplitCount * kTileElements) +
                 i % kTileElements;
             float a = 0.f;
@@ -853,7 +922,7 @@ struct TailGroup {
     __device__ static __forceinline__ void round_c(const Ctx& c,
                                                    const Vec16& vpre) {
         const P& p = c.p;
-        const uint32_t H = p.problem_size.hidden_size;
+        const uint32_t H = hidden_columns(c);
         const RoundCPlan plan = make_round_c_plan(c);
         const float* const col_base = s_col(c);
         const uint32_t total = static_cast<uint32_t>(TC::kTpg) * plan.per;
@@ -887,23 +956,9 @@ struct TailGroup {
                         float2{a.x + col[2 * e], a.y + col[2 * e + 1]});
                 }
             }
-            v = push_reduce<WORLD, L, MAXM>(p, v, /*round=*/1, c.launchParity,
-                                            t, static_cast<int>(H), hv);
+            v = push_reduce<WORLD, MAXM>(p, v, /*round=*/1, c.launchParity, t,
+                                         H, hv);
             st_global_16B(v, p.tail_out + static_cast<int64_t>(t) * H, hv);
-        }
-    }
-
-    __device__ static __forceinline__ void zero_x_padding(const Ctx& c) {
-        if constexpr (kLGV > kLV) {
-#pragma unroll
-            for (int r = 0; r < TC::kTpg; ++r) {
-                for (int v = kLV + static_cast<int>(c.tid); v < kLGV;
-                     v += static_cast<int>(TC::kThreads)) {
-                    *reinterpret_cast<uint4*>(
-                        reinterpret_cast<uint8_t*>(&s_x(c)[r * TC::kXStride]) +
-                        v * kVectorBytes) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
         }
     }
 
@@ -916,22 +971,21 @@ struct TailGroup {
         clear_xbuf(c);
         if (!active) return;
 
-        zero_x_padding(c);
         if (c.grank < TC::kTpg) round_a_produce(c);
+        const Vec16 vpre = prefetch_round_c(c);
         round_a_gather(c);
         WarpRole::sync_calc_threads();
-        const Vec16 vpre = prefetch_round_c(c);
         if (c.num_tiles > 0) round_b(c);
         round_c(c, vpre);
     }
 };
 
-template <int WORLD, int L, int MAXM, class TC, class P>
+template <int WORLD, int MAXM, class TC, class P>
 __device__ __forceinline__ void eb5_tail_group_body(
     const P& p, const DataType::ElementOut* shared, uint32_t cta, uint32_t tid,
     uint8_t* scratch, uint32_t launch_parity) {
-    TailGroup<WORLD, L, MAXM, TC, P>::run(p, shared, cta, tid, scratch,
-                                          launch_parity);
+    TailGroup<WORLD, MAXM, TC, P>::run(p, shared, cta, tid, scratch,
+                                       launch_parity);
 }
 
 }  // namespace tail

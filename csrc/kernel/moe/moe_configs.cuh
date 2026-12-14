@@ -165,8 +165,8 @@ struct MoEDims_E512_N512_K2048 {
         static constexpr std::uint32_t kNumCtasForShared = 32;
         // Tail configs.
         static constexpr int kTpSize = TpSize;
-        static constexpr int kTailTpg = NumTokens <= 8u ? 2 : 4;
-        static constexpr int kTailGsize = 32;
+        static constexpr int kTailTpg = 4;
+        static constexpr int kTailGsize = 128 / (NumTokens / kTailTpg);
         static constexpr int kTailStage = 1;
         static constexpr int kTailHiddenTileRows = 32;
         static constexpr int kTailSuperBlocksPerKChunk = 4;

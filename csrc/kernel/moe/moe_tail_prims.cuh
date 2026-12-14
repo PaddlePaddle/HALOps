@@ -76,14 +76,6 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-template <int WORLD, int MAXM>
-__device__ __forceinline__ int64_t slot_elems(int round, int parity, int src,
-                                              uint32_t hidden_size) {
-    const uint32_t slot_rows =
-        static_cast<uint32_t>((round * 2 + parity) * WORLD + src) * MAXM;
-    return static_cast<int64_t>(slot_rows) * hidden_size;
-}
-
 constexpr uint32_t kNegZeroPair =
     0x8000u;  // {-0.0,+0.0}: sum-neutral, non-zero
 
@@ -99,16 +91,16 @@ template <int WORLD, int MAXM, class P>
 __device__ __forceinline__ void push_only(const P& p, const Vec16& mine,
                                           int round, int parity, int t,
                                           uint32_t Wround, uint32_t vid) {
-    const int64_t tok = static_cast<int64_t>(static_cast<uint32_t>(t)) * Wround;
     Vec16 v = mine;
     sanitize(v);
-    const int64_t base = slot_elems<WORLD, MAXM>(round, parity, p.tail_rank,
-                                                 p.problem_size.hidden_size) +
-                         tok;
+    uint8_t* const base =
+        p.tail_publish_base +
+        (round * 2 + parity) * p.tail_runtime.mailbox_slot_stride_bytes +
+        static_cast<int64_t>(t) * Wround * 2;
     if constexpr (WORLD == 1) {
-        st_global_16B(v, p.tail_mc_base + base * 2, vid);
+        st_global_16B(v, base, vid);
     } else {
-        st_multimem_16B(v, p.tail_mc_base + base * 2, vid);
+        st_multimem_16B(v, base, vid);
     }
 }
 
@@ -116,19 +108,17 @@ template <int WORLD, int MAXM, class P>
 __device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
                                              int t, uint32_t Wround,
                                              uint32_t vid) {
-    const int64_t tok = static_cast<int64_t>(static_cast<uint32_t>(t)) * Wround;
-    const int64_t stride = p.tail_runtime.mailbox_rank_stride;
-    const int64_t base0 =
-        slot_elems<WORLD, MAXM>(round, parity, 0, p.problem_size.hidden_size) +
-        tok;
+    const int64_t stride = p.tail_runtime.mailbox_rank_stride_bytes;
+    uint8_t* const local =
+        p.tail_runtime.local_mailbox +
+        (round * 2 + parity) * p.tail_runtime.mailbox_slot_stride_bytes +
+        static_cast<int64_t>(t) * Wround * 2;
     Vec16 acc[WORLD];
-    uint8_t* local = p.tail_uc_base[p.tail_rank];
     do {
         bool has_zero = false;
 #pragma unroll
         for (int s = 0; s < WORLD; ++s) {
-            const int64_t base = base0 + s * stride;
-            ld_relaxed_16B(acc[s], local + base * 2, vid);
+            ld_relaxed_16B(acc[s], local + s * stride, vid);
             const auto b = *reinterpret_cast<const uint4*>(&acc[s]);
             has_zero |= (b.x == 0) | (b.y == 0) | (b.z == 0) | (b.w == 0);
         }
@@ -139,8 +129,7 @@ __device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
                              get_pos_zero<__nv_bfloat16>()});
 #pragma unroll
     for (int s = 0; s < WORLD; ++s) {
-        const int64_t base = base0 + s * stride;
-        st_global_16B(zero, local + base * 2, vid);
+        st_global_16B(zero, local + s * stride, vid);
     }
     Vec16 r;
 #pragma unroll

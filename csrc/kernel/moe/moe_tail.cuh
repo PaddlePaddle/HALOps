@@ -91,17 +91,29 @@ struct TailRuntime {
     using ChunkLayout = typename Geometry::Chunks;
 
     std::uint8_t* xbuf = nullptr;
-    std::int64_t mailbox_rank_stride = 0;
+    std::uint8_t* local_mailbox = nullptr;
+    std::int64_t mailbox_rank_stride_bytes = 0;
+    std::int64_t mailbox_slot_stride_bytes = 0;
     std::uint32_t base_chunk_granules = 0;
     std::uint32_t chunks_with_extra_granule = 0;
     std::uint32_t rank_shard_start_vector = 0;
     std::uint32_t rank_shard_vector_count = 0;
     std::uint32_t base_non_owned_vectors_per_group = 0;
     std::uint32_t groups_with_extra_non_owned_vector = 0;
+    std::uint32_t latent_vector_count = 0;
+    std::uint32_t xbuf_row_bytes = 0;
+    std::uint32_t xbuf_parity_bytes = 0;
+    std::uint32_t xbuf_vector_count = 0;
+    std::uint32_t xbuf_vectors_per_cta = 0;
+    std::uint32_t fc2_scale_columns = 0;
+    std::uint32_t fc2_sf_atom_bytes = 0;
+    std::uint32_t stage_padding_vectors = 0;
+    float inverse_latent_size = 0.f;
 
     constexpr TailRuntime() = default;
 
     __host__ constexpr TailRuntime(std::uint32_t hidden_size,
+                                   std::uint32_t latent_size,
                                    std::uint32_t tensor_parallel_rank,
                                    std::uint8_t* local_mailbox_base) {
         const int hidden_rows = static_cast<int>(hidden_size);
@@ -113,8 +125,11 @@ struct TailRuntime {
             hidden_rows / tail::kElementsPerVector - shard_vector_count;
 
         xbuf = local_mailbox_base + Geometry::slot_region_bytes(hidden_rows);
-        mailbox_rank_stride =
-            static_cast<std::int64_t>(Geometry::kMaxM) * hidden_rows;
+        local_mailbox = local_mailbox_base;
+        mailbox_rank_stride_bytes =
+            static_cast<std::int64_t>(Geometry::kMaxM) * hidden_rows * 2;
+        mailbox_slot_stride_bytes =
+            Geometry::kTpSize * mailbox_rank_stride_bytes;
         base_chunk_granules = static_cast<std::uint32_t>(total_hidden_granules /
                                                          ChunkLayout::kChunks);
         chunks_with_extra_granule = static_cast<std::uint32_t>(
@@ -127,6 +142,19 @@ struct TailRuntime {
             non_owned_vectors / Geometry::kGroupSize);
         groups_with_extra_non_owned_vector = static_cast<std::uint32_t>(
             non_owned_vectors % Geometry::kGroupSize);
+        latent_vector_count = latent_size / tail::kElementsPerVector;
+        xbuf_row_bytes = latent_size * 2u;
+        xbuf_parity_bytes = Geometry::kMaxM * xbuf_row_bytes;
+        xbuf_vector_count = Geometry::kMaxM * latent_vector_count;
+        xbuf_vectors_per_cta =
+            (xbuf_vector_count + Geometry::kNumCtas - 1u) / Geometry::kNumCtas;
+        fc2_scale_columns = latent_size / Geometry::kScaleBlock;
+        fc2_sf_atom_bytes = ((fc2_scale_columns + 3u) / 4u) * 512u;
+        stage_padding_vectors =
+            (static_cast<std::uint32_t>(Geometry::kStageLd) - latent_size) /
+            tail::kVectorBytes;
+        inverse_latent_size =
+            latent_size == 0u ? 0.f : 1.f / static_cast<float>(latent_size);
     }
 
     __device__ __forceinline__ std::uint32_t chunk_start_vector(
@@ -145,10 +173,9 @@ struct TailRuntime {
                ChunkLayout::kVecsPerGran;
     }
 
-    __device__ __forceinline__ int chunk_row_count(
+    __device__ __forceinline__ std::uint32_t chunk_row_count(
         std::uint32_t chunk_index) const {
-        return static_cast<int>(chunk_vector_count(chunk_index)) *
-               tail::kElementsPerVector;
+        return chunk_vector_count(chunk_index) * tail::kElementsPerVector;
     }
 
     __device__ __forceinline__ std::uint32_t non_owned_start_vector(
@@ -183,11 +210,15 @@ struct TailGeometryT {
     static constexpr std::uint32_t kWarps = WarpRole::kCalcWarpCount;
     static constexpr int kThreads =
         static_cast<int>(kWarps * WarpRole::kThreadsPerWarp);
-    static constexpr int L = static_cast<int>(Dims::kLatentSize);
+    static constexpr int kInputVectorsPerThread = 1;
+    static constexpr int kKTileCols =
+        kThreads * kInputVectorsPerThread * tail::kElementsPerVector;
 
     static constexpr std::uint32_t kNumCtas = (kMaxM / kTpg) * kGroupSize;
-    static constexpr std::int64_t kXbufRegionBytes =
-        static_cast<std::int64_t>(2) * kMaxM * L * 2;
+    __host__ __device__ static constexpr std::int64_t xbuf_region_bytes(
+        std::uint32_t latent_size) {
+        return static_cast<std::int64_t>(2) * kMaxM * latent_size * 2;
+    }
 
     __host__ __device__ static constexpr std::int64_t slot_region_bytes(int H) {
         return static_cast<std::int64_t>(2) * 2 * kTpSize * kMaxM * H * 2;
@@ -198,7 +229,6 @@ struct TailGeometryT {
 
     // Round-B Hidden/M decomposition (fixed tile height, runtime tile count).
     static constexpr int kStage = Config::kTailStage;
-    static constexpr int kTailFc2Ld = L;
     static constexpr int kWStagePad = Config::kTailWStagePad;
     static constexpr int kHiddenTileRows = Config::kTailHiddenTileRows;
     static constexpr int kMaxStageBufs = 2;
@@ -221,12 +251,8 @@ struct TailGeometryT {
     static constexpr int kXPad = Config::kTailXPad;
     static constexpr int kKGran =
         kKSplitCount * kSuperBlocksPerKChunk * kKSuperBlockSize;
-    static constexpr int Lg = (L + kKGran - 1) / kKGran * kKGran;
-    static constexpr int kXStride = Lg + kXPad;
-    static constexpr int kScaleCols = L / kScaleBlock;
-    static constexpr int kSfAtomGroups = (kScaleCols + 3) / 4 * 4;
-    static constexpr int kStageLd = Lg;
-    static constexpr bool kSfBulk = Lg == L;
+    static constexpr int kXStride = kKTileCols + kXPad;
+    static constexpr int kStageLd = kKTileCols;
 
     // Shared-memory layout (fixed buffers + runtime-sized sf/part/col).
     static constexpr int kMaxStageSmemBytes = Config::kTailMaxStageSmemBytes;
@@ -250,16 +276,17 @@ struct TailGeometryT {
         align_up(kSmemWarp + kWarps * 4, 16);
 
     __host__ __device__ static constexpr std::uint32_t sf_bytes(
-        int padded_rows) {
-        return kMxfp8 ? static_cast<std::uint32_t>(padded_rows) * (Lg / 32)
-                      : 0u;
+        std::uint32_t padded_rows) {
+        return kMxfp8
+                   ? static_cast<std::uint32_t>(padded_rows) * (kKTileCols / 32)
+                   : 0u;
     }
     __host__ __device__ static constexpr std::uint32_t part_offset(
-        int padded_rows) {
+        std::uint32_t padded_rows) {
         return kSmemSf + sf_bytes(padded_rows);
     }
     __host__ __device__ static constexpr std::uint32_t col_offset(
-        int padded_rows) {
+        std::uint32_t padded_rows) {
         return part_offset(padded_rows) +
                static_cast<std::uint32_t>(kKSplitCount * kTpg * padded_rows) *
                    4u;
@@ -274,9 +301,8 @@ struct TailGeometryT {
                         128u);
     }
 
-    static_assert(L % kScaleBlock == 0,
-                  "L must be a multiple of the fc2 scale block (block-wise "
-                  "FP8: 128, MXFP8: 32)");
+    static_assert(kKTileCols % kKGran == 0 && kKTileCols % kScaleBlock == 0,
+                  "the tail K tile must satisfy the MMA and scale alignment");
     static_assert(
         kMxfp8
             ? (kScaleBlock == 32 && kKSuperBlockSize % kScaleBlock == 0)
@@ -290,10 +316,11 @@ struct TailGeometryT {
 };
 
 template <typename Dims>
-constexpr std::int64_t tail_region_bytes(std::uint32_t hidden_size) {
+constexpr std::int64_t tail_region_bytes(std::uint32_t hidden_size,
+                                         std::uint32_t latent_size) {
     return TailGeometryT<Dims>::slot_region_bytes(
                static_cast<int>(hidden_size)) +
-           TailGeometryT<Dims>::kXbufRegionBytes;
+           TailGeometryT<Dims>::xbuf_region_bytes(latent_size);
 }
 
 }  // namespace halops::moe

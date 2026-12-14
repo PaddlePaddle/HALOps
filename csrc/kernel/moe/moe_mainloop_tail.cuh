@@ -34,37 +34,38 @@ struct TailPhase {
 
     template <class P>
     __device__ static void prefetch_weights(P const& params) {
-        constexpr std::uint32_t group_size = Geometry::kGroupSize;
-        constexpr std::uint32_t kLd = Geometry::kTailFc2Ld;
-        constexpr std::uint32_t kCols = Geometry::kScaleCols;
-        [[maybe_unused]] constexpr std::uint32_t kScale = Geometry::kScaleBlock;
-        if (blockIdx.x >= group_size) return;
+        if (blockIdx.x >= Geometry::kGroupSize) return;
         if (threadIdx.x != WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp)
             return;
+        constexpr std::uint32_t group_size = Geometry::kGroupSize;
+        const std::uint32_t latent_size = params.problem_size.latent_size;
+        const std::uint32_t scale_columns =
+            params.tail_runtime.fc2_scale_columns;
+        [[maybe_unused]] constexpr std::uint32_t kScale = Geometry::kScaleBlock;
         const std::uint32_t chunk = params.tail_rank * group_size + blockIdx.x;
-        const std::uint64_t row0 =
-            static_cast<std::uint64_t>(tail::kElementsPerVector) *
+        const std::uint32_t row0 =
+            static_cast<std::uint32_t>(tail::kElementsPerVector) *
             params.tail_runtime.chunk_start_vector(chunk);
-        const std::uint32_t rows = static_cast<std::uint32_t>(
-            params.tail_runtime.chunk_row_count(chunk));
+        const std::uint32_t rows = params.tail_runtime.chunk_row_count(chunk);
         if (rows == 0u) return;
-        const std::uint32_t bytes = rows * kLd;
+        const std::uint32_t bytes = rows * latent_size;
         const std::uint8_t* w =
             reinterpret_cast<const std::uint8_t*>(params.tail_fc2_w8) +
-            row0 * kLd;
+            static_cast<std::uint64_t>(row0) * latent_size;
         prefetch_l2_bulk(w, bytes);
         const std::uint8_t* sf_begin;
         std::uint64_t sf_bytes;
         if constexpr (Geometry::kMxfp8) {
-            sf_begin = params.tail_fc2_scale + row0 * kCols;
-            sf_bytes = static_cast<std::uint64_t>(rows) * kCols;
+            sf_begin = params.tail_fc2_scale +
+                       static_cast<std::uint64_t>(row0) * scale_columns;
+            sf_bytes = static_cast<std::uint64_t>(rows) * scale_columns;
             prefetch_l2_bulk(sf_begin, static_cast<std::uint32_t>(sf_bytes));
         } else {
             const std::uint64_t first = row0 / kScale;
             const std::uint64_t last = (row0 + rows - 1) / kScale;
             sf_begin = reinterpret_cast<const std::uint8_t*>(
-                params.tail_fc2_scale + first * kCols);
-            sf_bytes = (last - first + 1) * kCols * sizeof(float);
+                params.tail_fc2_scale + first * scale_columns);
+            sf_bytes = (last - first + 1) * scale_columns * sizeof(float);
 #pragma unroll 1
             for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
                 prefetch_l2_line(sf_begin + off);
@@ -90,12 +91,11 @@ struct TailPhase {
         }
         if ((lane & kVectorLaneMask) == 0u) {
             const uint4 u = make_uint4(w[0], w[1], w[2], w[3]);
-            ::halops::moe::tail::push_only<Geometry::kTpSize, Dims::kLatentSize,
-                                           Geometry::kMaxM>(
+            ::halops::moe::tail::push_only<Geometry::kTpSize, Geometry::kMaxM>(
                 params,
-                *reinterpret_cast<const ::halops::moe::tail::Vec16*>(&u),
-                /*round=*/0, static_cast<int>(tail_parity & 1u),
-                static_cast<int>(tok), Dims::kLatentSize,
+                *reinterpret_cast<const ::halops::moe::tail::Vec16*>(&u), 0,
+                static_cast<int>(tail_parity & 1u), static_cast<int>(tok),
+                params.problem_size.latent_size,
                 col / tail::kElementsPerVector);
         }
     }
@@ -117,11 +117,9 @@ struct TailPhase {
                                                             shared_ctas);
             }
             WarpRole::sync_calc_threads();
-            __threadfence();
         }
-
-        ::halops::moe::tail::eb5_tail_group_body<
-            Geometry::kTpSize, Dims::kLatentSize, Geometry::kMaxM, Geometry>(
+        ::halops::moe::tail::eb5_tail_group_body<Geometry::kTpSize,
+                                                 Geometry::kMaxM, Geometry>(
             params, workspace->shared_down_out.data, blockIdx.x, threadIdx.x,
             reinterpret_cast<std::uint8_t*>(&smem->routed_experts),
             smem->tail_parity);

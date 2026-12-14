@@ -130,7 +130,7 @@ struct CollectiveMainloopMoE {
         const typename TailGeometry::ElementScale* tail_fc2_scale;
         const DataType::ElementA* tail_norm_weight;
         std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
-        std::uint8_t* tail_mc_base;
+        std::uint8_t* tail_publish_base;
         std::uint32_t* tail_epochs;
         DataType::ElementOut* tail_out;
         Workspace workspace;
@@ -184,7 +184,6 @@ struct CollectiveMainloopMoE {
         for (int r = 0; r < TailGeometryT<Dims>::kTpSize; ++r) {
             params.tail_uc_base[r] = args.tail_uc_base[r];
         }
-        params.tail_mc_base = args.tail_mc_base;
         params.tail_epochs = args.tail_epochs;
         params.top_k = args.top_k;
         params.scoring_func = args.scoring_func;
@@ -199,9 +198,13 @@ struct CollectiveMainloopMoE {
         params.runtime = args.runtime;
         params.tail_shared_ctas = args.runtime.num_shared_ctas;
         params.tail_rank = args.tail_rank;
-        params.tail_runtime =
-            TailRuntimeParams(problem.hidden_size, args.tail_rank,
-                              args.tail_uc_base[args.tail_rank]);
+        params.tail_runtime = TailRuntimeParams(
+            problem.hidden_size, problem.latent_size, args.tail_rank,
+            args.tail_uc_base[args.tail_rank]);
+        params.tail_publish_base =
+            args.tail_mc_base +
+            static_cast<std::int64_t>(args.tail_rank) *
+                params.tail_runtime.mailbox_rank_stride_bytes;
 
         const std::uint64_t expert_width = problem.input_size();
 
@@ -699,21 +702,29 @@ struct CollectiveMainloopMoE {
     }
 
     // Wait for completed m-blocks and combine their partial outputs.
+    template <typename MTilesPerTask>
     __device__ __forceinline__ void combine(Params const& params,
                                             SharedStorage* __restrict__ smem,
                                             CtaGroup const& cta_group,
-                                            std::uint32_t m_tiles_per_task) {
+                                            MTilesPerTask m_tiles_per_task) {
         Workspace const* __restrict__ workspace = &params.workspace;
         const std::uint32_t batch_size = params.problem_size.num_tokens;
         // Groups partition the cells of m-block cta_idx_in_group.
-        if (!cta_group.in_whole_group()) return;
+        constexpr std::uint32_t calc_threads =
+            WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp;
+        constexpr std::uint32_t combine_threads =
+            Traits::kThreads - calc_threads;
+        static_assert(combine_threads > 0 &&
+                      combine_threads % WarpRole::kThreadsPerWarp == 0);
+        if (!cta_group.in_whole_group() || threadIdx.x < calc_threads) return;
         const std::uint32_t m_block = cta_group.cta_idx_in_group;
         constexpr auto tile_m = Traits::RoutedDownGemm::kTileShapeM;
         const auto cols_per_cta = tile_m * m_tiles_per_task;
         const std::uint32_t base_col = m_block * cols_per_cta;
         const std::uint32_t first_cell =
-            cta_group.group_idx * blockDim.x + threadIdx.x;
-        const std::uint32_t cell_stride = cta_group.num_groups * blockDim.x;
+            cta_group.group_idx * combine_threads + threadIdx.x - calc_threads;
+        const std::uint32_t cell_stride =
+            cta_group.num_groups * combine_threads;
         const std::uint32_t num_cells = batch_size * cols_per_cta;
         const std::uint32_t top_k = params.top_k;
 
@@ -750,10 +761,15 @@ struct CollectiveMainloopMoE {
         Workspace const* __restrict__ workspace, std::uint32_t tok,
         std::uint32_t col, std::uint32_t top_k) {
         DataType::ElementOut slot_v[Dims::kMaxTopk];
+        const std::uint32_t row_stride = workspace->routed_down_out.shape[1];
+        const DataType::ElementOut* slot_pointer =
+            workspace->routed_down_out.data +
+            static_cast<std::uint64_t>(tok * Dims::kMaxTopk) * row_stride + col;
 #pragma unroll
-        for (std::uint32_t k = 0; k < Dims::kMaxTopk; ++k) {
-            slot_v[k] =
-                workspace->routed_down_out(tok * Dims::kMaxTopk + k, col);
+        for (std::uint32_t slot_idx = 0; slot_idx < Dims::kMaxTopk;
+             ++slot_idx) {
+            slot_v[slot_idx] = *slot_pointer;
+            slot_pointer += row_stride;
         }
         float v = 0.f;
 #pragma unroll
