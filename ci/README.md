@@ -107,7 +107,7 @@ an independent pytest test case:
 
 The baseline data stored in `baselines/` was collected under the following environment:
 
-- **GPU**: NVIDIA B200
+- **GPU**: SM100 (`sm_100f`)
 - **CUDA**: 13.0
 - **OS**: Ubuntu 24.04
 - **Python**: 3.12

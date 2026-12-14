@@ -39,7 +39,7 @@ def batch_gemm(
     gate: Optional[torch.Tensor] = None,
     use_pdl: bool = True,
 ) -> None:
-    """Batch GEMM on Blackwell SM100 tensor cores.
+    """Batch GEMM on SM100 tensor cores.
 
     Computes ``output[:, b * N:(b + 1) * N] = input[b] @ weight[b]^T`` for
     each batch item.

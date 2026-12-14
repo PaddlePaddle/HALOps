@@ -42,12 +42,9 @@ struct PairMlaSmemT {
     alignas(T::kChunk) float xchg[T::kWarpGroup][T::kHalf];
     alignas(T::kChunk) float qfreq[T::kQRopeDims];  // kQnr: the unit's RoPE
     float rs[2][T::kHeads];  // kQnr: scale_log2 / rms per head and unit parity
-    alignas(T::kChunk) uint8_t sf[T::kKvStages][T::kTile][T::kSfBytes];
     // bit j of word w: key 32w + j is valid for this CTA's token / has a row
     uint32_t valid[T::kIdxStages][T::kIndexWarps];
     uint32_t any[T::kIdxStages][T::kIndexWarps];
-    int bf[T::kIdxStages];  // the tile was gathered from the bf16 c128 copy
-    int idx_raw[T::kIndexWarps][T::kIndexDepth][T::kWarp][2];
     float red[T::kWarpGroup];
     float2 ml[2][T::kWarpGroup];  // per unit parity: row max, partial row sum
     int start[3];                 // first pair, its first tile, tile count
@@ -69,13 +66,11 @@ struct PairMlaSmemT {
     uint32_t tmem_base;
 };
 
-// kQst: Q buffers for short pairs; kFp8: no bf16 c128 copy; kQnr: fused
-// q_norm_rope.
-template <bool kQstV, bool kFp8V, bool kQnrV, class Dims = ModelDims>
+// kQst: Q buffers for short pairs; kQnr: fused q_norm_rope.
+template <bool kQstV, bool kQnrV, class Dims = ModelDims>
 struct Cfg : PairMlaTraits<Dims> {
     using Traits = PairMlaTraits<Dims>;
     static constexpr bool kQst = kQstV;
-    static constexpr bool kFp8 = kFp8V;
     static constexpr bool kQnr = kQnrV;
     using Smem = PairMlaSmemT<Traits, kQstV>;
     static constexpr int kSmemBytes = sizeof(Smem) + Traits::kAtomBytes;
@@ -83,8 +78,7 @@ struct Cfg : PairMlaTraits<Dims> {
 };
 
 struct PairMlaMaps {
-    CUtensorMap raw[2][2];  // [cta][seg] 16-bit view of the rows, raw_pitch box
-    CUtensorMap bf16;       // bf16 c128 copy, boxes of 64 dims x 32 rows
+    CUtensorMap bf16;  // the bf16 workspace rows
     CUtensorMap q;    // q rows (token x head), 64-dim swizzled boxes of 64 rows
     CUtensorMap out;  // out rows, boxes as for q
 };
@@ -95,19 +89,11 @@ struct MergeJob {
     int a, has_b, w0, wn;
 };
 
+// The attention ABI: only the validated bf16 workspace rows are read.
 struct PairMlaParams {
-    const int* idx[2];  // [0] c128, [1] SWA: [T, ld] pool token indices
-    const int* len[2];
-    int ld[2];
-    const uint8_t* pool[2];
-    int64_t pool_stride[2];
-    int page_shift[2];  // log2 of the tokens per page
-    int page_rows[2];   // TMA rows (576 B) per page
-    int64_t pool_tokens[2];
-    // Pre-dequant: c128_base[t] is token t's first row in c128_bf, or -1.
-    int c128_rows;  // rows per request: ld[0] rounded up to a tile
-    __nv_bfloat16* c128_bf;
-    int* c128_base;  // [T]
+    // [T] per token: its first workspace row of the segment.
+    const int* row0[2];  // [0] c128, [1] SWA (oldest first)
+    const int* len[2];   // [T] its key count
     const __nv_bfloat16* q;
     const float* sink;
     __nv_bfloat16* out;
@@ -135,6 +121,28 @@ struct PairMlaParams {
     int pos64;
     const float* q_freqs;  // [max_pos, 64] fp32, (re, im) interleaved
     float q_eps;
+};
+
+// Native predq: both quantized KV pools (FP8/FP4) and the workspace it fills.
+struct PredqParams {
+    const int* idx[2];  // [0] c128, [1] SWA: [T, ld] token indices
+    const int* len[2];
+    int ld[2];
+    const uint8_t* pool[2];
+    int64_t pool_stride[2];
+    int page_shift[2];  // log2 of the tokens per page
+    int64_t pool_tokens[2];
+    // c128_base[t] is token t's first row in c128_bf.
+    int c128_rows;  // rows per request: ld[0] rounded up to a tile
+    __nv_bfloat16* c128_bf;
+    int* c128_base;  // [T]
+    int swa_rows;    // T * shift + R * (SWA width - shift), not T * SWA width
+    __nv_bfloat16* swa_bf;
+    int* swa_base;  // [T] oldest-first starts in the unified workspace
+    int tokens;
+    const int* cu_seqlens;
+    int n_req;
+    int swa_shift;
 };
 
 }  // namespace halops::mla::prefill_pair

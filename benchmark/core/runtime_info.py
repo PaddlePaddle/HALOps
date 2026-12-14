@@ -120,7 +120,7 @@ def get_driver_version() -> str:
 
 def get_gpu_name() -> str:
     """Return the current GPU name for benchmark reporting."""
-    # Prefer GPU name from nvidia-smi (internal SKUs may differ from torch's name).
+    # Prefer GPU name from nvidia-smi over torch's device name.
     try:
         gpu_name = (
             subprocess.check_output(

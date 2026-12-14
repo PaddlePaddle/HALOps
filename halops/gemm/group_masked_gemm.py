@@ -36,7 +36,7 @@ def group_masked_gemm(
     sm_count: int = -1,
     mode: str = "w8a8-mxfp8",
 ) -> None:
-    """Grouped masked GEMM for MoE on Blackwell with per-expert token masking.
+    """Grouped masked GEMM for MoE on SM100 with per-expert token masking.
 
     Tokens are pre-arranged in a padded ``[num_experts * max_m_per_expert, K]``
     layout. ``masked_m`` specifies how many rows are valid per expert, enabling
