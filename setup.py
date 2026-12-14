@@ -105,6 +105,7 @@ setup(
                 "csrc/kernel/mhc/megallmhc.cu",
                 "csrc/kernel/mhc/fused_all_reduce_mhc.cu",
                 "csrc/kernel/mhc/mhc_post_hc_mean.cu",
+                "csrc/kernel/mhc/fused_hc_head.cu",
                 "csrc/common/cpp_extensions.cc",
             ],
             include_dirs=include_dirs,

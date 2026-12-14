@@ -289,6 +289,13 @@ torch::Tensor MhcPostHcMean(const torch::Tensor& x,
                             const torch::Tensor& post,
                             const torch::Tensor& comb, const bool use_pdl);
 
+std::vector<torch::Tensor> FusedHcHead(const torch::Tensor& x,
+                                       const torch::Tensor& hc_fn,
+                                       const torch::Tensor& hc_scale,
+                                       const torch::Tensor& hc_base,
+                                       double norm_eps, double hc_eps,
+                                       bool return_mean, bool use_pdl);
+
 }  // namespace halops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -385,4 +392,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fused_all_reduce_mhc", &halops::FusedAllReduceMhc);
     m.def("mhc_sinkhorn", &halops::MhcSinkhorn);
     m.def("mhc_post_hc_mean", &halops::MhcPostHcMean);
+    m.def("fused_hc_head", &halops::FusedHcHead, py::arg("x"), py::arg("hc_fn"),
+          py::arg("hc_scale"), py::arg("hc_base"), py::arg("norm_eps") = 1e-6,
+          py::arg("hc_eps") = 1e-6, py::arg("return_mean") = false,
+          py::arg("use_pdl") = true);
 }
