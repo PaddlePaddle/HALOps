@@ -33,6 +33,8 @@ def vha_postmix_quant(
     use_pdl: bool = True,
     output_quant: Optional[torch.Tensor] = None,
     output_sf: Optional[torch.Tensor] = None,
+    pad_group_rows: bool = False,
+    clear_flags: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Inverse RoPE + VHA cross-head postmix + W8A8-MXFP8 quantization.
 
@@ -61,6 +63,11 @@ def vha_postmix_quant(
         use_pdl: Enable Programmatic Dependent Launch (on by default).
         output_quant: Optional pre-allocated contiguous float8_e4m3fn output.
         output_sf: Optional pre-allocated contiguous scale buffer.
+        pad_group_rows: If ``True`` (requires ``group_major=True``), pad each
+            group's row stride to ``AlignSfM(T)`` and zero trailing scale rows
+            per group.
+        clear_flags: Optional contiguous int32 CUDA tensor cleared to zero on
+            device after ``pdl_wait()`` and before ``pdl_trigger()``.
 
     Returns:
         ``(output_quant, output_sf)``: float8_e4m3fn codes and
@@ -88,4 +95,6 @@ def vha_postmix_quant(
         use_pdl,
         output_quant,
         output_sf,
+        pad_group_rows,
+        clear_flags,
     )

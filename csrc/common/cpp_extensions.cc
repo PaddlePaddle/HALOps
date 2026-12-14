@@ -135,7 +135,8 @@ std::vector<torch::Tensor> VhaPostmixQuant(
     const torch::Tensor& freqs, const torch::Tensor& positions,
     const int64_t groups, const bool group_major, const bool use_pdl,
     const std::optional<torch::Tensor>& output_quant,
-    const std::optional<torch::Tensor>& output_sf);
+    const std::optional<torch::Tensor>& output_sf, const bool pad_group_rows,
+    const std::optional<torch::Tensor>& clear_flags);
 
 std::vector<torch::Tensor> MegaLlMhc(
     const torch::Tensor& x, const torch::Tensor& residual,
@@ -232,6 +233,14 @@ void MlaOutputProj(const torch::Tensor& wo_a_weight,
                    const torch::Tensor& wo_b_weight,
                    const torch::Tensor& wo_b_sf, torch::Tensor& out,
                    const torch::Tensor& workspace);
+
+torch::Tensor GatedOutputProj(
+    const torch::Tensor& xq, const torch::Tensor& xsf,
+    const torch::Tensor& wo_a_weight, const torch::Tensor& wo_a_sf,
+    const torch::Tensor& gate, const torch::Tensor& wo_b_weight,
+    const torch::Tensor& wo_b_sf, torch::Tensor& out,
+    const torch::Tensor& olora_fp8, const torch::Tensor& olora_sf,
+    const torch::Tensor& flags, const bool use_pdl, const bool clear_flags);
 
 void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& expert_up_weights,
@@ -341,11 +350,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mla_attention", &halops::MlaAttention);
     m.def("combine_with_rope_quant", &halops::CombineWithRopeQuant);
     m.def("mla_output_proj", &halops::MlaOutputProj);
+    m.def("gated_output_proj", &halops::GatedOutputProj, py::arg("xq"),
+          py::arg("xsf"), py::arg("wo_a_weight"), py::arg("wo_a_sf"),
+          py::arg("gate"), py::arg("wo_b_weight"), py::arg("wo_b_sf"),
+          py::arg("out"), py::arg("olora_fp8"), py::arg("olora_sf"),
+          py::arg("flags"), py::arg("use_pdl") = true,
+          py::arg("clear_flags") = false);
     m.def("vha_postmix_quant", &halops::VhaPostmixQuant, py::arg("o"),
           py::arg("mix"), py::arg("freqs"), py::arg("positions"),
           py::arg("groups"), py::arg("group_major") = true,
           py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
-          py::arg("output_sf") = py::none());
+          py::arg("output_sf") = py::none(), py::arg("pad_group_rows") = false,
+          py::arg("clear_flags") = py::none());
     m.def("prefill_pair_mla", &halops::PrefillPairMla, py::arg("q"),
           py::arg("swa_k_cache"), py::arg("swa_indices"),
           py::arg("swa_lengths"), py::arg("c128_k_cache"),

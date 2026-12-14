@@ -14,13 +14,53 @@
 # limitations under the License.
 """
 
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 
 import halops.halops_kernel as halops_kernel
+from halops.mla.vha_postmix_quant import vha_postmix_quant
 
-__all__ = ["mla_output_proj"]
+__all__ = [
+    "mla_output_proj",
+    "gated_output_proj",
+    "vha_gated_output_proj",
+]
+
+_GATED_OUTPUT_PROJ_MAX_TOKENS = 512
+_GATED_OUTPUT_PROJ_FLAGS = 64
+_GATED_OUTPUT_PROJ_WORKSPACE_CACHE: Dict[
+    Tuple[torch.device, int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _get_gated_output_proj_workspace(
+    device: torch.device, olora: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (device, stream_id, olora)
+    cached = _GATED_OUTPUT_PROJ_WORKSPACE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    olora_fp8 = torch.empty(
+        (_GATED_OUTPUT_PROJ_MAX_TOKENS, olora),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    olora_sf = torch.empty(
+        (_GATED_OUTPUT_PROJ_MAX_TOKENS, olora // 32),
+        dtype=torch.uint8,
+        device=device,
+    )
+    flags = torch.zeros(
+        (_GATED_OUTPUT_PROJ_FLAGS,),
+        dtype=torch.int32,
+        device=device,
+    )
+    ws = (olora_fp8, olora_sf, flags)
+    if not torch.cuda.is_current_stream_capturing():
+        _GATED_OUTPUT_PROJ_WORKSPACE_CACHE[key] = ws
+    return ws
 
 
 def mla_output_proj(
@@ -90,4 +130,143 @@ def mla_output_proj(
         wo_b_sf,
         out,
         workspace,
+    )
+
+
+def gated_output_proj(
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    wo_a_weight: torch.Tensor,
+    wo_a_sf: torch.Tensor,
+    gate: torch.Tensor,
+    wo_b_weight: torch.Tensor,
+    wo_b_sf: torch.Tensor,
+    out: torch.Tensor,
+    olora_fp8: torch.Tensor,
+    olora_sf: torch.Tensor,
+    flags: torch.Tensor,
+    use_pdl: bool = True,
+    clear_flags: bool = False,
+) -> torch.Tensor:
+    """Zero-Split-K persistent MXFP8 ``wo_a + sigmoid-gate quant + wo_b``.
+
+    Computes ``out = wo_b(quant(wo_a(xq) * sigmoid(gate)))`` bit-identically to
+    ``batch_gemm(..., epilogue=EpilogueOp.SigmoidGateMulQuant) -> dense_gemm(...)``
+    for ``1 <= T <= 512`` on devices with compute capability ``>= 10.0``.
+    Writes ``out`` in place and returns it.
+
+    Args:
+        xq: Contiguous 16-byte-aligned float8_e4m3fn ``[G, AlignSfM(T), D]``.
+        xsf: Contiguous 16-byte-aligned uint8 scale factors for ``xq``.
+        wo_a_weight: Contiguous 16-byte-aligned float8_e4m3fn ``[G, R, D]``.
+        wo_a_sf: Contiguous 16-byte-aligned uint8 scale factors for ``wo_a_weight``.
+        gate: Row-contiguous 32-byte-aligned bfloat16 ``[T, G * R]`` gate logits.
+        wo_b_weight: Contiguous 16-byte-aligned float8_e4m3fn ``[H, G * R]``.
+        wo_b_sf: Contiguous 16-byte-aligned uint8 scale factors for ``wo_b_weight``.
+        out: Contiguous 16-byte-aligned bfloat16 ``[T, H]`` output written in place.
+        olora_fp8: Contiguous 16-byte-aligned float8_e4m3fn workspace with at
+            least ``AlignSfM(T) * G * R`` elements.
+        olora_sf: Contiguous 16-byte-aligned uint8 workspace with at least
+            ``AlignSfM(T) * (G * R // 32)`` elements.
+        flags: Contiguous int32 barrier workspace with at least 64 elements.
+        use_pdl: Enable Programmatic Dependent Launch (on by default).
+        clear_flags: If ``True``, asynchronously zero ``flags`` before launch.
+
+    Returns:
+        The ``out`` tensor written in place.
+    """
+    return halops_kernel.gated_output_proj(
+        xq,
+        xsf,
+        wo_a_weight,
+        wo_a_sf,
+        gate,
+        wo_b_weight,
+        wo_b_sf,
+        out,
+        olora_fp8,
+        olora_sf,
+        flags,
+        use_pdl,
+        clear_flags,
+    )
+
+
+def vha_gated_output_proj(
+    o: torch.Tensor,
+    mix: torch.Tensor,
+    freqs: torch.Tensor,
+    positions: torch.Tensor,
+    wo_a_weight: torch.Tensor,
+    wo_a_sf: torch.Tensor,
+    gate: torch.Tensor,
+    wo_b_weight: torch.Tensor,
+    wo_b_sf: torch.Tensor,
+    out: torch.Tensor,
+    olora_fp8: Optional[torch.Tensor] = None,
+    olora_sf: Optional[torch.Tensor] = None,
+    flags: Optional[torch.Tensor] = None,
+    groups: int = 8,
+    use_pdl: bool = True,
+) -> torch.Tensor:
+    """Two-kernel PDL HCA output projection chain.
+
+    Runs ``vha_postmix_quant(..., pad_group_rows=True, clear_flags=flags)``
+    followed by ``gated_output_proj(..., clear_flags=False)``, writing ``out``
+    in place and returning it.
+
+    Args:
+        o: Contiguous CUDA bfloat16 attention output ``[T, 64, 512]``.
+        mix: Contiguous CUDA bfloat16 ``[64, 64]`` head-mixing matrix.
+        freqs: Contiguous CUDA float32 ``[max_pos, 64]`` RoPE ``(cos, sin)`` table.
+        positions: CUDA int32 or int64 ``[T]`` token positions.
+        wo_a_weight: Contiguous 16-byte-aligned float8_e4m3fn ``[G, R, D]``.
+        wo_a_sf: Contiguous 16-byte-aligned uint8 scale factors for ``wo_a_weight``.
+        gate: Row-contiguous 32-byte-aligned bfloat16 ``[T, G * R]`` gate logits.
+        wo_b_weight: Contiguous 16-byte-aligned float8_e4m3fn ``[H, G * R]``.
+        wo_b_sf: Contiguous 16-byte-aligned uint8 scale factors for ``wo_b_weight``.
+        out: Contiguous 16-byte-aligned bfloat16 ``[T, H]`` output written in place.
+        olora_fp8: Optional pre-allocated float8_e4m3fn workspace.
+        olora_sf: Optional pre-allocated uint8 scale workspace.
+        flags: Optional pre-allocated int32 barrier workspace.
+        groups: Number of head groups dividing 64 (default 8).
+        use_pdl: Enable Programmatic Dependent Launch (on by default).
+
+    Returns:
+        The ``out`` tensor written in place.
+    """
+    if olora_fp8 is None or olora_sf is None or flags is None:
+        olora = int(wo_a_weight.shape[0]) * int(wo_a_weight.shape[1])
+        ws_fp8, ws_sf, ws_flags = _get_gated_output_proj_workspace(o.device, olora)
+        if olora_fp8 is None:
+            olora_fp8 = ws_fp8
+        if olora_sf is None:
+            olora_sf = ws_sf
+        if flags is None:
+            flags = ws_flags
+    xq, xsf = vha_postmix_quant(
+        o,
+        mix,
+        freqs,
+        positions,
+        groups=groups,
+        group_major=True,
+        use_pdl=use_pdl,
+        pad_group_rows=True,
+        clear_flags=flags,
+    )
+    return gated_output_proj(
+        xq,
+        xsf,
+        wo_a_weight,
+        wo_a_sf,
+        gate,
+        wo_b_weight,
+        wo_b_sf,
+        out,
+        olora_fp8,
+        olora_sf,
+        flags,
+        use_pdl=use_pdl,
+        clear_flags=False,
     )
