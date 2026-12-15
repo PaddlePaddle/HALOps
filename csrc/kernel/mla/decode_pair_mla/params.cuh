@@ -89,7 +89,7 @@ struct Unit {
 };
 
 struct UnitCursor {
-    int pair, off, left, wpair0, first_pair, cap;
+    int pair, off, left, wpair0, first_pair, cap, overhead;
 };
 
 }  // namespace halops::mla::detail

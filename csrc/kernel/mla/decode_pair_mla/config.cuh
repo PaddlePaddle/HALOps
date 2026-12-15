@@ -83,6 +83,7 @@ struct HcaSchedModel {
     static constexpr int kEffMulHca = 2;
     static constexpr int kEffMulDsa = 8;
     static constexpr int kSpreadMinGain = 6;
+    static constexpr int kPairOverhead = 6;
 
     static constexpr int kCuBase = 1005;
     static constexpr int kCuTile = 114;

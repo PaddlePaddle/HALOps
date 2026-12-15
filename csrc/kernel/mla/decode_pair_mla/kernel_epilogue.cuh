@@ -343,9 +343,16 @@ CUTE_DEVICE void store_o(const HcaParams& p, const HcaMaps& maps,
     const int b = unit % 2;
     const int total = sm.total;
     const int sched = sm.sched;
-    const int first = cluster_of(sched, total, u.w0);
+    const int first =
+        cluster_of(sched, total, u.w0 + ceil_div_f(u.wn, u.g.n_tiles) - 1);
     const int last = cluster_of(sched, total, u.w0 + u.wn - 1);
-    const bool dense = total >= sched;
+    bool dense = total >= sched && u.wn <= u.g.n_tiles;
+    int n_parts = last - first + 1;
+    if (u.split && !dense) {
+        n_parts = 0;
+        for_parts(sched, u, first, total, [&](int) { ++n_parts; });
+        dense = n_parts == last - first + 1;
+    }
     const auto part_cluster = [&](int j) {
         if (dense) return first + j;
         int c_j = first;
@@ -355,11 +362,6 @@ CUTE_DEVICE void store_o(const HcaParams& p, const HcaMaps& maps,
         });
         return c_j;
     };
-    int n_parts = last - first + 1;
-    if (u.split && !dense) {
-        n_parts = 0;
-        for_parts(sched, u, first, total, [&](int) { ++n_parts; });
-    }
     const int others = n_parts - 1;
     if (u.split && first == cluster && t < C::kPartBoxes && !sm.comb) {
         for (int k = 1; k <= others; ++k) {
@@ -399,7 +401,7 @@ CUTE_DEVICE void store_o(const HcaParams& p, const HcaMaps& maps,
     }
     // Select from geometry shared by both participants, never from final_unit:
     // the follower can have more work after publishing its leading split.
-    const bool raw_pair = !sm.comb && dense && n_parts == 2;
+    const bool raw_pair = !sm.comb && n_parts == 2;
     if (first != cluster || sm.comb) {
         const int sid = sm.comb ? cluster * 2 + (first == cluster) : cluster;
         if (raw_pair) {
@@ -436,8 +438,8 @@ CUTE_DEVICE void store_o(const HcaParams& p, const HcaMaps& maps,
         half * C::kHalfDims;
     const uint32_t cols = lane_base + C::kTmemO;
     if (raw_pair) {
-        merge_raw_pair<C>(p, sm, first + 1, cta, t, cols, m, sum, sink_log2,
-                          out);
+        merge_raw_pair<C>(p, sm, part_cluster(1), cta, t, cols, m, sum,
+                          sink_log2, out);
         return;
     }
     const float own_lse = partial_lse(m, sum);
