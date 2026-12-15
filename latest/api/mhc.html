@@ -275,10 +275,13 @@
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.mhc_sinkhorn" title="halops.mhc_sinkhorn"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mhc_sinkhorn</span></code></a></p></td>
 <td><p>Sinkhorn normalization of the comb logits of <code class="docutils literal notranslate"><span class="pre">fused_all_reduce_mhc</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.megallmhc" title="halops.megallmhc"><code class="xref py py-obj docutils literal notranslate"><span class="pre">megallmhc</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.fused_hc_head" title="halops.fused_hc_head"><code class="xref py py-obj docutils literal notranslate"><span class="pre">fused_hc_head</span></code></a></p></td>
+<td><p>Fused mHC head contraction with optional 4-stream mean for <code class="docutils literal notranslate"><span class="pre">hc=4,</span> <span class="pre">hidden=4096</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.megallmhc" title="halops.megallmhc"><code class="xref py py-obj docutils literal notranslate"><span class="pre">megallmhc</span></code></a></p></td>
 <td><p>Fused mHC post + pre + RMSNorm + W8A8-MXFP8 quantization for decode.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.mhc_post_hc_mean" title="halops.mhc_post_hc_mean"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mhc_post_hc_mean</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.mhc_post_hc_mean" title="halops.mhc_post_hc_mean"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mhc_post_hc_mean</span></code></a></p></td>
 <td><p>mHC post mixing after the last layer, averaged over the <code class="docutils literal notranslate"><span class="pre">hc</span></code> streams.</p></td>
 </tr>
 </tbody>
@@ -452,6 +455,55 @@ returned without it, and prefetches <code class="docutils literal notranslate"><
 <span class="n">comb</span> <span class="o">=</span> <span class="n">mhc_sinkhorn</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="mf">1e-6</span><span class="p">,</span> <span class="mi">20</span><span class="p">)</span>
 </pre></div>
 </div>
+</dd></dl>
+
+</section>
+<section class="api-entry" id="fused-hc-head">
+<h2>fused_hc_head<a class="headerlink" href="#fused-hc-head" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.fused_hc_head">
+<span class="sig-name descname"><span class="pre">fused_hc_head</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">hc_fn</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">hc_scale</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">hc_base</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">norm_eps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-06</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">hc_eps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-06</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">return_mean</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.fused_hc_head" title="Link to this definition">¶</a></dt>
+<dd><p>Fused mHC head contraction with optional 4-stream mean for <code class="docutils literal notranslate"><span class="pre">hc=4,</span> <span class="pre">hidden=4096</span></code>.</p>
+<p>Reads <code class="docutils literal notranslate"><span class="pre">x</span></code> once into registers without modifying it, accumulates <code class="docutils literal notranslate"><span class="pre">sumsq</span></code>
+and <code class="docutils literal notranslate"><span class="pre">hc_fn</span> <span class="pre">&#64;</span> <span class="pre">x.flatten(1)</span></code> in pure FP32, computes
+<code class="docutils literal notranslate"><span class="pre">pre</span> <span class="pre">=</span> <span class="pre">sigmoid(mix</span> <span class="pre">*</span> <span class="pre">rsqrt(sumsq</span> <span class="pre">/</span> <span class="pre">16384</span> <span class="pre">+</span> <span class="pre">norm_eps)</span> <span class="pre">*</span> <span class="pre">hc_scale</span> <span class="pre">+</span> <span class="pre">hc_base)</span> <span class="pre">+</span> <span class="pre">hc_eps</span></code>,
+and contracts <code class="docutils literal notranslate"><span class="pre">y[d]</span> <span class="pre">=</span> <span class="pre">bf16(((pre[0]*x0</span> <span class="pre">+</span> <span class="pre">pre[1]*x1)</span> <span class="pre">+</span> <span class="pre">pre[2]*x2)</span> <span class="pre">+</span> <span class="pre">pre[3]*x3)</span></code>.
+When <code class="docutils literal notranslate"><span class="pre">return_mean=True</span></code>, also outputs
+<code class="docutils literal notranslate"><span class="pre">aux_mean[d]</span> <span class="pre">=</span> <span class="pre">bf16((((x0</span> <span class="pre">+</span> <span class="pre">x1)</span> <span class="pre">+</span> <span class="pre">x2)</span> <span class="pre">+</span> <span class="pre">x3)</span> <span class="pre">*</span> <span class="pre">0.25)</span></code> in the same pass.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>torch.Tensor</em>) – Contiguous CUDA bfloat16 tensor of shape <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">4,</span> <span class="pre">4096]</span></code> (read-only).</p></li>
+<li><p><strong>hc_fn</strong> (<em>torch.Tensor</em>) – Contiguous CUDA float32 tensor of shape <code class="docutils literal notranslate"><span class="pre">[4,</span> <span class="pre">16384]</span></code>.</p></li>
+<li><p><strong>hc_scale</strong> (<em>torch.Tensor</em>) – Contiguous CUDA float32 tensor with 1 element.</p></li>
+<li><p><strong>hc_base</strong> (<em>torch.Tensor</em>) – Contiguous CUDA float32 tensor of shape <code class="docutils literal notranslate"><span class="pre">[4]</span></code>.</p></li>
+<li><p><strong>norm_eps</strong> (<em>float</em>) – Non-negative finite epsilon for the input RMS denominator.</p></li>
+<li><p><strong>hc_eps</strong> (<em>float</em>) – Finite additive epsilon applied after sigmoid.</p></li>
+<li><p><strong>return_mean</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, return <code class="docutils literal notranslate"><span class="pre">(y,</span> <span class="pre">aux_mean)</span></code>; otherwise return <code class="docutils literal notranslate"><span class="pre">y</span></code>.</p></li>
+<li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">y</span></code> of shape <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">4096]</span></code> bfloat16 when <code class="docutils literal notranslate"><span class="pre">return_mean=False</span></code>, or
+<code class="docutils literal notranslate"><span class="pre">(y,</span> <span class="pre">aux_mean)</span></code> (both <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">4096]</span></code> bfloat16) when <code class="docutils literal notranslate"><span class="pre">return_mean=True</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>torch.Tensor | <em>Tuple</em>[torch.Tensor, torch.Tensor]</p>
+</dd>
+</dl>
 </dd></dl>
 
 </section>
@@ -632,6 +684,7 @@ per token in fp32, rounded to bf16. All tensors must be contiguous.</p>
 <li><a class="reference internal" href="#get-workspace-for-mhc">get_workspace_for_mhc</a></li>
 <li><a class="reference internal" href="#fused-all-reduce-mhc">fused_all_reduce_mhc</a></li>
 <li><a class="reference internal" href="#mhc-sinkhorn">mhc_sinkhorn</a></li>
+<li><a class="reference internal" href="#fused-hc-head">fused_hc_head</a></li>
 <li><a class="reference internal" href="#megallmhc">megallmhc</a></li>
 <li><a class="reference internal" href="#mhc-post-hc-mean">mhc_post_hc_mean</a></li>
 </ul>
