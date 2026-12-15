@@ -443,6 +443,20 @@ struct TileScheduler {
           streamk_rem_(params.streamk_rem),
           streamk_splits_(params.streamk_splits),
           k_tiles_(params.k_tiles) {
+        if constexpr (KernelTraits::KDirectGrid) {
+            // One complete output tile per cluster. The two CTAs of a
+            // pair share y and z, and x selects the local MMA participant.
+            cta_v_ = blockIdx.x;
+            m_idx_ = blockIdx.y;
+            n_idx_ = blockIdx.z;
+            expert_idx_ = 0;
+            k_begin_ = 0;
+            k_end_ = k_tiles_;
+            partial_slot_ = -1;
+            is_valid_ = true;
+            return;
+        }
+
         if constexpr (!kAlwaysCompact) {
             tile_num_m_ = ceil_div(params.m, size<0>(TileShape{}));
             tile_num_n_ = ceil_div(params.n, size<1>(TileShape{}));
@@ -549,8 +563,12 @@ struct TileScheduler {
     CUTLASS_DEVICE int partial_slot() const { return partial_slot_; }
 
     CUTLASS_DEVICE void advance() {
-        current_tile_id_ += advance_step_;
-        find_next_valid_tile();
+        if constexpr (KernelTraits::KDirectGrid) {
+            is_valid_ = false;
+        } else {
+            current_tile_id_ += advance_step_;
+            find_next_valid_tile();
+        }
     }
 
   private:

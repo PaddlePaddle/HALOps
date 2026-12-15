@@ -68,6 +68,7 @@ struct GemmKernelConfig {
     static constexpr bool KDualM = false;
     static constexpr int KGroupM = 1;
     static constexpr bool KBF16TmaStore = false;
+    static constexpr bool KDirectGrid = false;
     static constexpr bool HasAlpha = false;
     // Scale-factor vector size: 16 = NVFP4 (UE4M3), 32 = MXFP4 (UE8M0). Fixes
     // the MMA and SF atom shapes, so it is a compile-time config.

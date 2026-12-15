@@ -21,9 +21,12 @@ namespace halops {
 
 template <typename KernelTraits>
 struct CollectiveMainloop {
-    using GmemTiledLoad =
-        cute::conditional_t<KernelTraits::KNumCTA == 1, cute::SM90_TMA_LOAD,
-                            cute::SM100_TMA_2SM_LOAD_MULTICAST>;
+    // A direct grid has just one MMA atom per cluster, so neither
+    // operand needs to be sent to another atom.
+    using GmemTiledLoad = cute::conditional_t<
+        KernelTraits::KNumCTA == 1, cute::SM90_TMA_LOAD,
+        cute::conditional_t<KernelTraits::KDirectGrid, cute::SM100_TMA_2SM_LOAD,
+                            cute::SM100_TMA_2SM_LOAD_MULTICAST>>;
 
     using TiledMma = typename KernelTraits::TiledMma;
     using TiledMma_SF = typename KernelTraits::TiledMma_SF;
@@ -724,6 +727,7 @@ struct CollectiveMainloop {
             // Producer and consumer must use the same scheduler K slice.
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
+#pragma unroll (KernelTraits::KDirectGrid ? 2 : 0)
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
                 ab_pipeline.producer_acquire(mainloop_pipe_producer_state);
                 BarrierType* tma_barrier = ab_pipeline.producer_get_barrier(
@@ -1006,6 +1010,7 @@ struct CollectiveMainloop {
 
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
+#pragma unroll (KernelTraits::KDirectGrid ? 2 : 0)
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
                 prologue_stage_idx = mainloop_pipe_consumer_state.index();
                 if constexpr (KStreamK) {

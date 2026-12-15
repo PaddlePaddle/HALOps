@@ -96,6 +96,14 @@ struct GemmKernelTraits {
     static constexpr bool KDualM = KernelConfig_::KDualM;
     static constexpr int KGroupM = KernelConfig_::KGroupM;
     static constexpr bool KBF16TmaStore = KernelConfig_::KBF16TmaStore;
+    static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
+    static_assert(!KDirectGrid ||
+                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
+                   !KDualM && KGroupM == 1 && !KBF16TmaStore &&
+                   KClusterM == KNumCTA && KClusterN == 1 &&
+                   !UseTileSwizzle && KTmemOverlapCols == 0 &&
+                   KEpilogueStages == 1 &&
+                   KernelConfig_::KEpiOp == EpilogueOp::Identity));
     static_assert(!KBF16TmaStore ||
                   (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
                    !KDualM && KGroupM == 1 && IsPairUmma && KClusterM == 2 &&
@@ -127,7 +135,7 @@ struct GemmKernelTraits {
     // Stream-K partials require non-SwapAB traversal and unpredicated N.
     static constexpr bool KSupportsStreamK =
         KernelType == KernelMode::Dense && KIsBF16 && !AddBias && !HasAlpha &&
-        !SwapAB && !KDualM && KGroupM == 1 && !KBF16TmaStore &&
+        !SwapAB && !KDirectGrid && !KDualM && KGroupM == 1 && !KBF16TmaStore &&
         (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
         !KernelConfig_::KForceEpiNPredicate;
     static constexpr int kItersK = KBlockK / KMmaK;
@@ -174,7 +182,8 @@ struct GemmKernelTraits {
     // Redistribute BF16 registers to avoid a flat per-warp epilogue budget.
     static constexpr bool KRedistributeRegs =
         KIsBF16
-            ? (KNumWarp >= 8 && (!SwapAB || KernelType == KernelMode::Dense))
+            ? (!KDirectGrid && KNumWarp >= 8 &&
+               (!SwapAB || KernelType == KernelMode::Dense))
             : KEpilogueWarpGroupCount != 1;
 
     using TileShape =

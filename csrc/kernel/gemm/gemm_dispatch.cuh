@@ -638,6 +638,11 @@ enum DenseTile : int {
     kPair128x96P16 = Bf16TileId(kBF16_128x96_pair_p16),
     kPair128x224P10 = Bf16TileId(kBF16_128x224_pair_p10),
     kPair256x112P9 = Bf16TileId(kBF16_256x112_pair_p9),
+    kGrid64x64 = Bf16TileId(kDirect64x64),
+    kGrid128x64 = Bf16TileId(kDirect128x64),
+    kGrid128x96 = Bf16TileId(kDirect128x96),
+    kGrid128x128 = Bf16TileId(kDirect128x128),
+    kGrid128x224 = Bf16TileId(kDirect128x224),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -992,18 +997,25 @@ static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 // Thin M on 152 SMs. Count partial N tiles as full work: even one
 // extra cluster beyond 76 can put a second K loop on the critical path.
 constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
-    if (target != 152 || m < 128 || m > 512 || m % 128 ||
-        n < 1280 || n > 17152 || n % 64 || k % 64) {
+    if (target != 152 || m < 128 || m % 128 || n % 64 || k % 64) {
         return -1;
     }
     const int pairs = target / 2;
+    // A single CTA per 64x64 tile is cheaper at short K. At longer
+    // K the 128x64 pair shares more input work over the same grid.
+    if (n == 128 && m >= 3456 && m <= 4864 && k >= 2048 && k <= 4096) {
+        return k <= 2560 ? kGrid64x64 : kGrid128x64;
+    }
+    if (m > 512 || n < 1280 || n > 17152) {
+        return -1;
+    }
     if (m == 128 && k == 1024 && n % 128 == 0 && n >= 14336) {
         // One row of single CTAs fits without a second wave.
         return kM128x128P6;
     }
-    if (m <= 256 && k >= 3072 && k <= 4096 && m * n >= 40 * 128 * 64 &&
+    if (m <= 256 && k >= 2048 && k <= 4096 && m * n >= 40 * 128 * 64 &&
         (m / 128) * (n / 64) <= pairs) {
-        return kPair128x64P18;
+        return k <= 2560 && m == 128 ? kGrid64x64 : kGrid128x64;
     }
     if (m % 256 || m * n < 72 * 256 * 96 || k < 1024 || k > 8192) {
         return -1;
@@ -1016,7 +1028,7 @@ constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
     // favors the wider tile. Longer K at M=512 favors fewer M tiles.
     if (k <= 2048 &&
         2 * rows * CeilDiv(n, kBF16_128x224_pair_p10.block_n) <= pairs) {
-        return kPair128x224P10;
+        return kGrid128x224;
     }
     if (m == 512 && k >= 3584 && k <= 4096 &&
         rows * CeilDiv(n, kBF16_256x112_pair_p9.block_n) <= pairs) {
@@ -1025,7 +1037,10 @@ constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
     return -1;
 }
 
-static_assert(SelectThinSingleWave(256, 8192, 1024, 152) == kPair128x224P10);
+static_assert(SelectThinSingleWave(128, 4096, 2048, 152) == kGrid64x64);
+static_assert(SelectThinSingleWave(4096, 128, 4096, 152) == kGrid128x64);
+static_assert(SelectThinSingleWave(4992, 128, 4096, 152) == -1);
+static_assert(SelectThinSingleWave(256, 8192, 1024, 152) == kGrid128x224);
 static_assert(SelectThinSingleWave(256, 8576, 1024, 152) == -1);
 static_assert(SelectThinSingleWave(512, 4096, 4096, 152) == kPair256x112P9);
 static_assert(SelectThinSingleWave(512, 4288, 4096, 152) == -1);
@@ -1046,17 +1061,21 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
     }
     const int pairs = target / 2;
     const int rows = m / wide.block_m;
+    const bool direct = k <= 4096 && (m <= 512 || n == 128);
     if (n >= 640 && k <= 8192 && rows * CeilDiv(n, narrow.block_n) <= pairs) {
-        return kPair128x96P16;
+        return direct ? kGrid128x96 : kPair128x96P16;
     }
-    // At short K the last few pairs no longer pay for the extra stages.
+    // A direct grid can use the last pairs even at short K.
     const int count = rows * CeilDiv(n, wide.block_n);
+    if (direct && count <= pairs) {
+        return kGrid128x128;
+    }
     return count <= (k < 2048 ? 64 : pairs) ? kPair128x128P14 : -1;
 }
 
-static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kPair128x96P16);
-static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kPair128x128P14);
-static_assert(SelectSingleWavePair(256, 4864, 4096, 152) == kPair128x128P14);
+static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kGrid128x96);
+static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kGrid128x128);
+static_assert(SelectSingleWavePair(256, 4864, 4096, 152) == kGrid128x128);
 static_assert(SelectSingleWavePair(256, 4928, 4096, 152) == -1);
 static_assert(SelectSingleWavePair(512, 1600, 4096, 148) == -1);
 

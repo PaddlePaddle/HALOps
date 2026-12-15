@@ -637,6 +637,15 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
 
     int num_clusters = runtime_sm_count / KCTAsPerCluster;
     dim3 dimGrid(dimCluster.x, num_clusters * dimCluster.y);
+    if constexpr (KernelTraits::KDirectGrid) {
+        // Also enforce the one-wave limit on forced oracle launches.
+        const int rows = scheduler_params.expert_ctm;
+        const int cols = scheduler_params.expert_ctn;
+        TORCH_CHECK(rows > 0 && cols > 0 &&
+                        int64_t(rows) * cols <= num_clusters,
+                    "BF16 direct grid requires one wave");
+        dimGrid = dim3(dimCluster.x, rows, cols);
+    }
 
     LaunchGemmKernel<KernelTraits>(kernel_ptr, dimGrid, dimCluster, dimBlock,
                                    smem_size, stream, mainloop_params,

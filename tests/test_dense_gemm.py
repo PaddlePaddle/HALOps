@@ -593,6 +593,38 @@ def test_gemm_bf16_pair_rejects_unaligned_n(monkeypatch, cfg):
         dense_gemm(x, w, None, None, out, mode="bf16")
 
 
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize(
+    "cfg,m,n,k",
+    [
+        (38, 128, 4096, 2112),
+        (39, 4096, 128, 4032),
+        (40, 512, 1664, 4032),
+        (41, 256, 4288, 1088),
+        (42, 512, 4096, 1984),
+    ],
+)
+def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
+    # Odd K-tile counts exercise the remainder of the two-step main loop.
+    # Use a guard on both sides of the output to detect stray tail stores.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+    args, _, ref, tol = make_mode_inputs("bf16", m, n, k)
+    buf = torch.full((m * n + 256,), 42, dtype=torch.bfloat16)
+    out = buf[128:-128].view(m, n)
+    out.fill_(float("nan"))
+    dense_gemm(*args, out, sm_count=152, mode="bf16", use_pdl=use_pdl)
+    torch.testing.assert_close(out.float(), ref.float(), **tol)
+    assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
+
+
+@pytest.mark.parametrize("cfg,n,sm_count", [(39, 4928, 152), (41, 8192, 126)])
+def test_gemm_bf16_direct_grid_rejects_extra_wave(monkeypatch, cfg, n, sm_count):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+    x, w, _, _, out, _ = make_empty_inputs(128, n, 2048, "bf16")
+    with pytest.raises(RuntimeError, match="direct grid requires one wave"):
+        dense_gemm(x, w, None, None, out, sm_count=sm_count, mode="bf16")
+
+
 def test_gemm_bf16_rejects_non_bf16_input():
     x, w, _, _, out, _ = make_empty_inputs(128, 256, 256, "bf16")
     with pytest.raises(RuntimeError, match=re.escape("input must be bfloat16")):
