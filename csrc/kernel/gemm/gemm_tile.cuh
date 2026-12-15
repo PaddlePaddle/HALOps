@@ -752,7 +752,31 @@ constexpr auto kDirect128x128EvictB =
 constexpr auto kDirect256x224EvictB =
     DirectBF16Tile(kBF16_256x224_pair, true);
 
-inline constexpr std::array<TileSpec, 45> kBF16Tiles = {
+constexpr auto kDirect128x192EvictB = DirectBF16Tile(
+    {.block_m = 128,
+     .block_n = 192,
+     .block_k = 64,
+     .main_stages = 11,
+     .cluster_m = 2,
+     .epi_warp_groups = 1,
+     .force_ntail = true},
+    true);
+constexpr auto kDirect128x224EvictB =
+    DirectBF16Tile(kBF16_128x224_pair_p10, true);
+constexpr auto kDirect256x192EvictB = DirectBF16Tile(kBF16_256x192_pair, true);
+constexpr auto kDirect128x96EvictB =
+    DirectBF16Tile(kBF16_128x96_pair_p16, true);
+constexpr auto kDirect128x64EvictB =
+    DirectBF16Tile(kBF16_128x64_pair_p18, true);
+constexpr auto kDirect256x176 = DirectBF16Tile({.block_m = 256,
+                                               .block_n = 176,
+                                               .block_k = 64,
+                                               .main_stages = 8,
+                                               .cluster_m = 2,
+                                               .epi_warp_groups = 1,
+                                               .force_ntail = true});
+
+inline constexpr std::array<TileSpec, 51> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -774,6 +798,8 @@ inline constexpr std::array<TileSpec, 45> kBF16Tiles = {
     kBF16_128x224_pair_p10, kBF16_256x112_pair_p9,
     kDirect64x64, kDirect128x64, kDirect128x96, kDirect128x128, kDirect128x224,
     kDirect128x128EvictB, kDirect256x224EvictB,
+    kDirect128x192EvictB, kDirect128x224EvictB, kDirect256x192EvictB,
+    kDirect128x96EvictB, kDirect128x64EvictB, kDirect256x176,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {

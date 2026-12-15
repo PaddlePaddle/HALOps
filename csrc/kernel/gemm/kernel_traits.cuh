@@ -206,14 +206,15 @@ struct GemmKernelTraits {
     static constexpr bool KEpiComputeNHasAtom =
         KEpiNIsSingleAtom || KEpiComputeN == 8;
     // Keep both N halves of the 128-row pair's 2x2 layout together.
-    // For the 256x112 pair, one partition also avoids seven separate
-    // epilogue iterations. Both paths mask the last vector stores.
+    // The 256-row pairs also use a single partition to avoid repeated
+    // 16-column epilogue iterations. Both paths mask the last vector stores.
     static constexpr bool KPairNGuard =
         KIsBF16 && KIsDense && !SwapAB && KNumCTA == 2 &&
         KernelConfig_::KForceEpiNPredicate &&
         ((KBlockM == 128 &&
-          (KBlockN == 96 || KBlockN == 128 || KBlockN == 224)) ||
-         (KBlockM == 256 && KBlockN == 112));
+          (KBlockN == 96 || KBlockN == 128 || KBlockN == 192 ||
+           KBlockN == 224)) ||
+         (KBlockM == 256 && (KBlockN == 112 || KBlockN == 176)));
     static_assert(!KPairNGuard || (KEpiComputeN == KBlockN && !AddBias &&
                                    KTmemOverlapCols == 0 && !KDualM));
     static constexpr int KSubTileN =
@@ -515,17 +516,20 @@ struct GemmKernelTraits {
         cute::append(MmaShapeB_NK{}, cute::Int<KPrologueStages>{}),
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
 
-    // A 112-column pair loads 56 rows per CTA. Keep the TMA box at
-    // 56 rows but start each stage on a full 64-row swizzle boundary.
+    // Each CTA loads 56 or 88 rows. Pad the stage stride to 64 or 96
+    // rows to align the swizzle without enlarging the TMA box.
     static constexpr auto make_smem_layout_b() {
-        if constexpr (KPairNGuard && KBlockN == 112) {
-            static_assert(KBlockK == 64 && KPrologueStages == 9);
+        if constexpr (KPairNGuard && KBlockM == 256) {
+            static_assert(KBlockK == 64 &&
+                          ((KBlockN == 112 && KPrologueStages == 9) ||
+                           (KBlockN == 176 && KPrologueStages == 8)));
+            constexpr int rows = cute::round_up(KBlockN / KNumCTA, 32);
             constexpr PackedLayoutB layout{};
             return cute::composition(
                 layout.layout_a(), layout.offset(),
                 cute::replace<3>(layout.layout_b(),
                                  cute::make_layout(cute::Int<KPrologueStages>{},
-                                                   cute::Int<64 * KBlockK>{})));
+                                                   cute::Int<rows * KBlockK>{})));
         } else {
             return PackedLayoutB{};
         }

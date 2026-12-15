@@ -645,6 +645,12 @@ enum DenseTile : int {
     kGrid128x224 = Bf16TileId(kDirect128x224),
     kGrid128x128EvictB = Bf16TileId(kDirect128x128EvictB),
     kGrid256x224EvictB = Bf16TileId(kDirect256x224EvictB),
+    kGrid128x192EvictB = Bf16TileId(kDirect128x192EvictB),
+    kGrid128x224EvictB = Bf16TileId(kDirect128x224EvictB),
+    kGrid256x192EvictB = Bf16TileId(kDirect256x192EvictB),
+    kGrid128x96EvictB = Bf16TileId(kDirect128x96EvictB),
+    kGrid128x64EvictB = Bf16TileId(kDirect128x64EvictB),
+    kGrid256x176 = Bf16TileId(kDirect256x176),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -996,6 +1002,42 @@ constexpr bool UseBF16TmaStore(int m, int n, int k, int target) {
 static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
 static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 
+// Near-full single waves at intermediate K. Wide grids reuse A across
+// many columns. On the taller grids, balance work across 8 rows of pairs
+// before optimizing the column tail.
+constexpr int SelectBF16ReuseGrid(int m, int n, int k, int target) {
+    if (target != 152 || k < 3584 || k > 4096 || k % 64 || n % 64) {
+        return -1;
+    }
+    if (n >= 6912 && n <= 7296) {
+        // All three grids fill 72 to 76 pairs.
+        if (m == 128) return kGrid128x96EvictB;
+        if (m == 256) return kGrid128x192EvictB;
+        if (m == 512) return kGrid256x192EvictB;
+    }
+    if (m == 128 && n >= 4096 && n <= 4608) {
+        return kGrid128x64EvictB;
+    }
+    if (m == 512 && n >= 3840 && n <= 4224) {
+        return kGrid128x224EvictB;
+    }
+    if (m == 1024 && n >= 1536 && n <= 1600) {
+        return kGrid128x192EvictB;
+    }
+    // At N=1600 a tenth column would require a second wave.
+    if (m == 2048 && n >= 1472 && n <= 1536) {
+        return kGrid256x176;
+    }
+    return -1;
+}
+
+static_assert(SelectBF16ReuseGrid(256, 7296, 4096, 152) == kGrid128x192EvictB);
+static_assert(SelectBF16ReuseGrid(256, 7360, 4096, 152) == -1);
+static_assert(SelectBF16ReuseGrid(512, 4096, 3520, 152) == -1);
+static_assert(SelectBF16ReuseGrid(512, 4096, 4160, 152) == -1);
+static_assert(SelectBF16ReuseGrid(2048, 1600, 4096, 152) == -1);
+static_assert(SelectBF16ReuseGrid(128, 7168, 4096, 148) == -1);
+
 // Thin M on 152 SMs. Count partial N tiles as full work: even one
 // extra cluster beyond 76 can put a second K loop on the critical path.
 constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
@@ -1141,6 +1183,10 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
     if (m >= 128) {
+        const int grid = SelectBF16ReuseGrid(m, n, k, target);
+        if (grid >= 0) {
+            return grid;
+        }
         const int thin = SelectThinSingleWave(m, n, k, target);
         if (thin >= 0) {
             return thin;
