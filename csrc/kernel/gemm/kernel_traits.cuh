@@ -194,24 +194,27 @@ struct GemmKernelTraits {
          KEpiComputeN == 128);
     static constexpr bool KEpiComputeNHasAtom =
         KEpiNIsSingleAtom || KEpiComputeN == 8;
-    // A 128-row pair has a 2x2 TMEM layout. Keep both N halves in one
-    // partition. For N=96 each half uses three 16-column TMEM loads.
+    // Keep both N halves of the 128-row pair's 2x2 layout together.
+    // For the 256x112 pair, one partition also avoids seven separate
+    // epilogue iterations. Both paths mask the last vector stores.
     static constexpr bool KPairNGuard =
-        KIsBF16 && KIsDense && !SwapAB && KNumCTA == 2 && KBlockM == 128 &&
-        (KBlockN == 96 || KBlockN == 128) && KernelConfig_::KForceEpiNPredicate;
+        KIsBF16 && KIsDense && !SwapAB && KNumCTA == 2 &&
+        KernelConfig_::KForceEpiNPredicate &&
+        ((KBlockM == 128 &&
+          (KBlockN == 96 || KBlockN == 128 || KBlockN == 224)) ||
+         (KBlockM == 256 && KBlockN == 112));
     static_assert(!KPairNGuard || (KEpiComputeN == KBlockN && !AddBias &&
                                    KTmemOverlapCols == 0 && !KDualM));
-    static constexpr bool KFullPair96 = KPairNGuard && KBlockN == 96;
     static constexpr int KSubTileN =
         KIsBF16
             ? (KTmemOverlapCols != 0
                    ? 16
-                   : (KEpiNIsSingleAtom || KFullPair96
+                   : (KEpiNIsSingleAtom || KPairNGuard
                           ? KEpiComputeN
                           : (KEpiComputeN % 32 == 0 ? 32 : 16)))
             : ((KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN
                                                               : 16);
-    static_assert(!KIsBF16 || KEpiNIsSingleAtom || KFullPair96 ||
+    static_assert(!KIsBF16 || KEpiNIsSingleAtom || KPairNGuard ||
                       !(KNumCTA == 2 && KBlockM == 128),
                   "2x2 TMEM stores must preserve the (N/2, 2) partition");
     using OverlapComputeTile = cute::conditional_t<
@@ -311,7 +314,7 @@ struct GemmKernelTraits {
                             cute::SM100_TMEM_LOAD_32dp32b16x>,
         cute::conditional_t<
             KTmemOverlapCols == 0,
-            cute::conditional_t<KEpiNIsSingleAtom || KFullPair96, CopyOpT2R,
+            cute::conditional_t<KEpiNIsSingleAtom || KPairNGuard, CopyOpT2R,
                                 CopyOpT2R_SubWide>,
             cute::conditional_t<KEpiTmemDp == 16,
                                 cute::SM100_TMEM_LOAD_16dp32b8x,
@@ -326,7 +329,7 @@ struct GemmKernelTraits {
                   "the tile when the tile's TMEM column count is a multiple of "
                   "16. Widen the table before using such a width.");
 
-    // The 2x2 path masks individual 256-bit stores within the last tile.
+    // The guarded pair masks individual 256-bit stores within the last tile.
     static constexpr int KPredicatedNAlignment = KPairNGuard ? 64 : KSubTileN;
     static constexpr bool KEpiNeedsNPredicate =
         KIsBF16 && (((KBlockN & (KBlockN - 1)) != 0) ||
@@ -496,10 +499,27 @@ struct GemmKernelTraits {
         SmemLayoutAtomA{},
         cute::append(MmaShapeA_MK{}, cute::Int<KPrologueStages * KMTiles>{}),
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
-    using SmemLayoutB = decltype(cute::UMMA::tile_to_mma_shape(
+    using PackedLayoutB = decltype(cute::UMMA::tile_to_mma_shape(
         SmemLayoutAtomB{},
         cute::append(MmaShapeB_NK{}, cute::Int<KPrologueStages>{}),
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
+
+    // A 112-column pair loads 56 rows per CTA. Keep the TMA box at
+    // 56 rows but start each stage on a full 64-row swizzle boundary.
+    static constexpr auto make_smem_layout_b() {
+        if constexpr (KPairNGuard && KBlockN == 112) {
+            static_assert(KBlockK == 64 && KPrologueStages == 9);
+            constexpr PackedLayoutB layout{};
+            return cute::composition(
+                layout.layout_a(), layout.offset(),
+                cute::replace<3>(layout.layout_b(),
+                                 cute::make_layout(cute::Int<KPrologueStages>{},
+                                                   cute::Int<64 * KBlockK>{})));
+        } else {
+            return PackedLayoutB{};
+        }
+    }
+    using SmemLayoutB = decltype(make_smem_layout_b());
 
     using LayoutSFA = decltype(Sm1xxBlkScaledConfig::deduce_layoutSFA());
     using LayoutSFB = decltype(Sm1xxBlkScaledConfig::deduce_layoutSFB());

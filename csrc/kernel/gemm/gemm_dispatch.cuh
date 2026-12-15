@@ -630,11 +630,14 @@ enum DenseTile : int {
     kPair256x64 = Bf16TileId(kBF16_256x64_pair),
     kM128x256 = Bf16TileId(kBF16_128x256),
     kM128x128 = Bf16TileId(kBF16_128x128),
+    kM128x128P6 = Bf16TileId(kBF16_128x128_p6),
     kM128x64 = Bf16TileId(kBF16_128x64),
     kM128x32 = Bf16TileId(kBF16_128x32),
     kPair128x64P18 = Bf16TileId(kBF16_128x64_pair_p18),
     kPair128x128P14 = Bf16TileId(kBF16_128x128_pair_p14),
     kPair128x96P16 = Bf16TileId(kBF16_128x96_pair_p16),
+    kPair128x224P10 = Bf16TileId(kBF16_128x224_pair_p10),
+    kPair256x112P9 = Bf16TileId(kBF16_256x112_pair_p9),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -986,6 +989,48 @@ constexpr bool UseBF16TmaStore(int m, int n, int k, int target) {
 static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
 static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 
+// Thin M on 152 SMs. Count partial N tiles as full work: even one
+// extra cluster beyond 76 can put a second K loop on the critical path.
+constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
+    if (target != 152 || m < 128 || m > 512 || m % 128 ||
+        n < 1280 || n > 17152 || n % 64 || k % 64) {
+        return -1;
+    }
+    const int pairs = target / 2;
+    if (m == 128 && k == 1024 && n % 128 == 0 && n >= 14336) {
+        // One row of single CTAs fits without a second wave.
+        return kM128x128P6;
+    }
+    if (m <= 256 && k >= 3072 && k <= 4096 && m * n >= 40 * 128 * 64 &&
+        (m / 128) * (n / 64) <= pairs) {
+        return kPair128x64P18;
+    }
+    if (m % 256 || m * n < 72 * 256 * 96 || k < 1024 || k > 8192) {
+        return -1;
+    }
+    const int rows = m / 256;
+    if (rows * CeilDiv(n, kBF16_256x96_pair.block_n) <= pairs) {
+        return kPair256x96;
+    }
+    // Same output area per cluster, different input reuse. Short K
+    // favors the wider tile. Longer K at M=512 favors fewer M tiles.
+    if (k <= 2048 &&
+        2 * rows * CeilDiv(n, kBF16_128x224_pair_p10.block_n) <= pairs) {
+        return kPair128x224P10;
+    }
+    if (m == 512 && k >= 3584 && k <= 4096 &&
+        rows * CeilDiv(n, kBF16_256x112_pair_p9.block_n) <= pairs) {
+        return kPair256x112P9;
+    }
+    return -1;
+}
+
+static_assert(SelectThinSingleWave(256, 8192, 1024, 152) == kPair128x224P10);
+static_assert(SelectThinSingleWave(256, 8576, 1024, 152) == -1);
+static_assert(SelectThinSingleWave(512, 4096, 4096, 152) == kPair256x112P9);
+static_assert(SelectThinSingleWave(512, 4288, 4096, 152) == -1);
+static_assert(SelectThinSingleWave(512, 4096, 4096, 148) == -1);
+
 // A single wave of 128-row pairs can share the input loads between CTAs.
 // Require enough real output to amortize the deeper pipeline. Prefer the
 // narrower tile when it still fits, counting the final partial tile.
@@ -1069,6 +1114,10 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
     if (m >= 128) {
+        const int thin = SelectThinSingleWave(m, n, k, target);
+        if (thin >= 0) {
+            return thin;
+        }
         const int single_wave = SelectSingleWavePair(m, n, k, target);
         if (single_wave >= 0) {
             return single_wave;

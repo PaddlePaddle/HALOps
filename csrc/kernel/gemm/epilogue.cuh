@@ -1114,7 +1114,7 @@ class CollectiveEpilogue {
                         }
                     } else {
                         const int sub_idx = wg * kUnits + u;
-                        // Skip whole sub-tiles. A 2x2 pair can also have a
+                        // Skip whole sub-tiles. A guarded pair can have a
                         // partially valid tile, masked at the store below.
                         if constexpr ((KernelTraits::IsSfbUnaligned &&
                                        !SwapAB) ||
@@ -1191,7 +1191,7 @@ class CollectiveEpilogue {
                                 sub_idx, block_m_idx, n_idx);
                             if constexpr (KernelTraits::KPairNGuard) {
                                 // Dense pairs have complete M tiles. Use the
-                                // partitioned coordinates for both N halves.
+                                // partitioned coordinates for partial N tiles.
                                 auto pred = cute::make_tensor<bool>(
                                     cute::shape(src_sub));
                                 CUTLASS_PRAGMA_UNROLL

@@ -102,13 +102,16 @@ struct CollectiveMainloop {
             cute::repeat_like(StrideA{}, int32_t(0)), StrideA{}),
         SmemLayoutA{}(cute::_, cute::_, cute::_, cute::Int<0>{}), TileShape{},
         TiledMma{}, ClusterLayout_VMNK{}));
+    // Select the three box modes directly. Slicing the stage through
+    // the swizzle requires a whole number of swizzle groups (56 rows
+    // in a 256x112 pair do not satisfy that constraint).
     using TMALoad_B = decltype(cute::make_tma_atom_B_sm100(
         GmemTiledLoad{},
         cute::make_tensor(
             cute::make_gmem_ptr(
                 static_cast<typename TiledMma::ValTypeB const*>(nullptr)),
             cute::repeat_like(StrideB{}, int32_t(0)), StrideB{}),
-        SmemLayoutB{}(cute::_, cute::_, cute::_, cute::Int<0>{}), TileShape{},
+        cute::take<0, 3>(SmemLayoutB{}), TileShape{},
         TiledMma{}, ClusterLayout_VMNK{}));
     using TMALoad_SFA = decltype(cute::make_tma_atom_A_sm100<uint16_t>(
         GmemTiledLoad{},
@@ -325,7 +328,7 @@ struct CollectiveMainloop {
 
         TMALoad_B tma_load_B = cute::make_tma_atom_B_sm100(
             GmemTiledLoad{}, tensor_b,
-            SmemLayoutB{}(cute::_, cute::_, cute::_, cute::Int<0>{}),
+            cute::take<0, 3>(SmemLayoutB{}),
             TileShape{}, TiledMma{}, cluster_layout_vmnk);
 
         // BF16: SF pointers are null, so return default-constructed atoms.
