@@ -90,6 +90,7 @@ struct TileSpec {
     int group_m = 1;           // Consecutive M tiles per N position.
     bool bf16_tma_store = false;
     bool direct_grid = false;  // One output tile per cluster.
+    bool evict_b_first = false;  // Lower L2 retention priority on B loads.
 
     constexpr bool pair() const { return cluster_m * cluster_n > 1; }
     // Activation-tile rows/cols; SwapAB swaps the two MMA dimensions.
@@ -215,6 +216,11 @@ struct DirectGridTile : Tile {
 };
 
 template <class Tile>
+struct EvictBFirstTile : DirectGridTile<Tile> {
+    static constexpr bool KEvictBFirst = true;
+};
+
+template <class Tile>
 struct BF16TmaStoreTile : Tile {
     static constexpr bool KBF16TmaStore = true;
 };
@@ -229,7 +235,10 @@ using ScheduledTile = cute::conditional_t<
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
 using MakeTile = cute::conditional_t<
-    S.direct_grid, DirectGridTile<ScheduledTile<Kind, Mode, S, Op>>,
+    S.direct_grid,
+    cute::conditional_t<S.evict_b_first,
+                        EvictBFirstTile<ScheduledTile<Kind, Mode, S, Op>>,
+                        DirectGridTile<ScheduledTile<Kind, Mode, S, Op>>>,
     cute::conditional_t<S.bf16_tma_store,
                         BF16TmaStoreTile<ScheduledTile<Kind, Mode, S, Op>>,
                         ScheduledTile<Kind, Mode, S, Op>>>;
@@ -723,11 +732,12 @@ constexpr TileSpec kBF16_256x112_pair_p9 = {
 
 // Single-wave variants keep the same MMA and predication as their
 // persistent counterparts. No second accumulator is needed.
-consteval TileSpec DirectBF16Tile(TileSpec t) {
+consteval TileSpec DirectBF16Tile(TileSpec t, bool evict_b_first = false) {
     t.epi_stages = 1;
     t.dense_only = true;
     t.searchable = false;
     t.direct_grid = true;
+    t.evict_b_first = evict_b_first;
     return t;
 }
 
@@ -737,7 +747,12 @@ constexpr auto kDirect128x96 = DirectBF16Tile(kBF16_128x96_pair_p16);
 constexpr auto kDirect128x128 = DirectBF16Tile(kBF16_128x128_pair_p14);
 constexpr auto kDirect128x224 = DirectBF16Tile(kBF16_128x224_pair_p10);
 
-inline constexpr std::array<TileSpec, 43> kBF16Tiles = {
+constexpr auto kDirect128x128EvictB =
+    DirectBF16Tile(kBF16_128x128_pair_p14, true);
+constexpr auto kDirect256x224EvictB =
+    DirectBF16Tile(kBF16_256x224_pair, true);
+
+inline constexpr std::array<TileSpec, 45> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -758,6 +773,7 @@ inline constexpr std::array<TileSpec, 43> kBF16Tiles = {
     kBF16_128x128_pair_p14, kBF16_128x96_pair_p16,
     kBF16_128x224_pair_p10, kBF16_256x112_pair_p9,
     kDirect64x64, kDirect128x64, kDirect128x96, kDirect128x128, kDirect128x224,
+    kDirect128x128EvictB, kDirect256x224EvictB,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {

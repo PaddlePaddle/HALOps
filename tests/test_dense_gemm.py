@@ -602,6 +602,8 @@ def test_gemm_bf16_pair_rejects_unaligned_n(monkeypatch, cfg):
         (40, 512, 1664, 4032),
         (41, 256, 4288, 1088),
         (42, 512, 4096, 1984),
+        (43, 256, 4288, 3648),
+        (44, 1024, 4096, 8256),
     ],
 )
 def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):

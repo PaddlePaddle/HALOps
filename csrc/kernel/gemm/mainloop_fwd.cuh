@@ -779,8 +779,18 @@ struct CollectiveMainloop {
                                                (KernelTraits::KBlockN /
                                                 KernelTraits::KNumCTA));
                     } else {
-                        cute::copy(mainloop_params.tma_load_B.with(
-                                       *tma_barrier, mcast_mask_b),
+                        // B sees less reuse than A across a wide output grid.
+                        auto load_b = [&]() {
+                            if constexpr (KernelTraits::KEvictBFirst) {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b,
+                                    cute::TMA::CacheHintSm100::EVICT_FIRST);
+                            } else {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b);
+                            }
+                        }();
+                        cute::copy(load_b,
                                    b_tile(tma_gB, n_idx, k_tile_id, expert_idx),
                                    tma_sB(cute::_, (cute::Int<0>{},
                                                     prologue_stage_idx)));

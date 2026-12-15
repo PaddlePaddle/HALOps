@@ -97,6 +97,8 @@ struct GemmKernelTraits {
     static constexpr int KGroupM = KernelConfig_::KGroupM;
     static constexpr bool KBF16TmaStore = KernelConfig_::KBF16TmaStore;
     static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
+    static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;
+    static_assert(!KEvictBFirst || (KDirectGrid && IsPairUmma));
     static_assert(!KDirectGrid ||
                   (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
                    !KDualM && KGroupM == 1 && !KBF16TmaStore &&

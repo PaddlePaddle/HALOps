@@ -643,6 +643,8 @@ enum DenseTile : int {
     kGrid128x96 = Bf16TileId(kDirect128x96),
     kGrid128x128 = Bf16TileId(kDirect128x128),
     kGrid128x224 = Bf16TileId(kDirect128x224),
+    kGrid128x128EvictB = Bf16TileId(kDirect128x128EvictB),
+    kGrid256x224EvictB = Bf16TileId(kDirect256x224EvictB),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -1068,6 +1070,10 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
     // A direct grid can use the last pairs even at short K.
     const int count = rows * CeilDiv(n, wide.block_n);
     if (direct && count <= pairs) {
+        // Two rows share B, while each A tile feeds 29 to 38 columns.
+        if (rows == 2 && k >= 3584) {
+            return kGrid128x128EvictB;
+        }
         return kGrid128x128;
     }
     return count <= (k < 2048 ? 64 : pairs) ? kPair128x128P14 : -1;
@@ -1075,7 +1081,9 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
 
 static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kGrid128x96);
 static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kGrid128x128);
-static_assert(SelectSingleWavePair(256, 4864, 4096, 152) == kGrid128x128);
+static_assert(SelectSingleWavePair(256, 4096, 3520, 152) == kGrid128x128);
+static_assert(SelectSingleWavePair(256, 4096, 3584, 152) == kGrid128x128EvictB);
+static_assert(SelectSingleWavePair(256, 4864, 4096, 152) == kGrid128x128EvictB);
 static_assert(SelectSingleWavePair(256, 4928, 4096, 152) == -1);
 static_assert(SelectSingleWavePair(512, 1600, 4096, 148) == -1);
 
@@ -1148,6 +1156,12 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
         const int cfg = m >= 4096 ? SelectLargeMTile(m, n, k, target)
                                   : SelectMidMTile(m, n, k, target);
         if (cfg == kPair256x256 && PreferPair224(m, n, k, target)) {
+            // Four rows fit in one wave of 76 pairs. Keep the persistent
+            // schedule when the next row or column needs a second wave.
+            if (m == 4 * kDirect256x224EvictB.block_m &&
+                4 * CeilDiv(n, kDirect256x224EvictB.block_n) <= target / 2) {
+                return kGrid256x224EvictB;
+            }
             return kPair256x224;
         }
         if (cfg == kPair256x256P7 && UseDualM(m, n, k, target)) {
