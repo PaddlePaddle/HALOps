@@ -13,6 +13,9 @@
    mla_workspace
    prefill_pair_mla
    vha_postmix_quant
+   decode_wide_sparse_mla
+   prefill_wide_sparse_mla
+   gather_unpack_lowrank_128
 ```
 
 ```{rst-class} api-entry
@@ -90,4 +93,37 @@
 .. currentmodule:: halops
 
 .. autofunction:: vha_postmix_quant
+```
+
+```{rst-class} api-entry
+```
+
+## decode_wide_sparse_mla
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: decode_wide_sparse_mla
+```
+
+```{rst-class} api-entry
+```
+
+## prefill_wide_sparse_mla
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: prefill_wide_sparse_mla
+```
+
+```{rst-class} api-entry
+```
+
+## gather_unpack_lowrank_128
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: gather_unpack_lowrank_128
 ```
