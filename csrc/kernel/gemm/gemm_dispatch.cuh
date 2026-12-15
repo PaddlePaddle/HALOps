@@ -620,6 +620,8 @@ enum DenseTile : int {
     kPair256x224 = Bf16TileId(kBF16_256x224_pair),
     kPair256x256Group16 = Bf16TileId(kBF16_256x256_pair_group16),
     kPair256x256TmaStore = Bf16TileId(kBF16_256x256_pair_tma_store),
+    kPair256x224DualM = Bf16TileId(kBF16_256x224_pair_dual_m),
+    kPair256x96 = Bf16TileId(kBF16_256x96_pair),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
     kPair256x128Ntail = Bf16TileId(kBF16_256x128_pair_ntail),
     kPair256x128P9 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -983,9 +985,63 @@ static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
 static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 
 // The dense ladder; -1 when no tile supports the shape.
+// For 152 SMs, balance work across 76 pairs before selecting a tile
+// that would split the last wave. All ranges below use whole M tiles.
+constexpr int SelectBalancedPair(int m, int n, int k, int target) {
+    if (target != 152 || m % 256 || k % 64) {
+        return -1;
+    }
+    const int pairs = target / 2;
+    if (k == 1024 && m >= 256 && m <= 2048 && n >= 8192 && n <= 32768 &&
+        n % 256 == 0) {
+        // Short K: prefer near-full 224 grids. For longer grids of
+        // 192-column tiles, require every pair to have equal work.
+        const int tiles = (m / 256) * CeilDiv(n, kBF16_256x224_pair.block_n);
+        const int waves = CeilDiv(tiles, pairs);
+        if (waves <= 4 && 100 * tiles >= 96 * waves * pairs) {
+            return kPair256x224;
+        }
+        if (m >= 1024 && n >= 16384) {
+            const int count = (m / 256) * CeilDiv(n, kBF16_256x192_pair.block_n);
+            if (count <= 9 * pairs && count % pairs == 0) {
+                return kPair256x192;
+            }
+        }
+    }
+    // A narrower tile reduces per-pair work while still fitting one wave.
+    if (m >= 768 && m <= 2048 && n >= 768 && n <= 2304 && n % 64 == 0 &&
+        k >= 2048 && k <= 8192) {
+        constexpr auto t = kBF16_256x96_pair;
+        const int cols = CeilDiv(n, t.block_n);
+        const int tiles = (m / t.act_m()) * cols;
+        if (tiles >= 64 && tiles <= pairs && 20 * cols * t.block_n <= 21 * n) {
+            return kPair256x96;
+        }
+    }
+    // Reuse B across two M tiles. At 4096 x 4096 this gives 8 x 19
+    // tiles, exactly two waves. Limit N padding to 5% and idle pairs
+    // to 3%. Only the two-wave case amortizes the extra work at low K.
+    constexpr auto t = kBF16_256x224_pair_dual_m;
+    if (m >= 2048 && m <= 8192 && m % t.act_m() == 0 && n >= 4096 &&
+        n <= 8192 && n % 256 == 0 && k >= 3584 && k <= 16384) {
+        const int cols = CeilDiv(n, t.block_n);
+        const int tiles = (m / t.act_m()) * cols;
+        const int waves = CeilDiv(tiles, pairs);
+        if (waves <= 4 && (k >= 8192 || waves == 2) &&
+            100 * tiles >= 97 * waves * pairs && 20 * cols * t.block_n <= 21 * n) {
+            return kPair256x224DualM;
+        }
+    }
+    return -1;
+}
+
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
     if (m >= 128) {
+        const int balanced = SelectBalancedPair(m, n, k, target);
+        if (balanced >= 0) {
+            return balanced;
+        }
         const int cfg = m >= 4096 ? SelectLargeMTile(m, n, k, target)
                                   : SelectMidMTile(m, n, k, target);
         if (cfg == kPair256x256 && PreferPair224(m, n, k, target)) {

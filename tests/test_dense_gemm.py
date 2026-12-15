@@ -540,20 +540,30 @@ def test_gemm_bf16_pair224(monkeypatch, m, n, k, use_pdl):
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("cfg", [28, 32])
 @pytest.mark.parametrize("m,n,k", [(512, 256, 64), (8192, 1792, 448)])
-def test_gemm_bf16_dual_m(monkeypatch, m, n, k, use_pdl):
+def test_gemm_bf16_dual_m(monkeypatch, cfg, m, n, k, use_pdl):
     # Exercise the two accumulator slots even on GPUs outside the tuned
     # dispatch range. The second shape wraps the four-stage input pipeline.
-    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "28")
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
     output, ref_out, tol = run_mode_gemm("bf16", m, n, k, use_pdl=use_pdl)
     torch.testing.assert_close(output.float(), ref_out.float(), **tol)
 
 
-def test_gemm_bf16_dual_m_rejects_half_tile(monkeypatch):
-    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "28")
+@pytest.mark.parametrize("cfg", [28, 32])
+def test_gemm_bf16_dual_m_rejects_half_tile(monkeypatch, cfg):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
     x, w, _, _, out, _ = make_empty_inputs(768, 256, 256, "bf16")
     with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
         dense_gemm(x, w, None, None, out, mode="bf16")
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("m,n,k", [(1024, 1600, 2112), (2048, 832, 4096)])
+def test_gemm_bf16_pair96(monkeypatch, m, n, k, use_pdl):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "33")
+    output, ref_out, tol = run_mode_gemm("bf16", m, n, k, use_pdl=use_pdl)
+    torch.testing.assert_close(output.float(), ref_out.float(), **tol)
 
 
 def test_gemm_bf16_rejects_non_bf16_input():

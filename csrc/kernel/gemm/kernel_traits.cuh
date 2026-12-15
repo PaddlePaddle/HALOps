@@ -111,7 +111,8 @@ struct GemmKernelTraits {
     static_assert(!KDualM ||
                   (KIsBF16 && KIsDense && !SwapAB && IsPairUmma &&
                    KClusterM == 2 && KClusterN == 1 && KBlockM == 256 &&
-                   KBlockN == 256 && KBlockK == 64 && KEpilogueStages == 2 &&
+                   (KBlockN == 256 || KBlockN == 224) && KBlockK == 64 &&
+                   KEpilogueStages == 2 &&
                    KTmemOverlapCols == 0 && !UseTileSwizzle &&
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
     // Narrow the A TMA box to the real M below KBlockM (the UMMA still reads
