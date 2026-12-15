@@ -97,6 +97,7 @@ setup(
                 "csrc/kernel/mla/mla_attention.cu",
                 "csrc/kernel/mla/mla_prequant_x.cu",
                 "csrc/kernel/mla/mla_output_proj.cu",
+                "csrc/kernel/mla/gated_output_proj.cu",
                 "csrc/kernel/mla/combine_with_rope_quant.cu",
                 "csrc/kernel/mla/vha_postmix_quant.cu",
                 "csrc/kernel/mla/prefill_pair_mla.cu",
