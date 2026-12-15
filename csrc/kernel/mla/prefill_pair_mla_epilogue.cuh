@@ -28,7 +28,15 @@ namespace halops::mla::prefill_pair {
 template <class C>
 CUTE_DEVICE void load_q_box(const PairMlaMaps& maps, uint64_t* bar, void* dst,
                             int col, int row) {
-    if constexpr (C::kQnr) {
+    if constexpr (C::kPostmix) {
+        if constexpr (C::kQnr) {
+            cute::SM90_TMA_LOAD_3D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
+                                         0, row);
+        } else {
+            cute::SM90_TMA_LOAD_2D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
+                                         row);
+        }
+    } else if constexpr (C::kQnr) {
         tma_load_3d_no_hint(&maps.q, bar, dst, col, 0, row);
     } else {
         tma_load_2d_no_hint(&maps.q, bar, dst, col, row);
@@ -132,12 +140,8 @@ CUTE_DEVICE void issue_q_pm(const PairMlaMaps& maps, typename C::Smem& sm,
 }
 
 template <class C>
-CUTE_DEVICE void fetch_q_db(const PairMlaMaps& maps, typename C::Smem& sm,
-                            int row, int t, uint4 (&v)[C::kQVecs]) {
-    if (t == 0) {
-        issue_q_pm<C>(maps, sm, row, 0);
-        issue_q_pm<C>(maps, sm, row, 1);
-    }
+CUTE_DEVICE void fetch_q_db_read(const PairMlaMaps& maps, typename C::Smem& sm,
+                                 int row, int t, uint4 (&v)[C::kQVecs]) {
     CUTLASS_PRAGMA_UNROLL
     for (int r = 0; r < C::kQoRounds; ++r) {
         cutlass::arch::ClusterBarrier::wait(&sm.qb_full[r % 2], (r / 2) & 1);
@@ -151,7 +155,10 @@ CUTE_DEVICE void fetch_q_db(const PairMlaMaps& maps, typename C::Smem& sm,
                 v[r * C::kChunksPerBox + q] =
                     lds_128b_xor<decltype(q)::value * C::kChunk>(srow);
             });
-        qo_sync_after<C>(xor_words(v + r * C::kChunksPerBox, C::kChunksPerBox));
+        if (r + 1 < C::kQoRounds) {
+            qo_sync_after<C>(
+                xor_words(v + r * C::kChunksPerBox, C::kChunksPerBox));
+        }
         if (r + 2 < C::kQoRounds && t == 0) issue_q_pm<C>(maps, sm, row, r + 2);
     }
 }
@@ -808,84 +815,145 @@ CUTE_DEVICE void quantize_bf16_to_regs(const uint32_t (&qbuf)[C::kOHalf / 2],
     }
 }
 
-// Writes 32 packed FP8 uint32_t regs (128 bytes) + 1 SfAtom word to global
-// memory.
-template <class C>
-CUTE_DEVICE void store_fp8_quarter(const PairMlaParams& p,
-                                   const uint32_t (&fp8)[C::kOHalf / 4],
-                                   uint32_t sf_word, int quarter, int tok_a,
-                                   bool has_b, int t) {
-    const int tok_idx = t / C::kHeads;
-    if (tok_idx == 1 && !has_b) return;
-    const int head = t % C::kHeads;
-    const int token = tok_a + tok_idx;
-    const int hpg_shift = p.hpg_shift;
-    const int hpg_mask = (1 << hpg_shift) - 1;
-    const int hg = head >> hpg_shift;
-    const int row =
-        p.group_major ? hg * p.tokens + token : token * p.groups + hg;
-    const int d = C::kDim << hpg_shift;
-    const int kb_dim = (C::kDim / mxfp8::kGroup) << hpg_shift;
-    const int col0 = (head & hpg_mask) * C::kDim + quarter * 128;
-    uint8_t* const out_q = p.out_q + int64_t(row) * d + col0;
-    CUTLASS_PRAGMA_UNROLL
-    for (int g = 0; g < 4; ++g) {
-        uint32_t c[8];
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < 8; ++i) c[i] = fp8[g * 8 + i];
-        st_global_v8_na(out_q + g * mxfp8::kGroup, c);
-    }
-    *reinterpret_cast<uint32_t*>(
-        p.out_sf + mxfp8::sf_atom_offset(row, col0 / mxfp8::kGroup, kb_dim)) =
-        sf_word;
+CUTE_DEVICE void st_global_v8_na_ef(void* ptr, const uint32_t (&words)[8]) {
+    constexpr uint64_t kEvictFirst =
+        uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST);
+    asm volatile(
+        "st.global.L1::no_allocate.L2::cache_hint.v8.b32 [%0], "
+        "{%1,%2,%3,%4,%5,%6,%7,%8}, %9;\n" ::"l"(ptr),
+        "r"(words[0]), "r"(words[1]), "r"(words[2]), "r"(words[3]),
+        "r"(words[4]), "r"(words[5]), "r"(words[6]), "r"(words[7]),
+        "l"(kEvictFirst)
+        : "memory");
 }
 
-// Quantizes one 128-dim quarter (4 MXFP8 groups) from packed bf16x2 registers
-// and writes FP8 codes + SfAtom scale word (runs overlapped with next unit).
-template <class C>
-CUTE_DEVICE void quantize_bf16_quarter(const PairMlaParams& p,
-                                       const uint32_t (&qbuf)[C::kOHalf / 2],
-                                       int quarter, int tok_a, bool has_b,
-                                       int t) {
-    const int tok_idx = t / C::kHeads;
-    if (tok_idx == 1 && !has_b) return;
-    const int head = t % C::kHeads;
-    const int token = tok_a + tok_idx;
-    const int hpg_shift = p.hpg_shift;
-    const int hpg_mask = (1 << hpg_shift) - 1;
-    const int hg = head >> hpg_shift;
-    const int row =
-        p.group_major ? hg * p.tokens + token : token * p.groups + hg;
-    const int d = C::kDim << hpg_shift;
-    const int kb_dim = (C::kDim / mxfp8::kGroup) << hpg_shift;
-    const int col0 = (head & hpg_mask) * C::kDim + quarter * 128;
-    uint8_t* const out_q = p.out_q + int64_t(row) * d + col0;
+CUTE_DEVICE void st_global_u32_na_ef(void* ptr, uint32_t v) {
+    constexpr uint64_t kEvictFirst =
+        uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST);
+    asm volatile(
+        "st.global.L1::no_allocate.L2::cache_hint.b32 [%0], %1, %2;\n" ::"l"(
+            ptr),
+        "r"(v), "l"(kEvictFirst)
+        : "memory");
+}
 
-    uint32_t sf_word = 0;
-    CUTLASS_PRAGMA_UNROLL
-    for (int g = 0; g < 4; ++g) {
+// Packs quarter q0 (already quantized in fp8_q0[32]) into Buffer A
+// (sm.qo_stage) and quantizes quarter q0+1 (from qbuf[64]) into Buffer B
+// (sm.pm.stage2), then reshuffles via SMEM so every 4 consecutive lanes emit
+// coalesced 128B full cache-line st.global.L1::no_allocate.v8.b32 writes
+// (256B contiguous per head across q0 and q0+1, 0 SMEM bank conflicts).
+template <class C>
+CUTE_DEVICE void store_two_quarters_coalesced(
+    const PairMlaParams& p, typename C::Smem& sm,
+    const uint32_t (&fp8_q0)[C::kOHalf / 4], uint32_t sf_q0,
+    const uint32_t (&qbuf)[C::kOHalf / 2], int q0, int tok_a, bool has_b,
+    int t) {
+    const uint32_t srow_a = swizzled_row<C>(sm.qo_stage[0], t);
+    cute::for_each(cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q) {
+        constexpr int Q = decltype(q)::value;
+        sts_128b_xor<Q * C::kChunk>(srow_a, fp8_q0[4 * Q], fp8_q0[4 * Q + 1],
+                                    fp8_q0[4 * Q + 2], fp8_q0[4 * Q + 3]);
+    });
+
+    const uint32_t srow_b = swizzled_row<C>(sm.pm.stage2[0], t);
+    uint32_t sf_q1 = 0;
+    cute::for_each(cute::make_int_sequence<4>{}, [&](auto g_tag) {
+        constexpr int G = decltype(g_tag)::value;
         const auto* v = reinterpret_cast<const __nv_bfloat162*>(
-            qbuf + g * (mxfp8::kGroup / 2));
+            qbuf + G * (mxfp8::kGroup / 2));
         const __nv_bfloat162 m = mxfp8::abs_max<mxfp8::kGroup / 2>(v);
         __nv_bfloat162 sc;
         const uint32_t e = exact_ue8m0_scale_bf162(m, sc);
-        sf_word |= e << (8 * g);
-        uint32_t c[mxfp8::kGroup / 4];
+        sf_q1 |= e << (8 * G);
+        uint32_t c[8];
         CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < mxfp8::kGroup / 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             c[i] = mxfp8::e4m3x4(v[2 * i], v[2 * i + 1], sc);
         }
-        st_global_v8_na(out_q + g * mxfp8::kGroup, c);
+        sts_128b_xor<(2 * G) * C::kChunk>(srow_b, c[0], c[1], c[2], c[3]);
+        sts_128b_xor<(2 * G + 1) * C::kChunk>(srow_b, c[4], c[5], c[6], c[7]);
+    });
+
+    const int hpg_shift = p.hpg_shift;
+    const int hpg_mask = (1 << hpg_shift) - 1;
+    const int kb_dim = (C::kDim / mxfp8::kGroup) << hpg_shift;
+    {
+        const int tok_idx = t / C::kHeads;
+        if (tok_idx == 0 || has_b) {
+            const int head = t % C::kHeads;
+            const int token = tok_a + tok_idx;
+            const int hg = head >> hpg_shift;
+            const int row =
+                p.group_major ? hg * p.tokens + token : token * p.groups + hg;
+            const int kb0 =
+                ((head & hpg_mask) * C::kDim + q0 * 128) / mxfp8::kGroup;
+            const int64_t sf_off = mxfp8::sf_atom_offset(row, kb0, kb_dim);
+            st_global_u32_na_ef(p.out_sf + sf_off, sf_q0);
+            st_global_u32_na_ef(
+                p.out_sf + sf_off + cute::cosize_v<mxfp8::SfAtom>, sf_q1);
+        }
     }
-    *reinterpret_cast<uint32_t*>(
-        p.out_sf + mxfp8::sf_atom_offset(row, col0 / mxfp8::kGroup, kb_dim)) =
-        sf_word;
+
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+
+    // Every 4 consecutive lanes (lane_c = 0..3) write 4 x 32 B = 128 B
+    // (one full cache line) via st_global_v8_na_ef; 32 heads per iteration.
+    const int lane_c = t & 3;
+    const int row_base = t >> 2;  // 0..31
+    const int d = C::kDim << hpg_shift;
+    const int64_t tok_stride = int64_t(p.group_major ? 1 : p.groups) * d;
+    const int col0 = ((row_base & 7) ^ (2 * lane_c)) * C::kChunk;
+    const int col1 = ((row_base & 7) ^ (2 * lane_c + 1)) * C::kChunk;
+    const uint8_t* const a0 = sm.qo_stage[0] + row_base * C::kRowPitch + col0;
+    const uint8_t* const a1 = sm.qo_stage[0] + row_base * C::kRowPitch + col1;
+    const uint8_t* const b0 = sm.pm.stage2[0] + row_base * C::kRowPitch + col0;
+    const uint8_t* const b1 = sm.pm.stage2[0] + row_base * C::kRowPitch + col1;
+    const int q_byte = q0 * 128 + lane_c * 32;
+
+    const auto load_v8 = [&](const uint8_t* p0, const uint8_t* p1, int row_off,
+                             uint32_t(&w)[8]) {
+        const uint4 lo = *reinterpret_cast<const uint4*>(p0 + row_off);
+        const uint4 hi = *reinterpret_cast<const uint4*>(p1 + row_off);
+        w[0] = lo.x;
+        w[1] = lo.y;
+        w[2] = lo.z;
+        w[3] = lo.w;
+        w[4] = hi.x;
+        w[5] = hi.y;
+        w[6] = hi.z;
+        w[7] = hi.w;
+    };
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int it = 0; it < 2; ++it) {
+        const int head = it * 32 + row_base;
+        const int hg = head >> hpg_shift;
+        const int h_in_g = head & hpg_mask;
+        const int row0 =
+            p.group_major ? hg * p.tokens + tok_a : tok_a * p.groups + hg;
+        uint8_t* const dst0 =
+            p.out_q + int64_t(row0) * d + h_in_g * C::kDim + q_byte;
+        const int off0 = it * 32 * C::kRowPitch;
+        uint32_t wa0[8], wb0[8];
+        load_v8(a0, a1, off0, wa0);
+        load_v8(b0, b1, off0, wb0);
+        st_global_v8_na_ef(dst0, wa0);
+        st_global_v8_na_ef(dst0 + 128, wb0);
+        if (has_b) {
+            const int off1 = (C::kHeads + it * 32) * C::kRowPitch;
+            uint32_t wa1[8], wb1[8];
+            load_v8(a0, a1, off1, wa1);
+            load_v8(b0, b1, off1, wb1);
+            st_global_v8_na_ef(dst0 + tok_stride, wa1);
+            st_global_v8_na_ef(dst0 + tok_stride + 128, wb1);
+        }
+    }
+    cutlass::arch::fence_view_async_shared();
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
 }
 
-// bf16 (or fused MXFP8 via 2-CTA UMMA) output of an unsplit unit.
-// Runs two back-to-back 2-quarter batches (Q0+Q2 then Q1+Q3) through TMEM
-// O[0..255], drains BF16 results into registers to release o_empty[0..1]
-// immediately, then runs MXFP8 quantization + stores overlapped with mainloop.
+// bf16 (or fused MXFP8 via 2-CTA UMMA + 128B coalesced st_global_v8_na)
+// output of an unsplit unit.
 template <class C>
 CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
                                 typename C::Smem& sm, int tok_a, bool has_b,
@@ -926,43 +994,40 @@ CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
 
         // Batch 2: stage w1 (w1 dies here), pv_warp issues Q1+Q3 UMMAs,
         // quantize Q0/Q2 to 32 FP8 regs, drain Q1/Q3 and release o_empty[0..1],
-        // then emit both FP8 quarters via 3D TMA stores overlapped with
-        // mainloop.
+        // then emit both FP8 quarters via 128B coalesced st_global_v8_na.
         stage_two_quarters<C>(sm, t, w1);
         uint32_t fp8_q0[C::kOHalf / 4];
         uint32_t sf_q0;
         quantize_bf16_to_regs<C>(qbuf, fp8_q0, sf_q0);
         if (cta == 0) {
-            qo_wait<C>(&sm.pm_done[0], 1, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
             tcgen05_before_thread_sync();
             __syncwarp();
             if (t % C::kWarp == 0)
                 cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
-            qo_wait<C>(&sm.pm_done[1], 1, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
             tcgen05_before_thread_sync();
             __syncwarp();
             if (t % C::kWarp == 0)
                 cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
-            store_fp8_quarter<C>(p, fp8_q0, sf_q0, 0, tok_a, has_b, t);
-            quantize_bf16_quarter<C>(p, qbuf, 1, tok_a, has_b, t);
         } else {
-            qo_wait<C>(&sm.pm_done[0], 1, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
             tcgen05_before_thread_sync();
             __syncwarp();
             if (t % C::kWarp == 0)
                 cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
-            qo_wait<C>(&sm.pm_done[1], 1, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
             tcgen05_before_thread_sync();
             __syncwarp();
             if (t % C::kWarp == 0)
                 cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
-            store_fp8_quarter<C>(p, fp8_q0, sf_q0, 2, tok_a, has_b, t);
-            quantize_bf16_quarter<C>(p, qbuf, 3, tok_a, has_b, t);
         }
+        store_two_quarters_coalesced<C>(p, sm, fp8_q0, sf_q0, qbuf, cta * 2,
+                                        tok_a, has_b, t);
     } else {
         const int token = tok_a + cta;
         CUTLASS_PRAGMA_UNROLL
@@ -1434,9 +1499,12 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
     }
     UnitCursor cur = start_cursor<C>(p, sm);
     Unit u, prev;
-    bool more = cur.next<C>(p, sm.unit_lens, u);
+    bool more = false;
     int unit = 0;
     constexpr bool kQst = C::kQst;
+    const auto q_tok_map = [&](const PairMap& m) {
+        return m.a + (cta == 1 && !m.has_b ? 0 : cta);
+    };
     const auto q_tok = [&](const Unit& v) {
         return v.g.a + (cta == 1 && !v.g.has_b ? 0 : cta);
     };
@@ -1453,7 +1521,16 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
             }
         }
     };
-    next_pos(more, u);
+    if constexpr (C::kPostmix) {
+        more = cur.left > 0;
+        if (more && freq_lane<C>(t)) {
+            const int tok = q_tok_map(pair_map<C>(p, cur.pair));
+            qpos = C::kQnr ? load_pos(p, tok) : load_postmix_pos(p, tok);
+        }
+    } else {
+        more = cur.next<C>(p, sm.unit_lens, u);
+        next_pos(more, u);
+    }
     if constexpr (kQst) {
         if (more && t == 0) {
             const int row = q_row(u);
@@ -1486,7 +1563,14 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
                 }
                 next_pos(more_n, nxt);
             } else if constexpr (C::kPostmix) {
-                fetch_q_db<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
+                int pm_row = 0;
+                if (t == 0) {
+                    const int tok = q_tok_map(pair_map<C>(p, cur.pair));
+                    pm_row = C::kQnr ? tok : tok * C::kHeads;
+                    issue_q_pm<C>(maps, sm, pm_row, 0);
+                    issue_q_pm<C>(maps, sm, pm_row, 1);
+                }
+                fetch_q_db_read<C>(maps, sm, pm_row, t, qv);
             } else {
                 fetch_q<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
             }
@@ -1495,13 +1579,26 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
             } else if constexpr (C::kPostmix) {
                 if (freq_lane<C>(t))
                     asm volatile("cp.async.wait_all;" ::: "memory");
-                cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+                cutlass::arch::fence_view_async_shared();
+                qo_sync_after<C>(
+                    xor_words(qv + (C::kQoRounds - 1) * C::kChunksPerBox,
+                              C::kChunksPerBox));
             }
             if (unit > 0) {
                 qo_wait<C>(&sm.q_empty, (unit - 1) & 1, t);
                 tcgen05_after_thread_sync();
             }
             store_q<C>(sm, lane_base, t, qv);
+            if constexpr (C::kPostmix) {
+                // Resolve current unit & next qpos after store_q (qv dead,
+                // qk_warp running, before store_o STGs).
+                cur.next<C>(p, sm.unit_lens, u);
+                if (cur.left > 0 && freq_lane<C>(t)) {
+                    const int ntok = q_tok_map(pair_map<C>(p, cur.pair));
+                    qpos =
+                        C::kQnr ? load_pos(p, ntok) : load_postmix_pos(p, ntok);
+                }
+            }
         }
         if (unit > 0) {
             store_o<C>(p, maps, sm, prev, unit - 1, cta, cluster, lane_base, t,
@@ -1512,6 +1609,8 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
         if constexpr (kQst) {
             more = more_n;
             if (more) u = nxt;
+        } else if constexpr (C::kPostmix) {
+            more = cur.left > 0;
         } else {
             more = cur.next<C>(p, sm.unit_lens, u);
             next_pos(more, u);
