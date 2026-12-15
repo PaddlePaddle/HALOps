@@ -95,6 +95,13 @@ struct GemmKernelTraits {
     static constexpr bool KIsBF16 = KernelConfig_::KIsBF16;
     static constexpr bool KDualM = KernelConfig_::KDualM;
     static constexpr int KGroupM = KernelConfig_::KGroupM;
+    static constexpr bool KBF16TmaStore = KernelConfig_::KBF16TmaStore;
+    static_assert(!KBF16TmaStore ||
+                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
+                   !KDualM && KGroupM == 1 && IsPairUmma && KClusterM == 2 &&
+                   KClusterN == 1 && KBlockM == 256 && KBlockN == 256 &&
+                   !KernelConfig_::KForceEpiNPredicate &&
+                   KernelConfig_::KEpiOp == EpilogueOp::Identity));
     static_assert(KGroupM == 1 ||
                   (KGroupM > 1 && KIsDense && KIsBF16 && !SwapAB &&
                    !UseTileSwizzle && !KDualM && IsPairUmma &&
@@ -119,7 +126,7 @@ struct GemmKernelTraits {
     // Stream-K partials require non-SwapAB traversal and unpredicated N.
     static constexpr bool KSupportsStreamK =
         KernelType == KernelMode::Dense && KIsBF16 && !AddBias && !HasAlpha &&
-        !SwapAB && !KDualM && KGroupM == 1 &&
+        !SwapAB && !KDualM && KGroupM == 1 && !KBF16TmaStore &&
         (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
         !KernelConfig_::KForceEpiNPredicate;
     static constexpr int kItersK = KBlockK / KMmaK;
@@ -618,9 +625,10 @@ struct GemmKernelTraits {
                                      : KBlockN % (2 * kSwapEpiChunk) == 0
                                          ? kSwapEpiChunk
                                          : kMatRows;
+    static constexpr int KBF16StoreCols = 32;
     static constexpr int KEpiRowBytes =
         SwapAB ? KCtaRows * sizeof(TypeD) / KAccColsPerOut
-               : mxfp8::kGroup * sizeof(TypeD);
+               : (KBF16TmaStore ? KBF16StoreCols : mxfp8::kGroup) * sizeof(TypeD);
     static constexpr int KSwapSfRowBytes = KCtaRows / mxfp8::kGroup;
     static constexpr int KSwapAmaxBytes = cutlass::NumWarpsPerWarpGroup *
                                           (KEpiChunk / kMatRows) * kQuad *
@@ -638,9 +646,10 @@ struct GemmKernelTraits {
         KEpiStageOffset + KEpiStageBytes <=
         cutlass::arch::sm100_smem_capacity_bytes;
     static constexpr bool KSwapStaged = SwapAB && !KIsBF16 && KEpiStageFits;
-    static constexpr int KSmemBytes = KSwapStaged || KQuantD
-                                          ? KEpiStageOffset + KEpiStageBytes
-                                          : (int)sizeof(SharedStorage);
+    static constexpr int KSmemBytes =
+        KSwapStaged || KQuantD || KBF16TmaStore
+            ? KEpiStageOffset + KEpiStageBytes
+            : (int)sizeof(SharedStorage);
 
     static void print_args() {}
 };

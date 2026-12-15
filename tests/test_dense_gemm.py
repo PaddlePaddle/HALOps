@@ -462,6 +462,10 @@ def test_gemm_mxfp4_bad_scale_shape():
         pytest.param(1024, 4352, 4096, id="pair224-extra-wave-fallback"),
         pytest.param(14336, 1856, 3584, id="long_grid_tail-14336x1856x3584"),
         pytest.param(16384, 4096, 8192, id="dual_m-16384x4096x8192"),
+        pytest.param(8192, 8192, 1024, id="tma-store-square"),
+        pytest.param(8448, 16384, 1024, id="tma-store-m-fast"),
+        pytest.param(8192, 9216, 1024, id="tma-store-stream-k-fallback"),
+        pytest.param(8192, 8192, 1088, id="tma-store-k-fallback"),
         pytest.param(8192, 7168, 4096, id="group16-two-groups"),
         pytest.param(16384, 7168, 4096, id="group16-four-groups"),
         pytest.param(8192, 6912, 4096, id="group16-stream-k-fallback"),
@@ -476,6 +480,37 @@ def test_gemm_bf16(m, n, k):
         **tol,
         msg=lambda s: f"BF16 dense_gemm m={m}, n={n}, k={k}: {s}",
     )
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("layout", ["aligned", "offset", "strided"])
+def test_gemm_bf16_tma_store(monkeypatch, use_pdl, layout):
+    # Force the new epilogue on any SM count. Exercise buffer reuse across
+    # tiles, a short final K loop and the caller's output view boundaries.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "31")
+    m, n, k = 3072, 4352, 448
+    args, _, ref, tol = make_mode_inputs("bf16", m, n, k)
+    if layout == "strided":
+        buf = torch.full((m, n + 2), 42, dtype=torch.bfloat16)
+        out = buf[:, 1:-1]
+    else:
+        pad = 1 if layout == "offset" else 16
+        buf = torch.full((m * n + 2 * pad,), 42, dtype=torch.bfloat16)
+        out = buf[pad:-pad].view(m, n)
+    dense_gemm(*args, out, mode="bf16", use_pdl=use_pdl)
+    torch.testing.assert_close(out.float(), ref.float(), **tol)
+    if layout == "strided":
+        assert (buf[:, [0, -1]] == 42).all()
+    else:
+        assert (buf[:pad] == 42).all() and (buf[-pad:] == 42).all()
+
+
+@pytest.mark.parametrize("m,n", [(384, 256), (512, 320)])
+def test_gemm_bf16_tma_store_rejects_partial_tile(monkeypatch, m, n):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "31")
+    x, w, _, _, out, _ = make_empty_inputs(m, n, 256, "bf16")
+    with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
+        dense_gemm(x, w, None, None, out, mode="bf16")
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])

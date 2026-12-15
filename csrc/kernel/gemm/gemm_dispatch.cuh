@@ -619,6 +619,7 @@ enum DenseTile : int {
     kPair256x256DualM = Bf16TileId(kBF16_256x256_pair_dual_m),
     kPair256x224 = Bf16TileId(kBF16_256x224_pair),
     kPair256x256Group16 = Bf16TileId(kBF16_256x256_pair_group16),
+    kPair256x256TmaStore = Bf16TileId(kBF16_256x256_pair_tma_store),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
     kPair256x128Ntail = Bf16TileId(kBF16_256x128_pair_ntail),
     kPair256x128P9 = Bf16TileId(kBF16_256x128_pair_p9),
@@ -960,6 +961,27 @@ constexpr bool UseGroup16(int m, int n, int k, int target) {
            20 * tiles > 19 * pairs * CeilDiv(tiles, pairs);
 }
 
+// Use one fewer input stage to double-buffer BF16 output. Keep grids
+// with at least 5% idle time on the existing Stream-K path.
+constexpr bool UseBF16TmaStore(int m, int n, int k, int target) {
+    constexpr auto t = kBF16_256x256_pair_tma_store;
+    if (target != 152 || k != 1024 || m < 8192 || m > 16384 ||
+        n < 8192 || n > 32768 || m % t.block_m || n % t.block_n) {
+        return false;
+    }
+    const int pairs = target / 2;
+    // In M-fast order, direct stores were faster when each wave covers
+    // exactly two full columns of tiles. Keep TMA for N-fast traversal.
+    if (m < n && 2 * (m / t.block_m) == pairs) {
+        return false;
+    }
+    const int tiles = (m / t.block_m) * (n / t.block_n);
+    return 20 * tiles > 19 * pairs * CeilDiv(tiles, pairs);
+}
+
+static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
+static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
+
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
@@ -974,6 +996,9 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
         }
         if (PreferPair192(cfg, m, n, k, target)) {
             return kPair256x192;
+        }
+        if (cfg == kPair256x256P7 && UseBF16TmaStore(m, n, k, target)) {
+            return kPair256x256TmaStore;
         }
         return cfg == kPair256x256P7 && UseGroup16(m, n, k, target)
                    ? kPair256x256Group16

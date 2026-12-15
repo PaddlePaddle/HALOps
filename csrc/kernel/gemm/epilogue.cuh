@@ -140,7 +140,17 @@ class CollectiveEpilogue {
         const int64_t d_ld =
             batch ? (args.batch_out_bmn ? q_n : num_experts * q_n) : q_n;
         cute::TmaDescriptor d_desc{};
-        if constexpr (KQuantD && !SwapAB) {
+        if constexpr (KBF16TmaStore) {
+            TORCH_CHECK(reinterpret_cast<uintptr_t>(args.ptr_d) % 16 == 0,
+                        "BF16 TMA store requires 16-byte aligned output");
+            EncodeTmaDesc<2>(
+                &d_desc, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, args.ptr_d,
+                {static_cast<cuuint64_t>(n), static_cast<cuuint64_t>(m)},
+                {static_cast<cuuint64_t>(d_ld) * sizeof(TypeD)},
+                {KernelTraits::KBF16StoreCols, KTileRows},
+                CU_TENSOR_MAP_SWIZZLE_64B, "BF16 D",
+                CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        } else if constexpr (KQuantD && !SwapAB) {
             EncodeTmaDesc<3>(
                 &d_desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, args.ptr_d,
                 {static_cast<cuuint64_t>(q_n), static_cast<cuuint64_t>(rows),
@@ -406,10 +416,45 @@ class CollectiveEpilogue {
     static constexpr int KVec = sizeof(uint4);
     static constexpr bool KAct = KernelTraits::KEpiOp == EpilogueOp::Sigmoid;
     static constexpr bool KQuantD = KernelTraits::KQuantD;
+    static constexpr bool KBF16TmaStore = KernelTraits::KBF16TmaStore;
     static constexpr bool KGateMul = KernelTraits::KGateMul;
     static constexpr bool KGlu = KernelTraits::KGlu;
     static constexpr int KAccColsPerOut = KernelTraits::KAccColsPerOut;
     static constexpr int KEpilogueWgs = KernelTraits::KEpilogueWarpGroupCount;
+
+    // Each warp group stages four 128x32 boxes in two alternating buffers.
+    CUTLASS_DEVICE static void store_bf16(
+        Params const& params, TypeD const* values, uint8_t* stage, int wg,
+        int tx, int row, int col) {
+        constexpr int cols = KernelTraits::KBF16StoreCols;
+        constexpr int vecs = cols * sizeof(TypeD) / sizeof(uint4);
+        static_assert(cols == 32 && vecs == 4 && KTileRows == 128);
+        // 64-byte TMA swizzle: adjacent pairs of rows share an XOR mask.
+        const int mask = (tx >> 1) & 3;
+        CUTLASS_PRAGMA_UNROLL
+        for (int part = 0; part < 4; ++part) {
+            auto* buf = stage + (part % 2) * KernelTraits::KEpiBufBytes;
+            CUTLASS_PRAGMA_UNROLL
+            for (int v = 0; v < vecs; ++v) {
+                uint4 data;
+                __builtin_memcpy(&data, values + part * cols + v * 8,
+                                 sizeof(data));
+                reinterpret_cast<uint4*>(buf)[tx * vecs + (v ^ mask)] = data;
+            }
+            cutlass::arch::fence_view_async_shared();
+            // Finish reading the other buffer before any writer reuses it.
+            if (tx == 0) {
+                cute::tma_store_wait<0>();
+            }
+            cutlass::arch::NamedBarrier::sync(
+                cutlass::NumThreadsPerWarpGroup, KEpiBarrier + wg);
+            if (tx == 0) {
+                cute::SM90_TMA_STORE_2D::copy(&params.d_desc, buf,
+                                              col + part * cols, row);
+                cute::tma_store_arrive();
+            }
+        }
+    }
 
     template <class TmemStorage>
     CUTLASS_DEVICE void epilogue_swap(Params const& epilogue_params,
@@ -880,7 +925,7 @@ class CollectiveEpilogue {
                                    wg * 2 * KernelTraits::KEpiBufBytes;
             const int st_off = tx * kGroup;
             const int st_x = (tx / (kBankBytes / kGroup)) % 2 * KVec;
-            const bool issuer = KQuantD && tx == 0;
+            const bool issuer = (KQuantD || KBF16TmaStore) && tx == 0;
             if (issuer) {
                 cute::prefetch_tma_descriptor(&epilogue_params.d_desc);
             }
@@ -1127,16 +1172,23 @@ class CollectiveEpilogue {
                                 d[i] = d[i] + static_cast<TypeD>(thr_rC_sub[i]);
                             }
                         }
-                        const auto dst_tile = cute::make_tensor(
-                            dst_sub.data() + row_shift, dst_sub.layout());
-                        store_rows(tiled_r2g, src_sub,
-                                   dst_tile((cute::_, cute::_), cute::_,
-                                            cute::_, cute::Int<0>{}, sub_idx,
-                                            block_m_idx, n_idx),
-                                   dst_coords_sub((cute::_, cute::_), cute::_,
-                                                  cute::_, cute::Int<0>{},
-                                                  sub_idx, block_m_idx, n_idx),
-                                   clip_rows(rows));
+                        if constexpr (KBF16TmaStore) {
+                            static_assert(!KStreamK && kUnits == 1 &&
+                                          kN == 128 && kCols == 128);
+                            store_bf16(epilogue_params, d.data(), stage, wg, tx,
+                                       block_m_idx * KTileRows, col0);
+                        } else {
+                            const auto dst_tile = cute::make_tensor(
+                                dst_sub.data() + row_shift, dst_sub.layout());
+                            store_rows(tiled_r2g, src_sub,
+                                       dst_tile((cute::_, cute::_), cute::_,
+                                                cute::_, cute::Int<0>{}, sub_idx,
+                                                block_m_idx, n_idx),
+                                       dst_coords_sub((cute::_, cute::_), cute::_,
+                                                      cute::_, cute::Int<0>{},
+                                                      sub_idx, block_m_idx, n_idx),
+                                       clip_rows(rows));
+                        }
                     }
                 };
                 const bool ovlp_wg =
