@@ -30,6 +30,17 @@
 #include "kernel/mla/mla_host_utils.h"
 #include "kernel/mla/prefill_pair_mla_kernel.cuh"
 
+namespace halops {
+
+std::vector<torch::Tensor> VhaPostmixQuant(
+    const torch::Tensor& o, const torch::Tensor& mix,
+    const torch::Tensor& freqs, const torch::Tensor& positions,
+    const int64_t groups, const bool group_major, const bool use_pdl,
+    const std::optional<torch::Tensor>& output_quant,
+    const std::optional<torch::Tensor>& output_sf);
+
+}  // namespace halops
+
 namespace halops::mla::prefill_pair {
 
 constexpr int64_t kFp8PoolRow = kPoolRowBytes<KvFmtFp8>;
@@ -385,16 +396,193 @@ torch::Tensor prefill_pair_mla(
     const bool qst = (dq.ld[0] + dq.ld[1] + T::kTile - 1) / T::kTile <=
                      PairSchedTraits::kQstMaxTiles;
     using Kernel = void (*)(PairMlaParams, PairMlaMaps);
-    constexpr Kernel kKernels[2][2] = {{pair_mla_kernel<false, false, Dims>,
-                                        pair_mla_kernel<false, true, Dims>},
-                                       {pair_mla_kernel<true, false, Dims>,
-                                        pair_mla_kernel<true, true, Dims>}};
+    constexpr Kernel kKernels[2][2] = {
+        {pair_mla_kernel<false, false, false, Dims>,
+         pair_mla_kernel<false, true, false, Dims>},
+        {pair_mla_kernel<true, false, false, Dims>,
+         pair_mla_kernel<true, true, false, Dims>}};
     const Kernel kernel = kKernels[qst][qnr];
-    const int smem_bytes = qst ? Cfg<true, false, Dims>::kSmemBytes
-                               : Cfg<false, false, Dims>::kSmemBytes;
+    const int smem_bytes = qst ? Cfg<true, false, false, Dims>::kSmemBytes
+                               : Cfg<false, false, false, Dims>::kSmemBytes;
     launch_attention<T, Dims>(p, maps, ws, max_clusters, stream, kernel,
                               smem_bytes, use_pdl);
     return out;
+}
+
+template <class T>
+void check_postmix_inputs(const torch::Tensor& mix,
+                          const torch::Tensor& postmix_freqs,
+                          const torch::Tensor& postmix_positions,
+                          int64_t tokens, int64_t groups) {
+    TORCH_CHECK(mix.sizes() == torch::IntArrayRef({T::kHeads, T::kHeads}) &&
+                    mix.scalar_type() == torch::kBFloat16 &&
+                    mix.is_contiguous(),
+                "mix must be a contiguous bfloat16 [64, 64] tensor");
+    const bool cplx = postmix_freqs.scalar_type() == torch::kComplexFloat;
+    TORCH_CHECK((cplx || postmix_freqs.scalar_type() == torch::kFloat) &&
+                    postmix_freqs.is_contiguous() && postmix_freqs.dim() == 2 &&
+                    postmix_freqs.size(1) * (cplx ? 2 : 1) == T::kQRopeDims,
+                "postmix_freqs must be contiguous complex64 [P, 32] or "
+                "float32 [P, 64]");
+    TORCH_CHECK((postmix_positions.scalar_type() == torch::kLong ||
+                 postmix_positions.scalar_type() == torch::kInt) &&
+                    postmix_positions.is_contiguous() &&
+                    postmix_positions.numel() == tokens,
+                "postmix_positions must be contiguous int64 / int32 [T]");
+    TORCH_CHECK(groups > 0 && T::kHeads % groups == 0, "groups must divide ",
+                T::kHeads, ", got ", groups);
+}
+
+template <class Dims>
+std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
+    const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+    const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
+    const torch::Tensor& c128_k_cache, const torch::Tensor& c128_indices,
+    const torch::Tensor& c128_lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
+    const torch::Tensor& mix, const torch::Tensor& postmix_freqs,
+    const torch::Tensor& postmix_positions, const int64_t groups,
+    const bool group_major, const bool use_pdl, const int64_t swa_shift,
+    const std::optional<torch::Tensor>& q_positions,
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps) {
+    using T = PairMlaTraits<Dims>;
+    const CudaDeviceGuard device_guard(q.device());
+    const int64_t row_bytes =
+        check_inputs<T>(q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache,
+                        c128_indices, c128_lengths, attn_sink, cu_seqlens,
+                        cu_pairs, swa_shift, q_positions, q_freqs);
+    const int64_t tokens = q.size(0);
+    check_postmix_inputs<T>(mix, postmix_freqs, postmix_positions, tokens,
+                            groups);
+    const int64_t d = (T::kHeads / groups) * T::kDim;
+    const int64_t total_rows = groups * tokens;
+    const int64_t m_sf = AlignSfM(int(total_rows));
+    const std::vector<int64_t> q_shape =
+        group_major ? std::vector<int64_t>{groups, tokens, d}
+                    : std::vector<int64_t>{tokens, groups, d};
+    torch::Tensor xq =
+        torch::empty(q_shape, q.options().dtype(torch::kFloat8_e4m3fn));
+    torch::Tensor xsf = torch::empty({m_sf, d / mxfp8::kGroup},
+                                     q.options().dtype(torch::kByte));
+    if (tokens == 0) return {xq, xsf};
+
+    const bool qnr = q_positions.has_value();
+    const int max_clusters = GetSmCount() / 2;
+    TORCH_CHECK(max_clusters <= PairSchedTraits::kMaxClusters,
+                "more SMs than the pair kernel schedules");
+    const int n_req = int(cu_seqlens.numel() - 1);
+    const int64_t pairs = (tokens + n_req) / 2;
+    const bool combine = 2 * pairs <= max_clusters;
+
+    PredqParams dq{};
+    PairMlaParams p{};
+    PairMlaMaps maps{};
+    set_pool<T>(dq, 0, c128_k_cache, c128_indices, c128_lengths);
+    set_pool<T>(dq, 1, swa_k_cache, swa_indices, swa_lengths);
+    p.len[0] = dq.len[0];
+    p.len[1] = dq.len[1];
+    p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
+    p.sink = attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
+    p.tokens = int(tokens);
+    p.swa_shift = int(swa_shift);
+    p.cu_seqlens = cu_seqlens.data_ptr<int>();
+    p.cu_pairs = cu_pairs.data_ptr<int>();
+    p.n_req = n_req;
+    p.scale_log2 = float(softmax_scale) * CUDART_L2E_F;
+    dq.tokens = p.tokens;
+    dq.swa_shift = p.swa_shift;
+    dq.cu_seqlens = p.cu_seqlens;
+    dq.n_req = p.n_req;
+    if (qnr) {
+        p.q_stride = q.stride(0);
+        p.q_pos = q_positions->data_ptr();
+        p.pos64 = q_positions->scalar_type() == torch::kLong;
+        p.q_freqs = reinterpret_cast<const float*>(q_freqs->data_ptr());
+        p.q_eps = float(q_norm_eps);
+        EncodeTmaDesc<3>(
+            &maps.q, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.q,
+            {uint64_t(T::kDim), uint64_t(T::kHeads), uint64_t(tokens)},
+            {uint64_t(T::kDim) * sizeof(__nv_bfloat16),
+             uint64_t(p.q_stride) * sizeof(__nv_bfloat16)},
+            {uint32_t(T::kQBoxDims), uint32_t(T::kHeads), 1u},
+            CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla raw q");
+    } else {
+        EncodeTmaDesc<2>(&maps.q, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.q,
+                         {uint64_t(T::kDim), uint64_t(tokens * T::kHeads)},
+                         {uint64_t(T::kDim) * sizeof(__nv_bfloat16)},
+                         {uint32_t(T::kQBoxDims), uint32_t(T::kHeads)},
+                         CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla q");
+    }
+
+    const int64_t rows = predq_rows<T>(dq);
+    const int64_t swa_rows =
+        tokens * swa_shift + int64_t(p.n_req) * (dq.ld[1] - swa_shift);
+    TORCH_CHECK(swa_rows + T::kTile < (int64_t(1) << 31),
+                "native SWA predq workspace exceeds int32 row addressing");
+    const Workspace& ws = workspace<T>(q, max_clusters, rows, swa_rows, tokens);
+    const cudaStream_t stream = GetCurrentCUDAStream(q);
+    if (row_bytes == kFp4PoolRow) {
+        predequant_kv<PairMlaTraits<Dims, KvFmtFp4>>(dq, maps, ws, rows,
+                                                     swa_rows, stream, use_pdl);
+    } else {
+        predequant_kv<T>(dq, maps, ws, rows, swa_rows, stream, use_pdl);
+    }
+    p.row0[0] = dq.c128_base;
+    p.row0[1] = dq.swa_base;
+    const bool qst = (dq.ld[0] + dq.ld[1] + T::kTile - 1) / T::kTile <=
+                     PairSchedTraits::kQstMaxTiles;
+    using Kernel = void (*)(PairMlaParams, PairMlaMaps);
+
+    if (combine) {
+        const int bf16_smem = qst ? Cfg<true, false, false, Dims>::kSmemBytes
+                                  : Cfg<false, false, false, Dims>::kSmemBytes;
+        torch::Tensor o_tmp =
+            torch::empty({tokens, T::kHeads, T::kDim}, q.options());
+        p.out = reinterpret_cast<__nv_bfloat16*>(o_tmp.data_ptr());
+        EncodeTmaDesc<2>(&maps.out, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.out,
+                         {uint64_t(T::kDim), uint64_t(tokens * T::kHeads)},
+                         {uint64_t(T::kDim) * sizeof(__nv_bfloat16)},
+                         {uint32_t(T::kQBoxDims), uint32_t(T::kHeads)},
+                         CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla out");
+        constexpr Kernel kBf16Kernels[2][2] = {
+            {pair_mla_kernel<false, false, false, Dims>,
+             pair_mla_kernel<false, true, false, Dims>},
+            {pair_mla_kernel<true, false, false, Dims>,
+             pair_mla_kernel<true, true, false, Dims>}};
+        launch_attention<T, Dims>(p, maps, ws, max_clusters, stream,
+                                  kBf16Kernels[qst][qnr], bf16_smem, use_pdl);
+        const torch::Tensor freqs_f32 =
+            postmix_freqs.scalar_type() == torch::kComplexFloat
+                ? torch::view_as_real(postmix_freqs)
+                      .reshape({postmix_freqs.size(0), T::kQRopeDims})
+                : postmix_freqs;
+        return halops::VhaPostmixQuant(o_tmp, mix, freqs_f32, postmix_positions,
+                                       groups, group_major, use_pdl, xq, xsf);
+    }
+
+    p.mix = reinterpret_cast<const __nv_bfloat16*>(mix.data_ptr());
+    p.postmix_pos = postmix_positions.data_ptr();
+    p.postmix_pos64 = postmix_positions.scalar_type() == torch::kLong;
+    p.postmix_freqs = reinterpret_cast<const float*>(postmix_freqs.data_ptr());
+    p.postmix_same_rope =
+        (qnr && p.q_pos == p.postmix_pos && p.pos64 == p.postmix_pos64 &&
+         p.q_freqs == p.postmix_freqs)
+            ? 1
+            : 0;
+    p.groups = int(groups);
+    p.hpg_shift = __builtin_ctz(int(T::kHeads / groups));
+    p.group_major = group_major ? 1 : 0;
+    p.out_q = reinterpret_cast<uint8_t*>(xq.data_ptr());
+    p.out_sf = xsf.data_ptr<uint8_t>();
+
+    const int fused_smem = Cfg<false, false, true, Dims>::kSmemBytes;
+    constexpr Kernel kFusedKernels[2] = {
+        pair_mla_kernel<false, false, true, Dims>,
+        pair_mla_kernel<false, true, true, Dims>};
+    launch_attention<T, Dims>(p, maps, ws, max_clusters, stream,
+                              kFusedKernels[qnr], fused_smem, use_pdl);
+    return {xq, xsf};
 }
 
 }  // namespace halops::mla::prefill_pair
@@ -420,6 +608,31 @@ torch::Tensor PrefillPairMla(
     return mla::prefill_pair::prefill_pair_mla<mla::ModelDims>(
         q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
         c128_lengths, attn_sink, softmax_scale, cu_seqlens, cu_pairs, use_pdl,
+        swa_shift, q_positions, q_freqs, q_norm_eps);
+}
+
+std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
+    const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+    const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
+    const torch::Tensor& c128_k_cache, const torch::Tensor& c128_indices,
+    const torch::Tensor& c128_lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
+    const torch::Tensor& mix, const torch::Tensor& postmix_freqs,
+    const torch::Tensor& postmix_positions, const int64_t groups,
+    const bool group_major, const bool use_pdl, const int64_t swa_shift,
+    const std::optional<torch::Tensor>& q_positions,
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps) {
+    const int64_t heads = q.dim() >= 3 ? q.size(-2) : 0;
+    const int64_t dim = q.dim() >= 3 ? q.size(-1) : 0;
+    TORCH_CHECK(heads == mla::ModelDims::Heads && dim == mla::ModelDims::DimQ,
+                "prefill_pair_mla_postmix_quant: unsupported q dims "
+                "[heads, dim] = [",
+                heads, ", ", dim, "], supported: [64, 512]");
+    return mla::prefill_pair::prefill_pair_mla_postmix_quant<mla::ModelDims>(
+        q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
+        c128_lengths, attn_sink, softmax_scale, cu_seqlens, cu_pairs, mix,
+        postmix_freqs, postmix_positions, groups, group_major, use_pdl,
         swa_shift, q_positions, q_freqs, q_norm_eps);
 }
 

@@ -30,17 +30,28 @@ template <class T>
 struct QBufs<T, true> {
     alignas(T::kAtomBytes)
         uint8_t q_stage[2][2][T::kQBoxBytes];  // [round % 2][dims half]
-    uint64_t qb_full[2];
 };
 
-template <class T, bool kQst>
+// kPostmix: [64, 64] VHA mix matrix + second 16 KB quarter buffer for 2-CTA
+// UMMA.
+template <class T, bool kPostmix>
+struct MixBuf {};
+template <class T>
+struct MixBuf<T, true> {
+    alignas(T::kAtomBytes) uint8_t mix[T::kHeads * T::kRowPitch];
+    alignas(T::kAtomBytes) uint8_t stage2[2][T::kQBoxBytes];
+};
+
+template <class T, bool kQst, bool kPostmix = false>
 struct PairMlaSmemT {
     alignas(T::kAtomBytes) uint8_t kv[T::kKvStages][T::kStageBytes];
     alignas(T::kAtomBytes) uint8_t p[2][T::kHeads * T::kRowPitch];
     alignas(T::kAtomBytes) uint8_t qo_stage[2][T::kQBoxBytes];  // [dims half]
+    MixBuf<T, kPostmix> pm;
     QBufs<T, kQst> qb;
     alignas(T::kChunk) float xchg[T::kWarpGroup][T::kHalf];
-    alignas(T::kChunk) float qfreq[T::kQRopeDims];  // kQnr: the unit's RoPE
+    alignas(T::kChunk) float qfreq[2][T::kQRopeDims];  // kQnr/kPostmix: per
+                                                       // unit parity RoPE
     float rs[2][T::kHeads];  // kQnr: scale_log2 / rms per head and unit parity
     // bit j of word w: key 32w + j is valid for this CTA's token / has a row
     uint32_t valid[T::kIdxStages][T::kIndexWarps];
@@ -57,6 +68,8 @@ struct PairMlaSmemT {
     int bound[PairSchedTraits::kMaxClusters + 1];
     uint64_t q_full, q_empty, o_full, o_empty[2], merge_full[T::kMergeBuf];
     uint64_t qs_full;  // a Q round landed in qo_stage (not used by kQst)
+    uint64_t qb_full[2];
+    uint64_t pm_stage_ready, pm_done[2];
     uint64_t ml_full[2], ml_empty[2];
     uint64_t rs_full[2];  // kQnr: rs[b] written
     uint64_t idx_full[T::kIdxStages], idx_empty[T::kIdxStages];
@@ -66,15 +79,18 @@ struct PairMlaSmemT {
     uint32_t tmem_base;
 };
 
-// kQst: Q buffers for short pairs; kQnr: fused q_norm_rope.
-template <bool kQstV, bool kQnrV, class Dims = ModelDims>
+// kQst: Q buffers for short pairs; kQnr: fused q_norm_rope;
+// kPostmix: fused inverse_rope + VHA postmix + MXFP8 quant.
+template <bool kQstV, bool kQnrV, bool kPostmixV = false,
+          class Dims = ModelDims>
 struct Cfg : PairMlaTraits<Dims> {
     using Traits = PairMlaTraits<Dims>;
     static constexpr bool kQst = kQstV;
     static constexpr bool kQnr = kQnrV;
-    using Smem = PairMlaSmemT<Traits, kQstV>;
+    static constexpr bool kPostmix = kPostmixV;
+    using Smem = PairMlaSmemT<Traits, kQstV, kPostmixV>;
     static constexpr int kSmemBytes = sizeof(Smem) + Traits::kAtomBytes;
-    static_assert(kSmemBytes <= Sm100::SmemPerCtaMax);
+    static_assert((kQstV && kPostmixV) || kSmemBytes <= Sm100::SmemPerCtaMax);
 };
 
 struct PairMlaMaps {
@@ -121,6 +137,17 @@ struct PairMlaParams {
     int pos64;
     const float* q_freqs;  // [max_pos, 64] fp32, (re, im) interleaved
     float q_eps;
+    // kPostmix: fused inverse_rope + [64, 64] postmix + MXFP8 quant.
+    const __nv_bfloat16* mix;
+    const void* postmix_pos;
+    int postmix_pos64;
+    const float* postmix_freqs;
+    int postmix_same_rope;
+    int groups;
+    int hpg_shift;
+    int group_major;
+    uint8_t* out_q;
+    uint8_t* out_sf;
 };
 
 // Native predq: both quantized KV pools (FP8/FP4) and the workspace it fills.

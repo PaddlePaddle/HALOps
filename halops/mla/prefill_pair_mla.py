@@ -14,13 +14,13 @@
 # limitations under the License.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
 import halops.halops_kernel as halops_kernel
 
-__all__ = ["prefill_pair_mla"]
+__all__ = ["prefill_pair_mla", "prefill_pair_mla_postmix_quant"]
 
 
 def prefill_pair_mla(
@@ -137,3 +137,57 @@ def prefill_pair_mla(
         q_freqs,
         q_norm_eps,
     )
+
+
+def prefill_pair_mla_postmix_quant(
+    q: torch.Tensor,
+    swa_k_cache: torch.Tensor,
+    swa_indices: torch.Tensor,
+    swa_lengths: torch.Tensor,
+    c128_k_cache: torch.Tensor,
+    c128_indices: torch.Tensor,
+    c128_lengths: torch.Tensor,
+    attn_sink: Optional[torch.Tensor],
+    softmax_scale: float,
+    cu_seqlens: torch.Tensor,
+    cu_pairs: torch.Tensor,
+    mix: torch.Tensor,
+    postmix_freqs: torch.Tensor,
+    postmix_positions: torch.Tensor,
+    groups: int = 8,
+    group_major: bool = True,
+    use_pdl: bool = True,
+    swa_shift: int = 1,
+    q_positions: Optional[torch.Tensor] = None,
+    q_freqs: Optional[torch.Tensor] = None,
+    q_norm_eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``prefill_pair_mla`` + inverse RoPE + VHA postmix + MXFP8 quant.
+
+    Returns ``(xq, xsf)`` identical to running ``prefill_pair_mla`` followed by
+    ``vha_postmix_quant(..., groups=groups, group_major=group_major)``.
+    """
+    xq, xsf = halops_kernel.prefill_pair_mla_postmix_quant(
+        q,
+        swa_k_cache,
+        swa_indices,
+        swa_lengths,
+        c128_k_cache,
+        c128_indices,
+        c128_lengths,
+        attn_sink,
+        softmax_scale,
+        cu_seqlens,
+        cu_pairs,
+        mix,
+        postmix_freqs,
+        postmix_positions,
+        groups,
+        group_major,
+        use_pdl,
+        swa_shift,
+        q_positions,
+        q_freqs,
+        q_norm_eps,
+    )
+    return xq, xsf

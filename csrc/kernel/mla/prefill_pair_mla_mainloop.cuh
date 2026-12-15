@@ -366,6 +366,41 @@ CUTE_DEVICE void pv_warp(const PairMlaParams& p, typename C::Smem& sm,
             if (k == u.n - 1) {
                 cutlass::arch::umma_arrive_multicast_2x1SM(&sm.o_full,
                                                            C::kBothCtas);
+                if constexpr (C::kPostmix) {
+                    if (!u.split) {
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int batch = 0; batch < 2; ++batch) {
+                            cutlass::arch::ClusterBarrier::wait(
+                                &sm.pm_stage_ready, batch);
+                            tcgen05_after_thread_sync();
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int ks = 0; ks < C::kPvSteps; ++ks) {
+                                Mma::fma(sw128_desc<C, cute::UMMA::Major::K>(
+                                             sm.pm.mix + ks * C::kKStepBytes),
+                                         sw128_desc<C, cute::UMMA::Major::MN>(
+                                             sm.qo_stage[0] +
+                                             ks * C::kUmmaK * C::kRowPitch),
+                                         tmem + C::kTmemO, ks > 0, idesc);
+                            }
+                            __syncwarp();
+                            cutlass::arch::umma_arrive_multicast_2x1SM(
+                                &sm.pm_done[0], C::kBothCtas);
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int ks = 0; ks < C::kPvSteps; ++ks) {
+                                Mma::fma(sw128_desc<C, cute::UMMA::Major::K>(
+                                             sm.pm.mix + ks * C::kKStepBytes),
+                                         sw128_desc<C, cute::UMMA::Major::MN>(
+                                             sm.pm.stage2[0] +
+                                             ks * C::kUmmaK * C::kRowPitch),
+                                         tmem + C::kTmemO + C::kOHalf, ks > 0,
+                                         idesc);
+                            }
+                            __syncwarp();
+                            cutlass::arch::umma_arrive_multicast_2x1SM(
+                                &sm.pm_done[1], C::kBothCtas);
+                        }
+                    }
+                }
             }
         }
     }
