@@ -275,6 +275,12 @@
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.mla_output_proj" title="halops.mla_output_proj"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_output_proj</span></code></a></p></td>
 <td><p>MLA output projection after an <code class="docutils literal notranslate"><span class="pre">mla_attention</span></code> launch, on SM100.</p></td>
 </tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.gated_output_proj" title="halops.gated_output_proj"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gated_output_proj</span></code></a></p></td>
+<td><p>Zero-Split-K persistent MXFP8 <code class="docutils literal notranslate"><span class="pre">wo_a</span> <span class="pre">+</span> <span class="pre">sigmoid-gate</span> <span class="pre">quant</span> <span class="pre">+</span> <span class="pre">wo_b</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.vha_gated_output_proj" title="halops.vha_gated_output_proj"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_gated_output_proj</span></code></a></p></td>
+<td><p>Two-kernel PDL HCA output projection chain.</p></td>
+</tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#halops.mla_workspace" title="halops.mla_workspace"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mla_workspace</span></code></a></p></td>
 <td><p>Allocate the gmem workspace of <code class="docutils literal notranslate"><span class="pre">mla_attention_plan</span></code>, <code class="docutils literal notranslate"><span class="pre">mla_attention</span></code> and <code class="docutils literal notranslate"><span class="pre">mla_output_proj</span></code>.</p></td>
 </tr>
@@ -659,6 +665,123 @@ launch.</p></li>
 </dd></dl>
 
 </section>
+<section class="api-entry" id="gated-output-proj">
+<h2>gated_output_proj<a class="headerlink" href="#gated-output-proj" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.gated_output_proj">
+<span class="sig-name descname"><span class="pre">gated_output_proj</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">xq</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">xsf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_a_weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_a_sf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">gate</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_b_weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_b_sf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">out</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">olora_fp8</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">olora_sf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">flags</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">clear_flags</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.gated_output_proj" title="Link to this definition">¶</a></dt>
+<dd><p>Zero-Split-K persistent MXFP8 <code class="docutils literal notranslate"><span class="pre">wo_a</span> <span class="pre">+</span> <span class="pre">sigmoid-gate</span> <span class="pre">quant</span> <span class="pre">+</span> <span class="pre">wo_b</span></code>.</p>
+<p>Computes <code class="docutils literal notranslate"><span class="pre">out</span> <span class="pre">=</span> <span class="pre">wo_b(quant(wo_a(xq)</span> <span class="pre">*</span> <span class="pre">sigmoid(gate)))</span></code> bit-identically to
+<code class="docutils literal notranslate"><span class="pre">batch_gemm(...,</span> <span class="pre">epilogue=EpilogueOp.SigmoidGateMulQuant)</span> <span class="pre">-&gt;</span> <span class="pre">dense_gemm(...)</span></code>
+for <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">&lt;=</span> <span class="pre">T</span> <span class="pre">&lt;=</span> <span class="pre">512</span></code> on devices with compute capability <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">10.0</span></code>.
+Writes <code class="docutils literal notranslate"><span class="pre">out</span></code> in place and returns it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>xq</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn <code class="docutils literal notranslate"><span class="pre">[G,</span> <span class="pre">AlignSfM(T),</span> <span class="pre">D]</span></code>.</p></li>
+<li><p><strong>xsf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 scale factors for <code class="docutils literal notranslate"><span class="pre">xq</span></code>.</p></li>
+<li><p><strong>wo_a_weight</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn <code class="docutils literal notranslate"><span class="pre">[G,</span> <span class="pre">R,</span> <span class="pre">D]</span></code>.</p></li>
+<li><p><strong>wo_a_sf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 scale factors for <code class="docutils literal notranslate"><span class="pre">wo_a_weight</span></code>.</p></li>
+<li><p><strong>gate</strong> (<em>torch.Tensor</em>) – Row-contiguous 32-byte-aligned bfloat16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">G</span> <span class="pre">*</span> <span class="pre">R]</span></code> gate logits.</p></li>
+<li><p><strong>wo_b_weight</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">G</span> <span class="pre">*</span> <span class="pre">R]</span></code>.</p></li>
+<li><p><strong>wo_b_sf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 scale factors for <code class="docutils literal notranslate"><span class="pre">wo_b_weight</span></code>.</p></li>
+<li><p><strong>out</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned bfloat16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> output written in place.</p></li>
+<li><p><strong>olora_fp8</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn workspace with at
+least <code class="docutils literal notranslate"><span class="pre">AlignSfM(T)</span> <span class="pre">*</span> <span class="pre">G</span> <span class="pre">*</span> <span class="pre">R</span></code> elements.</p></li>
+<li><p><strong>olora_sf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 workspace with at least
+<code class="docutils literal notranslate"><span class="pre">AlignSfM(T)</span> <span class="pre">*</span> <span class="pre">(G</span> <span class="pre">*</span> <span class="pre">R</span> <span class="pre">//</span> <span class="pre">32)</span></code> elements.</p></li>
+<li><p><strong>flags</strong> (<em>torch.Tensor</em>) – Contiguous int32 barrier workspace with at least 64 elements.</p></li>
+<li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
+<li><p><strong>clear_flags</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, asynchronously zero <code class="docutils literal notranslate"><span class="pre">flags</span></code> before launch.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The <code class="docutils literal notranslate"><span class="pre">out</span></code> tensor written in place.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>torch.Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+</section>
+<section class="api-entry" id="vha-gated-output-proj">
+<h2>vha_gated_output_proj<a class="headerlink" href="#vha-gated-output-proj" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.vha_gated_output_proj">
+<span class="sig-name descname"><span class="pre">vha_gated_output_proj</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">o</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">mix</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">freqs</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">positions</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_a_weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_a_sf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">gate</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_b_weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">wo_b_sf</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">out</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">olora_fp8</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">olora_sf</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">flags</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">groups</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">8</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.vha_gated_output_proj" title="Link to this definition">¶</a></dt>
+<dd><p>Two-kernel PDL HCA output projection chain.</p>
+<p>Runs <code class="docutils literal notranslate"><span class="pre">vha_postmix_quant(...,</span> <span class="pre">pad_group_rows=True,</span> <span class="pre">clear_flags=flags)</span></code>
+followed by <code class="docutils literal notranslate"><span class="pre">gated_output_proj(...,</span> <span class="pre">clear_flags=False)</span></code>, writing <code class="docutils literal notranslate"><span class="pre">out</span></code>
+in place and returning it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>o</strong> (<em>torch.Tensor</em>) – Contiguous CUDA bfloat16 attention output <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">64,</span> <span class="pre">512]</span></code>.</p></li>
+<li><p><strong>mix</strong> (<em>torch.Tensor</em>) – Contiguous CUDA bfloat16 <code class="docutils literal notranslate"><span class="pre">[64,</span> <span class="pre">64]</span></code> head-mixing matrix.</p></li>
+<li><p><strong>freqs</strong> (<em>torch.Tensor</em>) – Contiguous CUDA float32 <code class="docutils literal notranslate"><span class="pre">[max_pos,</span> <span class="pre">64]</span></code> RoPE <code class="docutils literal notranslate"><span class="pre">(cos,</span> <span class="pre">sin)</span></code> table.</p></li>
+<li><p><strong>positions</strong> (<em>torch.Tensor</em>) – CUDA int32 or int64 <code class="docutils literal notranslate"><span class="pre">[T]</span></code> token positions.</p></li>
+<li><p><strong>wo_a_weight</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn <code class="docutils literal notranslate"><span class="pre">[G,</span> <span class="pre">R,</span> <span class="pre">D]</span></code>.</p></li>
+<li><p><strong>wo_a_sf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 scale factors for <code class="docutils literal notranslate"><span class="pre">wo_a_weight</span></code>.</p></li>
+<li><p><strong>gate</strong> (<em>torch.Tensor</em>) – Row-contiguous 32-byte-aligned bfloat16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">G</span> <span class="pre">*</span> <span class="pre">R]</span></code> gate logits.</p></li>
+<li><p><strong>wo_b_weight</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned float8_e4m3fn <code class="docutils literal notranslate"><span class="pre">[H,</span> <span class="pre">G</span> <span class="pre">*</span> <span class="pre">R]</span></code>.</p></li>
+<li><p><strong>wo_b_sf</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned uint8 scale factors for <code class="docutils literal notranslate"><span class="pre">wo_b_weight</span></code>.</p></li>
+<li><p><strong>out</strong> (<em>torch.Tensor</em>) – Contiguous 16-byte-aligned bfloat16 <code class="docutils literal notranslate"><span class="pre">[T,</span> <span class="pre">H]</span></code> output written in place.</p></li>
+<li><p><strong>olora_fp8</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional pre-allocated float8_e4m3fn workspace.</p></li>
+<li><p><strong>olora_sf</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional pre-allocated uint8 scale workspace.</p></li>
+<li><p><strong>flags</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional pre-allocated int32 barrier workspace.</p></li>
+<li><p><strong>groups</strong> (<em>int</em>) – Number of head groups dividing 64 (default 8).</p></li>
+<li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The <code class="docutils literal notranslate"><span class="pre">out</span></code> tensor written in place.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>torch.Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+</section>
 <section class="api-entry" id="mla-workspace">
 <h2>mla_workspace<a class="headerlink" href="#mla-workspace" title="Link to this heading">¶</a></h2>
 <dl class="py function">
@@ -831,6 +954,8 @@ fused q_norm_rope.</p></li>
 <dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">output_quant</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">output_sf</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">pad_group_rows</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">clear_flags</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.vha_postmix_quant" title="Link to this definition">¶</a></dt>
@@ -860,6 +985,11 @@ columns <code class="docutils literal notranslate"><span class="pre">2j,</span> 
 <li><p><strong>use_pdl</strong> (<em>bool</em>) – Enable Programmatic Dependent Launch (on by default).</p></li>
 <li><p><strong>output_quant</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional pre-allocated contiguous float8_e4m3fn output.</p></li>
 <li><p><strong>output_sf</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional pre-allocated contiguous scale buffer.</p></li>
+<li><p><strong>pad_group_rows</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code> (requires <code class="docutils literal notranslate"><span class="pre">group_major=True</span></code>), pad each
+group’s row stride to <code class="docutils literal notranslate"><span class="pre">AlignSfM(T)</span></code> and zero trailing scale rows
+per group.</p></li>
+<li><p><strong>clear_flags</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional contiguous int32 CUDA tensor cleared to zero on
+device after <code class="docutils literal notranslate"><span class="pre">pdl_wait()</span></code> and before <code class="docutils literal notranslate"><span class="pre">pdl_trigger()</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -1102,6 +1232,8 @@ rows are unpacked in place order.</p></li>
 <li><a class="reference internal" href="#mla-attention">mla_attention</a></li>
 <li><a class="reference internal" href="#mla-attention-plan">mla_attention_plan</a></li>
 <li><a class="reference internal" href="#mla-output-proj">mla_output_proj</a></li>
+<li><a class="reference internal" href="#gated-output-proj">gated_output_proj</a></li>
+<li><a class="reference internal" href="#vha-gated-output-proj">vha_gated_output_proj</a></li>
 <li><a class="reference internal" href="#mla-workspace">mla_workspace</a></li>
 <li><a class="reference internal" href="#prefill-pair-mla">prefill_pair_mla</a></li>
 <li><a class="reference internal" href="#vha-postmix-quant">vha_postmix_quant</a></li>
