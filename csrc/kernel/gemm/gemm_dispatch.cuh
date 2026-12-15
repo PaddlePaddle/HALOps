@@ -651,6 +651,7 @@ enum DenseTile : int {
     kGrid128x96EvictB = Bf16TileId(kDirect128x96EvictB),
     kGrid128x64EvictB = Bf16TileId(kDirect128x64EvictB),
     kGrid256x176 = Bf16TileId(kDirect256x176),
+    kPair256x176 = Bf16TileId(kBF16_256x176_pair),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -1147,10 +1148,19 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
         }
         if (m >= 1024 && n >= 16384) {
             const int count = (m / 256) * CeilDiv(n, kBF16_256x192_pair.block_n);
-            if (count <= 9 * pairs && count % pairs == 0) {
+            // Eight rows by 171 columns fill 18 waves exactly. Other
+            // long grids did not consistently beat 256-column tiles.
+            if ((count <= 9 * pairs && count % pairs == 0) ||
+                (m == 2048 && count == 18 * pairs)) {
                 return kPair256x192;
             }
         }
+    }
+    // Two waves of 16 x 9 tiles use 144 of 152 slots. A tenth column
+    // would require a third wave, so keep the wider tile above 1536.
+    if (m == 16 * kBF16_256x176_pair.block_m && n >= 1472 && n <= 1536 &&
+        n % 64 == 0 && k >= 3584 && k <= 4096) {
+        return kPair256x176;
     }
     // A narrower tile reduces per-pair work while still fitting one wave.
     if (m >= 768 && m <= 2048 && n >= 768 && n <= 2304 && n % 64 == 0 &&
@@ -1178,6 +1188,12 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
     }
     return -1;
 }
+
+static_assert(SelectBalancedPair(4096, 1536, 4096, 152) == kPair256x176);
+static_assert(SelectBalancedPair(4096, 1600, 4096, 152) == -1);
+static_assert(SelectBalancedPair(4096, 1536, 4096, 148) == -1);
+static_assert(SelectBalancedPair(2048, 32768, 1024, 152) == kPair256x192);
+static_assert(SelectBalancedPair(2048, 32512, 1024, 152) == -1);
 
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {

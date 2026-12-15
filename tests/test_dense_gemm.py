@@ -569,11 +569,20 @@ def test_gemm_bf16_pair96(monkeypatch, m, n, k, use_pdl):
 @pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize(
     "cfg,n",
-    [(34, 1600), (35, 1600), (35, 1664), (36, 4224), (36, 4288), (37, 4160), (37, 4288)],
+    [
+        (34, 1600),
+        (35, 1600),
+        (35, 1664),
+        (36, 4224),
+        (36, 4288),
+        (37, 4160),
+        (37, 4288),
+        (51, 3712),
+    ],
 )
 def test_gemm_bf16_pair_guarded_tail(monkeypatch, cfg, n, use_pdl):
-    # Exercise both sides of the 2x2 partition and the 256x112 tile's
-    # 16-column tail. Force multiple waves to check stage reuse.
+    # Exercise both sides of the 2x2 partition and 16-column tails on
+    # the 112- and 176-column tiles. Use multiple waves for stage reuse.
     monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
     m = 1024
     args, _, ref, tol = make_mode_inputs("bf16", m, n, 2112)
@@ -585,7 +594,7 @@ def test_gemm_bf16_pair_guarded_tail(monkeypatch, cfg, n, use_pdl):
     assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
 
 
-@pytest.mark.parametrize("cfg", [34, 35, 36, 37])
+@pytest.mark.parametrize("cfg", [34, 35, 36, 37, 51])
 def test_gemm_bf16_pair_rejects_unaligned_n(monkeypatch, cfg):
     monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
     x, w, _, _, out, _ = make_empty_inputs(512, 1568, 256, "bf16")

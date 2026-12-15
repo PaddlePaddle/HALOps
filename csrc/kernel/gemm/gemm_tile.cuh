@@ -730,6 +730,17 @@ constexpr TileSpec kBF16_256x112_pair_p9 = {
     .epi_warp_groups = 1,
     .force_ntail = true};
 
+constexpr TileSpec kBF16_256x176_pair = {
+    .block_m = 256,
+    .block_n = 176,
+    .block_k = 64,
+    .main_stages = 8,
+    .cluster_m = 2,
+    .dense_only = true,
+    .searchable = false,
+    .epi_warp_groups = 1,
+    .force_ntail = true};
+
 // Single-wave variants keep the same MMA and predication as their
 // persistent counterparts. No second accumulator is needed.
 consteval TileSpec DirectBF16Tile(TileSpec t, bool evict_b_first = false) {
@@ -768,15 +779,9 @@ constexpr auto kDirect128x96EvictB =
     DirectBF16Tile(kBF16_128x96_pair_p16, true);
 constexpr auto kDirect128x64EvictB =
     DirectBF16Tile(kBF16_128x64_pair_p18, true);
-constexpr auto kDirect256x176 = DirectBF16Tile({.block_m = 256,
-                                               .block_n = 176,
-                                               .block_k = 64,
-                                               .main_stages = 8,
-                                               .cluster_m = 2,
-                                               .epi_warp_groups = 1,
-                                               .force_ntail = true});
+constexpr auto kDirect256x176 = DirectBF16Tile(kBF16_256x176_pair);
 
-inline constexpr std::array<TileSpec, 51> kBF16Tiles = {
+inline constexpr std::array<TileSpec, 52> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -800,6 +805,7 @@ inline constexpr std::array<TileSpec, 51> kBF16Tiles = {
     kDirect128x128EvictB, kDirect256x224EvictB,
     kDirect128x192EvictB, kDirect128x224EvictB, kDirect256x192EvictB,
     kDirect128x96EvictB, kDirect128x64EvictB, kDirect256x176,
+    kBF16_256x176_pair,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {
@@ -885,6 +891,9 @@ static_assert(
 static_assert(
     BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x112_pair_p9,
                   256, 112, 64, 9, 2, 1, 0, 1, false, true>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x176_pair,
+                  256, 176, 64, 8, 2, 1, 0, 1, false, true>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_64x128, 64,
                             128, 64, 8>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_64x96_p11,
