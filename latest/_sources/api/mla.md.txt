@@ -14,6 +14,7 @@
    vha_gated_output_proj
    mla_workspace
    prefill_pair_mla
+   prefill_pair_mla_postmix_quant
    vha_postmix_quant
    decode_wide_sparse_mla
    prefill_wide_sparse_mla
@@ -106,6 +107,17 @@
 .. currentmodule:: halops
 
 .. autofunction:: prefill_pair_mla
+```
+
+```{rst-class} api-entry
+```
+
+## prefill_pair_mla_postmix_quant
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: prefill_pair_mla_postmix_quant
 ```
 
 ```{rst-class} api-entry

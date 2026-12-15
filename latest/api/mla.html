@@ -287,16 +287,19 @@
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.prefill_pair_mla" title="halops.prefill_pair_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code></a></p></td>
 <td><p>Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.vha_postmix_quant" title="halops.vha_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_postmix_quant</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.prefill_pair_mla_postmix_quant" title="halops.prefill_pair_mla_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_pair_mla_postmix_quant</span></code></a></p></td>
+<td><p>Fused <code class="docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code> + inverse RoPE + VHA postmix + MXFP8 quant.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.vha_postmix_quant" title="halops.vha_postmix_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">vha_postmix_quant</span></code></a></p></td>
 <td><p>Inverse RoPE + VHA cross-head postmix + W8A8-MXFP8 quantization.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.decode_wide_sparse_mla" title="halops.decode_wide_sparse_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decode_wide_sparse_mla</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.decode_wide_sparse_mla" title="halops.decode_wide_sparse_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decode_wide_sparse_mla</span></code></a></p></td>
 <td><p>Wide sparse MLA decode / speculative verify attention (h_q=64, d_qk=704, d_v=640).</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.prefill_wide_sparse_mla" title="halops.prefill_wide_sparse_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_wide_sparse_mla</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.prefill_wide_sparse_mla" title="halops.prefill_wide_sparse_mla"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_wide_sparse_mla</span></code></a></p></td>
 <td><p>Wide sparse MLA native BF16 prefill attention (h_q=64, d_qk=704, d_v=640).</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.gather_unpack_lowrank_128" title="halops.gather_unpack_lowrank_128"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gather_unpack_lowrank_128</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.gather_unpack_lowrank_128" title="halops.gather_unpack_lowrank_128"><code class="xref py py-obj docutils literal notranslate"><span class="pre">gather_unpack_lowrank_128</span></code></a></p></td>
 <td><p>Gather and unpack 128-dim FP8 (132 B/row) or BF16 low-rank rows to BF16.</p></td>
 </tr>
 </tbody>
@@ -938,6 +941,45 @@ fused q_norm_rope.</p></li>
 </dd></dl>
 
 </section>
+<section class="api-entry" id="prefill-pair-mla-postmix-quant">
+<h2>prefill_pair_mla_postmix_quant<a class="headerlink" href="#prefill-pair-mla-postmix-quant" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.prefill_pair_mla_postmix_quant">
+<span class="sig-name descname"><span class="pre">prefill_pair_mla_postmix_quant</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">q</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_k_cache</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_indices</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_lengths</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_k_cache</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_indices</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_lengths</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">attn_sink</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">softmax_scale</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">cu_seqlens</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">cu_pairs</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">mix</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">postmix_freqs</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">postmix_positions</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">groups</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">8</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">group_major</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">swa_shift</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">q_positions</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">q_freqs</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">q_norm_eps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-06</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.prefill_pair_mla_postmix_quant" title="Link to this definition">¶</a></dt>
+<dd><p>Fused <code class="docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code> + inverse RoPE + VHA postmix + MXFP8 quant.</p>
+<p>Returns <code class="docutils literal notranslate"><span class="pre">(xq,</span> <span class="pre">xsf)</span></code> identical to running <code class="docutils literal notranslate"><span class="pre">prefill_pair_mla</span></code> followed by
+<code class="docutils literal notranslate"><span class="pre">vha_postmix_quant(...,</span> <span class="pre">groups=groups,</span> <span class="pre">group_major=group_major)</span></code>.</p>
+<dl class="field-list simple">
+</dl>
+</dd></dl>
+
+</section>
 <section class="api-entry" id="vha-postmix-quant">
 <h2>vha_postmix_quant<a class="headerlink" href="#vha-postmix-quant" title="Link to this heading">¶</a></h2>
 <dl class="py function">
@@ -1236,6 +1278,7 @@ rows are unpacked in place order.</p></li>
 <li><a class="reference internal" href="#vha-gated-output-proj">vha_gated_output_proj</a></li>
 <li><a class="reference internal" href="#mla-workspace">mla_workspace</a></li>
 <li><a class="reference internal" href="#prefill-pair-mla">prefill_pair_mla</a></li>
+<li><a class="reference internal" href="#prefill-pair-mla-postmix-quant">prefill_pair_mla_postmix_quant</a></li>
 <li><a class="reference internal" href="#vha-postmix-quant">vha_postmix_quant</a></li>
 <li><a class="reference internal" href="#decode-wide-sparse-mla">decode_wide_sparse_mla</a></li>
 <li><a class="reference internal" href="#prefill-wide-sparse-mla">prefill_wide_sparse_mla</a></li>
