@@ -57,6 +57,7 @@ struct HcaSmem : HcaSmemRope<T, T::kDsa> {
     int total;
     int wstart;
     int cap;
+    int overhead;
     int sched;
     int comb;
     int n_mj;
