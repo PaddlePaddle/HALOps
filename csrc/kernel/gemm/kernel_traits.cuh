@@ -194,22 +194,26 @@ struct GemmKernelTraits {
          KEpiComputeN == 128);
     static constexpr bool KEpiComputeNHasAtom =
         KEpiNIsSingleAtom || KEpiComputeN == 8;
+    // A 128-row pair has a 2x2 TMEM layout. Keep both N halves in one
+    // partition. For N=96 each half uses three 16-column TMEM loads.
+    static constexpr bool KPairNGuard =
+        KIsBF16 && KIsDense && !SwapAB && KNumCTA == 2 && KBlockM == 128 &&
+        (KBlockN == 96 || KBlockN == 128) && KernelConfig_::KForceEpiNPredicate;
+    static_assert(!KPairNGuard || (KEpiComputeN == KBlockN && !AddBias &&
+                                   KTmemOverlapCols == 0 && !KDualM));
+    static constexpr bool KFullPair96 = KPairNGuard && KBlockN == 96;
     static constexpr int KSubTileN =
         KIsBF16
             ? (KTmemOverlapCols != 0
                    ? 16
-                   : (KEpiNIsSingleAtom ? KEpiComputeN
-                                        : (KEpiComputeN % 32 == 0 ? 32 : 16)))
+                   : (KEpiNIsSingleAtom || KFullPair96
+                          ? KEpiComputeN
+                          : (KEpiComputeN % 32 == 0 ? 32 : 16)))
             : ((KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN
                                                               : 16);
-    static_assert(!KIsBF16 || KEpiNIsSingleAtom ||
+    static_assert(!KIsBF16 || KEpiNIsSingleAtom || KFullPair96 ||
                       !(KNumCTA == 2 && KBlockM == 128),
-                  "a non-power-of-2 KBlockN cannot use the 2SM 128-row \"2x2\" "
-                  "TMEM layout: its N dimension is (KBlockN/2, 2) over two "
-                  "datapath halves, so the 32-wide epilogue sub-tiles straddle "
-                  "the half boundary and the store lands on wrong elements "
-                  "(measured 67.85% mismatch). Use a 1-CTA KBlockM=64 config, "
-                  "whose 16-datapath layout maps N straight to columns.");
+                  "2x2 TMEM stores must preserve the (N/2, 2) partition");
     using OverlapComputeTile = cute::conditional_t<
         KSubTileN == KEpiComputeN, EpiComputeTile,
         cute::Shape<cute::Int<KBlockM / KNumCTA>, cute::Int<KSubTileN>>>;
@@ -307,7 +311,7 @@ struct GemmKernelTraits {
                             cute::SM100_TMEM_LOAD_32dp32b16x>,
         cute::conditional_t<
             KTmemOverlapCols == 0,
-            cute::conditional_t<KEpiNIsSingleAtom, CopyOpT2R,
+            cute::conditional_t<KEpiNIsSingleAtom || KFullPair96, CopyOpT2R,
                                 CopyOpT2R_SubWide>,
             cute::conditional_t<KEpiTmemDp == 16,
                                 cute::SM100_TMEM_LOAD_16dp32b8x,
@@ -322,7 +326,8 @@ struct GemmKernelTraits {
                   "the tile when the tile's TMEM column count is a multiple of "
                   "16. Widen the table before using such a width.");
 
-    // N predication is per KSubTileN; N must be a multiple of it.
+    // The 2x2 path masks individual 256-bit stores within the last tile.
+    static constexpr int KPredicatedNAlignment = KPairNGuard ? 64 : KSubTileN;
     static constexpr bool KEpiNeedsNPredicate =
         KIsBF16 && (((KBlockN & (KBlockN - 1)) != 0) ||
                     KernelConfig_::KForceEpiNPredicate);

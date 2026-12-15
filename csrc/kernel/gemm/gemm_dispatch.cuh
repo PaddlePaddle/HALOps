@@ -633,6 +633,8 @@ enum DenseTile : int {
     kM128x64 = Bf16TileId(kBF16_128x64),
     kM128x32 = Bf16TileId(kBF16_128x32),
     kPair128x64P18 = Bf16TileId(kBF16_128x64_pair_p18),
+    kPair128x128P14 = Bf16TileId(kBF16_128x128_pair_p14),
+    kPair128x96P16 = Bf16TileId(kBF16_128x96_pair_p16),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -984,7 +986,35 @@ constexpr bool UseBF16TmaStore(int m, int n, int k, int target) {
 static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
 static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 
-// The dense ladder; -1 when no tile supports the shape.
+// A single wave of 128-row pairs can share the input loads between CTAs.
+// Require enough real output to amortize the deeper pipeline. Prefer the
+// narrower tile when it still fits, counting the final partial tile.
+constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
+    constexpr auto wide = kBF16_128x128_pair_p14;
+    constexpr auto narrow = kBF16_128x96_pair_p16;
+    if (target != 152 || m < 128 || m > 9728 || m % wide.block_m ||
+        n < 128 || n > 9728 || n % TileNDivisor(wide) ||
+        k < 1024 || k > 16384 || k % wide.block_k ||
+        (m > 2048 && (n != 128 || m % 256)) ||
+        m * n < 40 * wide.block_m * wide.block_n) {
+        return -1;
+    }
+    const int pairs = target / 2;
+    const int rows = m / wide.block_m;
+    if (n >= 640 && k <= 8192 && rows * CeilDiv(n, narrow.block_n) <= pairs) {
+        return kPair128x96P16;
+    }
+    // At short K the last few pairs no longer pay for the extra stages.
+    const int count = rows * CeilDiv(n, wide.block_n);
+    return count <= (k < 2048 ? 64 : pairs) ? kPair128x128P14 : -1;
+}
+
+static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kPair128x96P16);
+static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kPair128x128P14);
+static_assert(SelectSingleWavePair(256, 4864, 4096, 152) == kPair128x128P14);
+static_assert(SelectSingleWavePair(256, 4928, 4096, 152) == -1);
+static_assert(SelectSingleWavePair(512, 1600, 4096, 148) == -1);
+
 // For 152 SMs, balance work across 76 pairs before selecting a tile
 // that would split the last wave. All ranges below use whole M tiles.
 constexpr int SelectBalancedPair(int m, int n, int k, int target) {
@@ -1035,9 +1065,14 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
     return -1;
 }
 
+// The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
     if (m >= 128) {
+        const int single_wave = SelectSingleWavePair(m, n, k, target);
+        if (single_wave >= 0) {
+            return single_wave;
+        }
         const int balanced = SelectBalancedPair(m, n, k, target);
         if (balanced >= 0) {
             return balanced;

@@ -450,13 +450,11 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
                             ">= 384 for KBlockN=",
                             KernelTraits::KBlockN, ", got ", params.n);
             } else if constexpr (KernelTraits::KEpiNeedsNPredicate) {
-                // Predicated N tails require KSubTileN alignment.
-                TORCH_CHECK(params.n % KernelTraits::KSubTileN == 0,
+                constexpr int alignment = KernelTraits::KPredicatedNAlignment;
+                TORCH_CHECK(params.n % alignment == 0,
                             "gemm_impl with KBlockN=", KernelTraits::KBlockN,
-                            " predicates the N overhang per ",
-                            KernelTraits::KSubTileN,
-                            "-wide sub-tile, so N must be divisible by ",
-                            KernelTraits::KSubTileN, ", got ", params.n);
+                            " requires N to be divisible by ", alignment,
+                            ", got ", params.n);
             } else {
                 TORCH_CHECK(params.n % KernelTraits::KBlockN == 0,
                             "gemm_impl requires N to be divisible by KBlockN=",

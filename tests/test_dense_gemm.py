@@ -566,6 +566,30 @@ def test_gemm_bf16_pair96(monkeypatch, m, n, k, use_pdl):
     torch.testing.assert_close(output.float(), ref_out.float(), **tol)
 
 
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("cfg,n", [(34, 1600), (35, 1600), (35, 1664)])
+def test_gemm_bf16_pair128_guarded_tail(monkeypatch, cfg, n, use_pdl):
+    # The 2x2 TMEM layout puts the two N halves on separate datapaths.
+    # Cover both 32- and 64-column tails, including a second wave.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+    m = 1024
+    args, _, ref, tol = make_mode_inputs("bf16", m, n, 2112)
+    buf = torch.full((m * n + 256,), 42, dtype=torch.bfloat16)
+    out = buf[128:-128].view(m, n)
+    out.fill_(float("nan"))
+    dense_gemm(*args, out, mode="bf16", use_pdl=use_pdl)
+    torch.testing.assert_close(out.float(), ref.float(), **tol)
+    assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
+
+
+@pytest.mark.parametrize("cfg", [34, 35])
+def test_gemm_bf16_pair128_rejects_unaligned_n(monkeypatch, cfg):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+    x, w, _, _, out, _ = make_empty_inputs(512, 1568, 256, "bf16")
+    with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
+        dense_gemm(x, w, None, None, out, mode="bf16")
+
+
 def test_gemm_bf16_rejects_non_bf16_input():
     x, w, _, _, out, _ = make_empty_inputs(128, 256, 256, "bf16")
     with pytest.raises(RuntimeError, match=re.escape("input must be bfloat16")):

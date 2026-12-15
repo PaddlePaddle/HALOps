@@ -872,11 +872,6 @@ class CollectiveEpilogue {
             cute::Tensor dst_sub = thr_r2g.partition_D(sub_tiles(mD));
             auto dst_coords_sub = thr_r2g.partition_D(
                 sub_tiles(cute::make_identity_tensor(shape_d)));
-            auto tiled_s2r_bias = cute::make_tiled_copy_D(
-                cute::Copy_Atom<CopyOpS2R, TypeC>{}, tiled_t2r_sub);
-            cute::Tensor thr_sC_sub =
-                tiled_s2r_bias.get_slice(tx).partition_S(cute::flat_divide(
-                    shared_storage.tensor_sC(), OverlapComputeTile{}));
             cute::Tensor thr_rC_sub =
                 cute::make_tensor<TypeC>(cute::shape(thr_rd_sub));
             const TileRows whole_d{0, out_m, 0,
@@ -1119,7 +1114,8 @@ class CollectiveEpilogue {
                         }
                     } else {
                         const int sub_idx = wg * kUnits + u;
-                        // N alignment makes each sub-tile wholly in or out.
+                        // Skip whole sub-tiles. A 2x2 pair can also have a
+                        // partially valid tile, masked at the store below.
                         if constexpr ((KernelTraits::IsSfbUnaligned &&
                                        !SwapAB) ||
                                       KernelTraits::KEpiNeedsNPredicate) {
@@ -1143,6 +1139,13 @@ class CollectiveEpilogue {
                             }
                         }
                         if constexpr (AddBias) {
+                            auto tiled_s2r_bias = cute::make_tiled_copy_D(
+                                cute::Copy_Atom<CopyOpS2R, TypeC>{},
+                                tiled_t2r_sub);
+                            auto thr_sC_sub =
+                                tiled_s2r_bias.get_slice(tx).partition_S(
+                                    cute::flat_divide(shared_storage.tensor_sC(),
+                                                      OverlapComputeTile{}));
                             cute::copy(
                                 tiled_s2r_bias,
                                 thr_sC_sub(cute::_, cute::_, cute::_,
@@ -1180,14 +1183,26 @@ class CollectiveEpilogue {
                         } else {
                             const auto dst_tile = cute::make_tensor(
                                 dst_sub.data() + row_shift, dst_sub.layout());
-                            store_rows(tiled_r2g, src_sub,
-                                       dst_tile((cute::_, cute::_), cute::_,
-                                                cute::_, cute::Int<0>{}, sub_idx,
-                                                block_m_idx, n_idx),
-                                       dst_coords_sub((cute::_, cute::_), cute::_,
-                                                      cute::_, cute::Int<0>{},
-                                                      sub_idx, block_m_idx, n_idx),
-                                       clip_rows(rows));
+                            auto dst = dst_tile((cute::_, cute::_), cute::_,
+                                                cute::_, cute::_0{}, sub_idx,
+                                                block_m_idx, n_idx);
+                            auto coords = dst_coords_sub(
+                                (cute::_, cute::_), cute::_, cute::_, cute::_0{},
+                                sub_idx, block_m_idx, n_idx);
+                            if constexpr (KernelTraits::KPairNGuard) {
+                                // Dense pairs have complete M tiles. Use the
+                                // partitioned coordinates for both N halves.
+                                auto pred = cute::make_tensor<bool>(
+                                    cute::shape(src_sub));
+                                CUTLASS_PRAGMA_UNROLL
+                                for (int j = 0; j < cute::size(src_sub); ++j) {
+                                    pred(j) = cute::get<1>(coords(j)) < out_n;
+                                }
+                                cute::copy_if(tiled_r2g, pred, src_sub, dst);
+                            } else {
+                                store_rows(tiled_r2g, src_sub, dst, coords,
+                                           clip_rows(rows));
+                            }
                         }
                     }
                 };
