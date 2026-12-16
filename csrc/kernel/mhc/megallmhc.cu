@@ -15,12 +15,16 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
 #include "common/cuda_utils.h"
 #include "common/mx_quant.cuh"
 #include "common/pdl.cuh"
+#include "kernel/gemm/gemm_utils.h"
 #include "kernel/mhc/megallmhc.cuh"
 
 namespace halops {
@@ -28,6 +32,24 @@ namespace halops {
 namespace mhc {
 
 using Traits = MhcKernelTraits<4096>;
+
+void CheckComputeCapability(int device_index) {
+    static std::atomic<uint64_t> verified_mask{0};
+    const uint64_t bit = device_index >= 0 && device_index < 64
+                             ? (uint64_t{1} << device_index)
+                             : 0;
+    if (bit != 0 &&
+        (verified_mask.load(std::memory_order_acquire) & bit) != 0) {
+        return;
+    }
+    int major = 0;
+    HALOPS_CUDA_CHECK(cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor, device_index));
+    TORCH_CHECK(major >= 10,
+                "megallmhc requires compute capability >= 10.0, got ", major,
+                ".x");
+    if (bit != 0) verified_mask.fetch_or(bit, std::memory_order_release);
+}
 
 void CheckInput(const torch::Tensor& t, const char* name,
                 torch::ScalarType dtype, int64_t numel,
@@ -56,18 +78,30 @@ void LaunchMegaLlMhc(const Params& p, float* part, bool has_shared,
                                 {row, row * hc}, {cols, 1, rows});
 
     const int m_tiles = (p.num_tokens + Traits::kMTile - 1) / Traits::kMTile;
-    const int tiles = static_cast<int>(std::min<int64_t>(token_tiles, m_tiles));
-    const int per_tile = (m_tiles + tiles - 1) / tiles * Traits::kMTile;
+    const int default_blocks =
+        m_tiles > 8 ? std::max(GetSmCount() * Traits::kPartMinBlocks,
+                               Traits::kChunks * 4)
+                    : Traits::kChunks * 4;
+    const int64_t max_grid = int64_t{Traits::kChunks} * std::max(m_tiles, 1);
+    const int64_t capped_tiles =
+        std::min<int64_t>(token_tiles, static_cast<int64_t>(m_tiles));
+    const int64_t max_blocks_64 =
+        token_tiles == 4
+            ? static_cast<int64_t>(default_blocks)
+            : int64_t{Traits::kChunks} * std::max<int64_t>(capped_tiles, 1);
+    const int total_blocks = static_cast<int>(std::min<int64_t>(
+        {max_blocks_64, max_grid,
+         static_cast<int64_t>(std::numeric_limits<int>::max())}));
+    const size_t part_smem = has_shared ? Traits::PartLayout<true>::kPartSmem
+                                        : Traits::PartLayout<false>::kPartSmem;
     const auto partial = has_shared ? megallmhc_partial_kernel<Traits, true>
                                     : megallmhc_partial_kernel<Traits, false>;
     HALOPS_CUDA_CHECK(cudaFuncSetAttribute(
         partial, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(Traits::kPartSmem)));
+        static_cast<int>(part_smem)));
     HALOPS_CUDA_CHECK(LaunchKernelWithPdl(
-        partial,
-        dim3(Traits::kChunks, (p.num_tokens + per_tile - 1) / per_tile),
-        Traits::kPartThreads, kNoCluster, Traits::kPartSmem, stream,
-        /*use_pdl=*/false, p, part, per_tile, maps));
+        partial, dim3(total_blocks, 1), Traits::kPartThreads, kNoCluster,
+        part_smem, stream, use_pdl, p, part, m_tiles, maps));
     const auto finish = align_fleet ? megallmhc_finish_kernel<Traits, true>
                                     : megallmhc_finish_kernel<Traits, false>;
     HALOPS_CUDA_CHECK(LaunchKernelWithPdl(
@@ -97,7 +131,15 @@ std::vector<torch::Tensor> MegaLlMhc(
     TORCH_CHECK(token_tiles >= 1, "token_tiles must be >= 1, got ",
                 token_tiles);
     const CudaDeviceGuard device_guard(x.device());
+    mhc::CheckComputeCapability(x.get_device());
     const int64_t t = x.size(0);
+    constexpr int64_t kMaxTokens = std::numeric_limits<int>::max() / kHc;
+    TORCH_CHECK(t <= kMaxTokens, "megallmhc: num_tokens (", t,
+                ") exceeds maximum supported int32 bound (", kMaxTokens, ")");
+    TORCH_CHECK(sinkhorn_repeat >= 0 &&
+                    sinkhorn_repeat <= std::numeric_limits<int>::max(),
+                "megallmhc: sinkhorn_repeat must be in [0, ",
+                std::numeric_limits<int>::max(), "], got ", sinkhorn_repeat);
     const auto dev = x.device();
     const auto kBf16 = torch::kBFloat16, kF32 = torch::kFloat32;
     CheckInput(x, "x", kBf16, t * kHidden, dev);

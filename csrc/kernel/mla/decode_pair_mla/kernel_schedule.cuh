@@ -93,6 +93,11 @@ CUTE_DEVICE int w_to_tile(int wofs, int n_tiles, int w) {
     return int(int64_t(wofs) * n_tiles / w);
 }
 
+// Computes the scheduling weight of a pair, including fixed per-pair overhead.
+CUTE_DEVICE int unit_weight(int n_tiles, int cap, int overhead) {
+    return min(n_tiles, cap) + overhead;
+}
+
 // Computes the effective per-pair weight cap for the launch.
 CUTE_DEVICE int effective_cap(const HcaParams& p, int total_unc, int clusters) {
     if (p.smax <= 0) return HcaSchedModel::kNoCap;
@@ -128,7 +133,7 @@ CUTE_DEVICE bool cursor_next(UnitCursor& cur, const HcaParams& p,
     }
     u.g = pair_geom<C>(p, cur.pair, lens);
     u.pair = cur.pair;
-    const int wn = min(u.g.n_tiles, cur.cap);
+    const int wn = unit_weight(u.g.n_tiles, cur.cap, cur.overhead);
     u.off = cur.off;
     u.n = min(u.g.n_tiles - cur.off, cur.left);
     u.w0 = cur.wpair0;
@@ -147,8 +152,16 @@ CUTE_DEVICE bool cursor_next(UnitCursor& cur, const HcaParams& p,
 // Creates a unit cursor initialized at this cluster's scheduled range.
 template <class C>
 CUTE_DEVICE UnitCursor start_cursor(const typename C::Smem& sm) {
-    return {sm.start[0], sm.start[1], sm.start[2],
-            sm.wstart,   sm.start[0], sm.cap};
+    return {sm.start[0], sm.start[1], sm.start[2], sm.wstart,
+            sm.start[0], sm.cap,      sm.overhead};
+}
+
+// Returns true if cluster c owns at least one real tile of unit u.
+CUTE_DEVICE bool part_has_tiles(int c, const Unit& u, int clusters, int total) {
+    const int lo = max(range_lo(c, total, clusters) - u.w0, 0);
+    const int hi = min(range_lo(c + 1, total, clusters) - u.w0, u.wn);
+    return hi > lo &&
+           w_to_tile(hi, u.g.n_tiles, u.wn) > w_to_tile(lo, u.g.n_tiles, u.wn);
 }
 
 // Invokes f(c) for every non-empty cluster participating in split unit u.
@@ -158,7 +171,7 @@ CUTE_DEVICE void for_parts(int clusters, const Unit& u, int first, int total,
     const int end = u.w0 + u.wn;
     for (int c = first; c < clusters && range_lo(c, total, clusters) < end;
          ++c) {
-        if (range_lo(c + 1, total, clusters) > range_lo(c, total, clusters)) {
+        if (part_has_tiles(c, u, clusters, total)) {
             f(c);
         }
     }
@@ -279,6 +292,7 @@ CUTE_DEVICE void find_range(const HcaParams& p, typename C::Smem& sm,
                         sm.total = total;
                         sm.sched = sched;
                         sm.cap = cap;
+                        sm.overhead = 0;
                         sm.comb = 0;
                         sm.n_mj = 0;
                     }
@@ -394,8 +408,14 @@ CUTE_DEVICE void find_range(const HcaParams& p, typename C::Smem& sm,
     const int cap = (p.eff == HcaSchedModel::kEffAuto && comb) || aligned
                         ? HcaSchedModel::kNoCap
                         : effective_cap(p, total_unc, sched);
+    const int overhead = !comb && !aligned &&
+                                 (p.eff == HcaSchedModel::kEffLegacy ||
+                                  p.eff == HcaSchedModel::kEffSpread)
+                             ? HcaSchedModel::kPairOverhead
+                             : 0;
     if (threadIdx.x == 0) {
         sm.cap = cap;
+        sm.overhead = overhead;
         sm.sched = sched;
         sm.comb = comb;
         if (p.combine && cluster == 0) *p.eff_g = comb ? sched : 0;
@@ -405,10 +425,11 @@ CUTE_DEVICE void find_range(const HcaParams& p, typename C::Smem& sm,
     int incl = incl_unc;
     int base = base_unc;
     int total = total_unc;
-    if (cap < n_max) {
+    if (cap < n_max || overhead > 0) {
         sum = 0;
         for (int q = first; q < min(first + per, pairs); ++q) {
-            sum += min(pair_geom<C>(p, q, lens_of(q)).n_tiles, cap);
+            sum += unit_weight(pair_geom<C>(p, q, lens_of(q)).n_tiles, cap,
+                               overhead);
         }
         incl = sum;
         CUTLASS_PRAGMA_UNROLL
@@ -441,28 +462,54 @@ CUTE_DEVICE void find_range(const HcaParams& p, typename C::Smem& sm,
             sm.start[0] = 0;
             sm.start[2] = 0;
         }
-    } else if (sum > 0 && pre <= lo && lo < pre + sum) {
+    } else if (lo < hi && sum > 0 && pre <= lo && lo < pre + sum) {
         for (int q = first;; ++q) {
             const PairGeom g = pair_geom<C>(p, q, lens_of(q));
-            const int w = min(g.n_tiles, cap);
+            const int w = unit_weight(g.n_tiles, cap, overhead);
             if (lo < pre + w) {
-                sm.start[0] = q;
-                sm.wstart = pre;
-                if (cap == HcaSchedModel::kNoCap) {
+                if (cap == HcaSchedModel::kNoCap && overhead == 0) {
+                    sm.start[0] = q;
+                    sm.wstart = pre;
                     sm.start[1] = lo - pre;
                     sm.start[2] = hi - lo;
                 } else {
-                    sm.start[1] = w_to_tile(lo - pre, g.n_tiles, w);
-                    int tiles =
-                        w_to_tile(min(hi - pre, w), g.n_tiles, w) - sm.start[1];
-                    int wpos = pre + w;
-                    for (int qq = q + 1; wpos < hi; ++qq) {
-                        const PairGeom g2 = pair_geom<C>(p, qq, lens_of(qq));
-                        const int w2 = min(g2.n_tiles, cap);
-                        tiles += w_to_tile(min(hi - wpos, w2), g2.n_tiles, w2);
-                        wpos += w2;
+                    int sq = q;
+                    int spre = pre;
+                    PairGeom sg = g;
+                    int sw = w;
+                    int t_lo = w_to_tile(lo - spre, sg.n_tiles, sw);
+                    int t_hi = w_to_tile(min(hi - spre, sw), sg.n_tiles, sw);
+                    while (t_hi == t_lo) {
+                        spre += sw;
+                        ++sq;
+                        if (spre >= hi || sq >= pairs) break;
+                        sg = pair_geom<C>(p, sq, lens_of(sq));
+                        sw = unit_weight(sg.n_tiles, cap, overhead);
+                        t_lo = 0;
+                        t_hi = w_to_tile(min(hi - spre, sw), sg.n_tiles, sw);
                     }
-                    sm.start[2] = tiles;
+                    if (t_hi > t_lo) {
+                        sm.start[0] = sq;
+                        sm.wstart = spre;
+                        sm.start[1] = t_lo;
+                        int tiles = t_hi - t_lo;
+                        int wpos = spre + sw;
+                        for (int qq = sq + 1; wpos < hi; ++qq) {
+                            const PairGeom g2 =
+                                pair_geom<C>(p, qq, lens_of(qq));
+                            const int w2 =
+                                unit_weight(g2.n_tiles, cap, overhead);
+                            tiles +=
+                                w_to_tile(min(hi - wpos, w2), g2.n_tiles, w2);
+                            wpos += w2;
+                        }
+                        sm.start[2] = tiles;
+                    } else {
+                        sm.start[0] = 0;
+                        sm.wstart = 0;
+                        sm.start[1] = 0;
+                        sm.start[2] = 0;
+                    }
                 }
                 break;
             }
@@ -471,6 +518,8 @@ CUTE_DEVICE void find_range(const HcaParams& p, typename C::Smem& sm,
     }
     if (threadIdx.x == 0 && lo == hi && !aligned) {
         sm.start[0] = 0;
+        sm.wstart = 0;
+        sm.start[1] = 0;
         sm.start[2] = 0;
     }
     if (threadIdx.x == 0) {

@@ -1066,3 +1066,325 @@ def test_decode_pair_mla_sink_ragged_merge_graph():
         n = lengths.float()[:, None]
         expected = (n / (n + sink.exp()))[:, :, None] * v
         torch.testing.assert_close(out.float(), expected, rtol=0.012, atol=0.0001)
+
+
+def _reference_predequant(q, swa_k, swa_idx, swa_len, c128_k, c_idx, c_len, sink):
+    """Exact FP32 reference using pre-dequantized key tables for large batches."""
+    out = torch.zeros_like(q)
+    n_swa = swa_k.shape[0]
+    n_c128 = c128_k.shape[0]
+    for t in range(q.shape[0]):
+        s_keep = swa_idx[t, : max(min(int(swa_len[t]), swa_idx.shape[1]), 0)]
+        s_keep = s_keep[(s_keep >= 0) & (s_keep < n_swa)].long()
+        c_keep = c_idx[t, : max(min(int(c_len[t]), c_idx.shape[1]), 0)]
+        c_keep = c_keep[(c_keep >= 0) & (c_keep < n_c128)].long()
+        k = torch.cat([swa_k[s_keep], c128_k[c_keep]]).float()
+        if k.shape[0] == 0:
+            continue
+        s = q[t].float() @ k.T * SCALE
+        m = s.amax(-1) if sink is None else torch.maximum(s.amax(-1), sink)
+        p = torch.exp(s - m[:, None])
+        denom = p.sum(-1) + (0.0 if sink is None else torch.exp(sink - m))
+        out[t] = (p @ k / denom[:, None]).bfloat16()
+    return out
+
+
+def _make_compact_hca_padding_batch(bs, tpr, raw_bs, n_c128, seed):
+    """Compact HCA batch with realistic 85K live rows and 1-tile trailing padding."""
+    gen = torch.Generator(device=torch.get_default_device()).manual_seed(seed)
+    tokens = bs * tpr
+    swa_pages = 16
+    swa = make_cache(swa_pages, 128, gen)
+    swa_n = swa_pages * 128
+    c_pages = 512
+    c128 = make_cache(c_pages, 2, gen)
+    c_n = c_pages * 2
+
+    swa_idx = torch.randint(
+        0, swa_n, (tokens, WINDOW), dtype=torch.int32, generator=gen
+    )
+    swa_len = torch.full((tokens,), WINDOW, dtype=torch.int32)
+    c_width = (n_c128 + 64) // 64 * 64
+    c_idx = torch.full((tokens, c_width), -1, dtype=torch.int32)
+    r = torch.arange(tokens) // tpr
+    j = torch.arange(tokens) % tpr
+    req_lists = torch.randint(
+        0, c_n, (bs, n_c128 + 1), dtype=torch.int32, generator=gen
+    )
+    c_idx[:, : n_c128 + 1] = req_lists[r]
+    c_len = torch.where(j == tpr - 1, n_c128 + 1, n_c128).int()
+    # Keep SWA partner overlap contract: token 2k+1 has newest + shifted window of 2k.
+    for pair_a in range(0, tokens, tpr):
+        for k in range(0, tpr - 1, 2):
+            base = int(
+                torch.randint(
+                    WINDOW + 2, swa_n - 2, (1,), generator=gen, device=swa.device
+                ).item()
+            )
+            swa_idx[pair_a + k] = base - torch.arange(WINDOW, dtype=torch.int32)
+            swa_idx[pair_a + k + 1] = (base + 1) - torch.arange(
+                WINDOW, dtype=torch.int32
+            )
+
+    if raw_bs < bs:
+        pad = slice(raw_bs * tpr, tokens)
+        swa_idx[pad] = -1
+        swa_idx[pad, 0] = 0
+        swa_len[pad] = 1
+        c_idx[pad] = -1
+        c_idx[pad, 0] = 0
+        c_len[pad] = 1
+
+    q = torch.randn(tokens, HEADS, DIM, generator=gen).bfloat16()
+    sink = torch.randn(HEADS, generator=gen)
+    return q, swa, swa_idx, swa_len, c128, c_idx, c_len, sink
+
+
+@pytest.mark.parametrize(
+    "bs, tpr, raw_bs",
+    [
+        (40, 8, 1),
+        (40, 8, 16),
+        (40, 8, 20),
+        (40, 8, 32),
+        (40, 8, 33),
+        (40, 8, 39),
+        (40, 8, 40),
+        (64, 6, 61),
+        (64, 6, 62),
+        (64, 6, 63),
+        (64, 6, 64),
+    ],
+)
+def test_decode_pair_mla_hca_padding_batches(bs, tpr, raw_bs):
+    """HCA bs=40/64 buckets with trailing 1-tile padding match FP32 reference."""
+    args = _make_compact_hca_padding_batch(
+        bs, tpr, raw_bs, n_c128=664, seed=1000 + bs * 100 + raw_bs
+    )
+    q, swa, swa_idx, swa_len, c128, c_idx, c_len, sink = args
+    out = torch.full_like(q, float("nan"))
+    got = run_hca(args, tpr, out=out)
+    assert got.data_ptr() == out.data_ptr()
+    swa_k = dequant(swa, torch.arange(swa.shape[0] * swa.shape[1]))
+    c128_k = dequant(c128, torch.arange(c128.shape[0] * c128.shape[1]))
+    ref = _reference_predequant(q, swa_k, swa_idx, swa_len, c128_k, c_idx, c_len, sink)
+    assert_close(out, ref)
+
+
+@pytest.mark.parametrize(
+    "bs, tpr, raw_bs",
+    [
+        (40, 7, 1),
+        (40, 7, 16),
+        (40, 7, 20),
+        (40, 7, 32),
+        (40, 7, 33),
+        (40, 7, 39),
+        (40, 7, 40),
+        (64, 6, 61),
+        (64, 6, 62),
+        (64, 6, 63),
+        (64, 6, 64),
+    ],
+)
+def test_decode_pair_mla_draft_shared_padding_batches(bs, tpr, raw_bs):
+    """Draft shared_topk=True bs=40/64 buckets with trailing padding match FP32."""
+    gen = torch.Generator(device=torch.get_default_device()).manual_seed(
+        2000 + bs * 100 + raw_bs
+    )
+    tokens = bs * tpr
+    kv_len = 512
+    pages = 16
+    cache = make_cache(pages, 128, gen)
+    n_tok = pages * 128
+    ids = torch.randint(0, n_tok, (bs, kv_len), dtype=torch.int32, generator=gen)
+    lengths = torch.full((tokens,), kv_len, dtype=torch.int32)
+    # Vary per-token prefix lengths slightly within live requests.
+    lengths -= (torch.arange(tokens) % tpr).int()
+    if raw_bs < bs:
+        ids[raw_bs:] = -1
+        ids[raw_bs:, 0] = 0
+        lengths[raw_bs * tpr :] = 1
+
+    q = torch.randn(tokens, HEADS, DIM, generator=gen).bfloat16()
+    sink = torch.randn(HEADS, generator=gen)
+    out = torch.full_like(q, float("nan"))
+    got = decode_pair_mla(
+        q, cache, ids, lengths, sink, SCALE, tpr, out=out, shared_topk=True
+    )
+    assert got.data_ptr() == out.data_ptr()
+    cache_k = dequant(cache, torch.arange(n_tok))
+    expanded = ids.repeat_interleave(tpr, dim=0)
+    ref = _reference_predequant(
+        q, cache_k, expanded, lengths, cache_k[:0], expanded[:, :0], lengths, sink
+    )
+    assert_close(out, ref)
+
+
+def test_decode_pair_mla_weighted_schedule_stress():
+    """Stress-test weighted scheduling across 120+ ragged/outlier/boundary shapes.
+
+    Mixes ultra-short (n_tiles=1,2,3) and extreme outlier pairs (cap < n_max)
+    across pair counts spanning mc-1, mc, mc+1, 2*mc, 3*mc for both HCA and
+    shared_topk=True to verify zero deadlocks, zero dropped rows, and FP32 parity.
+    """
+    mc = torch.cuda.get_device_properties(0).multi_processor_count // 2
+    gen = torch.Generator(device=torch.get_default_device()).manual_seed(20261215)
+    # Shared compact pools so 120+ GPU cases run quickly while keeping full randomness.
+    swa_pages = 8
+    swa = make_cache(swa_pages, 128, gen)
+    swa_n = swa_pages * 128
+    swa_k = dequant(swa, torch.arange(swa_n))
+
+    c_pages = 256
+    c128 = make_cache(c_pages, 2, gen)
+    c_n = c_pages * 2
+    c128_k = dequant(c128, torch.arange(c_n))
+    sink = torch.randn(HEADS, generator=gen)
+
+    # Target pair counts hitting kEffAuto, kEffSpread, kEffLegacy boundaries.
+    pair_targets = [
+        1,
+        2,
+        mc // 2,
+        mc - 2,
+        mc - 1,
+        mc,
+        mc + 1,
+        mc + 2,
+        mc + 5,
+        2 * mc - 1,
+        2 * mc,
+        2 * mc + 1,
+        3 * mc,
+    ]
+    tprs = [2, 3, 4, 6, 7, 8]
+
+    cases_run = 0
+    for idx_case in range(120):
+        tpr = tprs[idx_case % len(tprs)]
+        ppr = (tpr + 1) // 2
+        target_pairs = pair_targets[idx_case % len(pair_targets)]
+        bs = max(1, (target_pairs + ppr - 1) // ppr)
+        # Exercise exact pair_targets when tpr=2 (ppr=1) or adjust bs cleanly.
+        if idx_case < len(pair_targets):
+            tpr = 2
+            ppr = 1
+            bs = target_pairs
+        tokens = bs * tpr
+        mode = idx_case % 6
+
+        # Build per-request lengths spanning n_tiles=1..3, normal, and huge outliers.
+        req_c_lens = []
+        req_s_lens = []
+        for r in range(bs):
+            if mode == 0:
+                # Ultra-short mixed (n_tiles = 1, 2, 3) to heavily trigger w > n_tiles.
+                cl = [0, 1, 60, 64, 120, 128][
+                    int(torch.randint(0, 6, (1,), generator=gen).item())
+                ]
+                sl = [0, 1, 4, 32, 64][
+                    int(torch.randint(0, 5, (1,), generator=gen).item())
+                ]
+            elif mode == 1:
+                # Extreme outlier (triggers cap < n_max + overhead > 0 simultaneously).
+                if r == 0 or (bs > 4 and r == bs // 2):
+                    cl = 6400  # ~100+ tiles
+                    sl = 128
+                else:
+                    cl = [0, 1, 4][int(torch.randint(0, 3, (1,), generator=gen).item())]
+                    sl = [0, 1, 2][int(torch.randint(0, 3, (1,), generator=gen).item())]
+            elif mode == 2:
+                # Trailing 1-tile padding after long requests.
+                cut = max(1, (bs * ((idx_case % 7) + 1)) // 8)
+                cl = 664 if r < cut else 1
+                sl = 128 if r < cut else 1
+            elif mode == 3:
+                # Leading 1-tile padding before long requests + scattered 2-tile rows.
+                cl = 1 if r < bs // 3 else (64 if r % 5 == 0 else 512)
+                sl = 1 if r < bs // 3 else (64 if r % 5 == 0 else 128)
+            elif mode == 4:
+                # All 1-tile except one 2-tile pair (bypasses equal-length fast path).
+                cl = 64 if r == bs - 1 else 1
+                sl = 64 if r == bs - 1 else 1
+            else:
+                # Interleaved multi-scale random lengths including 0-key empty pairs.
+                choices = [0, 1, 32, 64, 128, 192, 664, 2400]
+                cl = choices[
+                    int(torch.randint(0, len(choices), (1,), generator=gen).item())
+                ]
+                sl = [0, 1, 32, 128][
+                    int(torch.randint(0, 4, (1,), generator=gen).item())
+                ]
+            req_c_lens.append(cl)
+            req_s_lens.append(sl)
+
+        # Ensure c_width accommodates outlier lengths (reuse valid pool IDs).
+        max_cl = max(max(req_c_lens), 1)
+        c_width = (max_cl + 63) // 64 * 64
+        q = torch.randn(tokens, HEADS, DIM, generator=gen).bfloat16()
+        out = torch.full_like(q, float("nan"))
+
+        if idx_case % 3 == 0:
+            # Shared planar (Draft shared_topk=True) stress.
+            s_width = max(c_width, 64)
+            ids = torch.randint(
+                0, swa_n, (bs, s_width), dtype=torch.int32, generator=gen
+            )
+            lengths = torch.empty(tokens, dtype=torch.int32)
+            for r in range(bs):
+                lengths[r * tpr : (r + 1) * tpr] = req_c_lens[r]
+            decode_pair_mla(
+                q, swa, ids, lengths, sink, SCALE, tpr, out=out, shared_topk=True
+            )
+            assert torch.isfinite(
+                out
+            ).all(), f"Non-finite output in stress case {idx_case}"
+            expanded = ids.repeat_interleave(tpr, dim=0)
+            ref = _reference_predequant(
+                q, swa_k, expanded, lengths, c128_k[:0], expanded[:, :0], lengths, sink
+            )
+            assert_close(out, ref)
+        else:
+            # HCA paired planar stress.
+            swa_idx = torch.zeros((tokens, WINDOW), dtype=torch.int32)
+            swa_len = torch.empty(tokens, dtype=torch.int32)
+            c_idx = torch.randint(
+                0, c_n, (bs, c_width), dtype=torch.int32, generator=gen
+            )
+            c_idx = c_idx.repeat_interleave(tpr, dim=0).contiguous()
+            c_len = torch.empty(tokens, dtype=torch.int32)
+            for r in range(bs):
+                s0, s1 = r * tpr, (r + 1) * tpr
+                c_len[s0:s1] = req_c_lens[r]
+                swa_len[s0:s1] = req_s_lens[r]
+                for k in range(0, tpr, 2):
+                    base = WINDOW + 2 + ((r * tpr + k) % (swa_n - WINDOW - 4))
+                    swa_idx[s0 + k] = base - torch.arange(WINDOW, dtype=torch.int32)
+                    if k + 1 < tpr:
+                        swa_idx[s0 + k + 1] = (base + 1) - torch.arange(
+                            WINDOW, dtype=torch.int32
+                        )
+            decode_pair_mla(
+                q,
+                swa,
+                swa_idx,
+                swa_len,
+                sink,
+                SCALE,
+                tpr,
+                c128_k_cache=c128,
+                c128_indices=c_idx,
+                c128_lengths=c_len,
+                out=out,
+            )
+            assert torch.isfinite(
+                out
+            ).all(), f"Non-finite output in stress case {idx_case}"
+            ref = _reference_predequant(
+                q, swa_k, swa_idx, swa_len, c128_k, c_idx, c_len, sink
+            )
+            assert_close(out, ref)
+        cases_run += 1
+
+    assert cases_run == 120
