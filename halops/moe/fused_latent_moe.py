@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import torch
 
 from dsl.moe.fused_latent_moe.packing import (
     pack_shared_act_sf_for_fused_latent_moe,
