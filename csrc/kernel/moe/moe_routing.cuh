@@ -47,6 +47,33 @@ __device__ void prepare_routing_tables(
     const std::uint32_t thread = threadIdx.x;
     const std::uint32_t lane = WarpRole::get_lane_idx();
     const std::uint32_t warp = WarpRole::get_calc_warp_idx();
+    if (batch_size == 1u) {
+        // Each selected expert owns one row. Rank the top-k IDs directly to
+        // preserve the same ascending expert order as the multi-token scan.
+        static_assert(kMaxTopk <= WarpRole::kThreadsPerWarp);
+        if (warp == 0u) {
+            const std::uint32_t id =
+                lane < top_k ? scratch.topk_ids[lane] : kNumExperts;
+            std::uint32_t row = 0u;
+#pragma unroll
+            for (std::uint32_t k = 0; k < kMaxTopk; ++k) {
+                row += __shfl_sync(0xffffffffu, id, k) < id;
+            }
+            if (lane < top_k) {
+                tables.active_experts[row] = id;
+                tables.active_token_mask[row] = 1u;
+                tables.expert_token_cumsum[row] = row;
+                tables.expert_row_slot[row] = lane;
+                tables.expert_row_weight[row] = scratch.topk_weights[lane];
+            }
+            if (lane == 0u) {
+                tables.expert_token_cumsum[top_k] = top_k;
+                tables.active_expert_count = top_k;
+            }
+        }
+        WarpRole::sync_calc_threads();
+        return;
+    }
     std::uint32_t* const expert_token_mask = scratch.expert_token_mask;
     uint2* const own_masks =
         reinterpret_cast<uint2*>(expert_token_mask) + thread;

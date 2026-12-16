@@ -51,11 +51,11 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     assert(blockDim.x == Dims::KernelConfig::kBlockSize);
     assert(blockDim.y == 1 && blockDim.z == 1);
 
-    assert(gridDim.x >= Traits::kMinGrid);
-    assert(gridDim.x <= Traits::kMaxGrid);
+    assert(gridDim.x >= mainloop_params.runtime.get_min_grid());
+    assert(gridDim.x <= Traits::kMaxGridSize);
     assert(gridDim.y == 1 && gridDim.z == 1);
 
-    assert(mainloop_params.num_tokens <= Dims::kNumTokens);
+    assert(mainloop_params.problem_size.num_tokens <= Dims::kNumTokens);
     assert(mainloop_params.top_k >= 1 &&
            mainloop_params.top_k <= Dims::kMaxTopk);
 
@@ -70,16 +70,13 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     const std::uint32_t warp_idx = WarpRole::get_warp_idx();
 
     using Workspace = MoEWorkspace<Dims>;
-    Workspace* __restrict__ workspace =
-        reinterpret_cast<Workspace*>(mainloop_params.scratchpad);
+    Workspace const* __restrict__ workspace = &mainloop_params.workspace;
 
     // Initialize the launcher-thread states and publish to all warps.
     collective_mainloop.initialize(mainloop_params, smem);
     if (threadIdx.x == 0) {
         smem->tail_parity = __ldcg(mainloop_params.tail_epochs) & 1u;
     }
-    pdl_wait();
-
     // Run routing, latent projection and the shared expert on separate CTAs.
     collective_mainloop.run_latent_down(mainloop_params, smem);
     collective_mainloop.run_shared(mainloop_params, smem);
@@ -91,7 +88,7 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     }
 
     // Each thread follows the same projection task sequence.
-    TaskScheduler<Traits> sched(smem, workspace);
+    TaskScheduler<Traits> sched(smem, workspace, mainloop_params.runtime);
 
     // Run up-projection tasks assigned to this expert group and feature block.
     sched.begin_phase(BlockPhase::kUp, smem->routing.active_expert_count);
@@ -101,11 +98,16 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
 
     // Run down-projection tasks and publish their completion counts.
     sched.begin_phase(BlockPhase::kDown, smem->routing.active_expert_count);
-    collective_mainloop.run_down(mainloop_params, smem, sched);
-
-    // Phase 4: gather and combine each token's top_k combine slots.
-    collective_mainloop.prefetch_tail_weights(mainloop_params);
-    collective_mainloop.combine(mainloop_params, smem, sched.cta_group());
+    constexpr auto tiles_per_stage =
+        Traits::RoutedDownGemm::kWeightTilesPerStage;
+    const auto m_tiles_per_task = mainloop_params.runtime.down_m_tiles_per_task;
+    if (m_tiles_per_task == tiles_per_stage) {
+        collective_mainloop.run_down_and_combine(mainloop_params, smem, sched,
+                                                 cute::Int<tiles_per_stage>{});
+    } else {
+        collective_mainloop.run_down_and_combine(mainloop_params, smem, sched,
+                                                 m_tiles_per_task);
+    }
 
     // Phase 5: the latent moe tail.
     collective_mainloop.run_tail(mainloop_params, smem, sched.cta_group());
@@ -113,14 +115,15 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     pdl_trigger();
     __syncthreads();
     if (WarpRole::is_tmem_warp(warp_idx)) {
-        tmem_free(smem->tmem_ptr, Traits::kTmemColumns);
+        tmem_free(smem->tmem_ptr, MoETmemPlan<Dims>::kTmemColumns);
     }
 }
 
 template <typename MoEDims>
 cudaError_t LaunchMoEKernel(
     typename CollectiveMainloopMoE<MoEKernelTraits<MoEDims>>::Arguments& args,
-    std::uint32_t grid_size, cudaStream_t stream, bool use_pdl) {
+    std::uint32_t grid_size, std::uint32_t cluster_size, cudaStream_t stream,
+    bool use_pdl) {
     using Dims = MoEDims;
     using Traits = MoEKernelTraits<Dims>;
     using Mainloop = CollectiveMainloopMoE<Traits>;
@@ -136,10 +139,9 @@ cudaError_t LaunchMoEKernel(
             static_cast<int>(smem_size));
         if (attribute != cudaSuccess) return attribute;
     }
-    constexpr std::uint32_t kClusterSize = Traits::kClusterSize;
     const cudaError_t launch_status = LaunchKernelWithPdl(
         kernel_ptr, dim3(grid_size, 1, 1), dim3(Traits::kThreads, 1, 1),
-        dim3(kClusterSize, 1, 1), smem_size, stream, use_pdl, params);
+        dim3(cluster_size, 1, 1), smem_size, stream, use_pdl, params);
     if (launch_status != cudaSuccess) return launch_status;
     return cudaGetLastError();
 }
