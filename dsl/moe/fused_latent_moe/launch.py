@@ -1569,7 +1569,11 @@ def launch_fused_latent_moe(
     projection=None,
     front=None,
     shared_quant=None,
+    operands,
 ) -> None:
+    from halops.moe._fused_latent_moe_utils import _check_operands
+
+    _check_operands(**operands)
     context = get_context(
         num_ranks=sym_buffer.group.size(),
         requested_dispatch_sms=_select_dispatch_sms(config.tokens, sym_buffer),

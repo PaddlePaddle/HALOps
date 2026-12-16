@@ -120,6 +120,48 @@ def _is_pair(value) -> bool:
     return isinstance(value, (tuple, list)) and len(value) == 2
 
 
+def _make_operands(
+    out,
+    sym_buffer,
+    *,
+    l1_weights,
+    l2_weights,
+    shared_l1_weights,
+    shared_l2_weights,
+    shared_l1_quant,
+    hidden_states,
+    front_weight,
+    router_bias,
+    norm_weight,
+    up_proj_weight,
+    prefix_sum,
+    valid_token_count,
+    routed_expert_scale,
+    fc1_quant,
+    up_proj_weight_sf,
+):
+    """Bundle the raw call operands for validation at the launch boundary."""
+    return {
+        "out": out,
+        "sym_buffer": sym_buffer,
+        "l1_weights": l1_weights,
+        "l2_weights": l2_weights,
+        "shared_l1_weights": shared_l1_weights,
+        "shared_l2_weights": shared_l2_weights,
+        "shared_l1_quant": shared_l1_quant,
+        "hidden_states": hidden_states,
+        "front_weight": front_weight,
+        "router_bias": router_bias,
+        "norm_weight": norm_weight,
+        "up_proj_weight": up_proj_weight,
+        "prefix_sum": prefix_sum,
+        "valid_token_count": valid_token_count,
+        "routed_expert_scale": routed_expert_scale,
+        "fc1_quant": fc1_quant,
+        "up_proj_weight_sf": up_proj_weight_sf,
+    }
+
+
 def _check_operands(
     out,
     sym_buffer,
@@ -391,4 +433,110 @@ def _make_call_config(
         fast_math=bool(fast_math),
         routed_scale=routed_scale,
         norm_eps=norm_eps,
+    )
+
+
+def _launch_fused_latent_moe(
+    out,
+    l1_weights,
+    l2_weights,
+    sym_buffer,
+    *,
+    hidden_states,
+    front_weight,
+    router_bias,
+    shared_l1_weights,
+    shared_l2_weights,
+    norm_weight,
+    up_proj_weight,
+    prefix_sum,
+    norm_eps,
+    routed_scaling_factor,
+    route_renormalize,
+    valid_token_count,
+    routed_expert_scale,
+    fc1_quant,
+    up_proj_weight_sf,
+    shared_l1_quant,
+    recipe,
+    activation,
+    activation_clamp,
+    activation_beta,
+    activation_linear_beta,
+    fast_math,
+) -> None:
+    """Prepare one call, then enter the single fused latent MoE launch path."""
+    operands = _make_operands(
+        out,
+        sym_buffer,
+        l1_weights=l1_weights,
+        l2_weights=l2_weights,
+        shared_l1_weights=shared_l1_weights,
+        shared_l2_weights=shared_l2_weights,
+        shared_l1_quant=shared_l1_quant,
+        hidden_states=hidden_states,
+        front_weight=front_weight,
+        router_bias=router_bias,
+        norm_weight=norm_weight,
+        up_proj_weight=up_proj_weight,
+        prefix_sum=prefix_sum,
+        valid_token_count=valid_token_count,
+        routed_expert_scale=routed_expert_scale,
+        fc1_quant=fc1_quant,
+        up_proj_weight_sf=up_proj_weight_sf,
+    )
+    config = _make_call_config(
+        sym_buffer,
+        out.shape[0],
+        shared_l1_quant is not None,
+        recipe=recipe,
+        activation=activation,
+        activation_clamp=activation_clamp,
+        activation_beta=activation_beta,
+        activation_linear_beta=activation_linear_beta,
+        routed_scaling_factor=routed_scaling_factor,
+        norm_eps=norm_eps,
+        fast_math=fast_math,
+    )
+
+    tokens = config.tokens
+    if fc1_quant is not None:
+        fc1_quant = tuple(fc1_quant)
+    routed = sym_buffer.routed_latent[:tokens]
+    shared = sym_buffer.shared_output[:tokens]
+    shared_x = hidden_states if tokens else sym_buffer.shared_output[:1]
+    if shared_l1_quant is not None and not tokens:
+        placeholder = shared_x.view(torch.float8_e4m3fn)[:, : sym_buffer.shared_hidden]
+        shared_l1_quant = (placeholder, shared_l1_quant[1])
+
+    from dsl.moe.fused_latent_moe.launch import launch_fused_latent_moe
+
+    launch_fused_latent_moe(
+        config,
+        routed,
+        l1_weights,
+        l2_weights,
+        sym_buffer,
+        shared_l1_weights,
+        shared_l2_weights,
+        shared_x=shared_x,
+        shared_y=shared,
+        routed_norm=norm_weight if tokens else None,
+        projection=(
+            (up_proj_weight, prefix_sum, out, up_proj_weight_sf) if tokens else None
+        ),
+        front=(
+            (
+                front_weight,
+                router_bias,
+                valid_token_count,
+                bool(route_renormalize),
+                routed_expert_scale,
+                fc1_quant,
+            )
+            if tokens
+            else None
+        ),
+        shared_quant=shared_l1_quant,
+        operands=operands,
     )

@@ -31,7 +31,7 @@ from dsl.moe.fused_latent_moe.workspace import (
     get_symm_buffer_for_fused_latent_moe,
 )
 
-from ._fused_latent_moe_utils import _check_operands, _make_call_config
+from ._fused_latent_moe_utils import _launch_fused_latent_moe
 
 __all__ = [
     "FusedLatentMoeSymmBuffer",
@@ -173,73 +173,31 @@ def fp8_fp4_fused_latent_moe(
         ...     norm_weight=norm_weight, up_proj_weight=up_proj_weight,
         ... )
     """
-    _check_operands(
+    _launch_fused_latent_moe(
         out,
+        l1_weights,
+        l2_weights,
         sym_buffer,
-        l1_weights=l1_weights,
-        l2_weights=l2_weights,
-        shared_l1_weights=shared_l1_weights,
-        shared_l2_weights=shared_l2_weights,
-        shared_l1_quant=shared_l1_quant,
         hidden_states=hidden_states,
         front_weight=front_weight,
         router_bias=router_bias,
+        shared_l1_weights=shared_l1_weights,
+        shared_l2_weights=shared_l2_weights,
         norm_weight=norm_weight,
         up_proj_weight=up_proj_weight,
         prefix_sum=prefix_sum,
+        norm_eps=norm_eps,
+        routed_scaling_factor=routed_scaling_factor,
+        route_renormalize=route_renormalize,
         valid_token_count=valid_token_count,
         routed_expert_scale=routed_expert_scale,
         fc1_quant=fc1_quant,
         up_proj_weight_sf=up_proj_weight_sf,
-    )
-    config = _make_call_config(
-        sym_buffer,
-        out.shape[0],
-        shared_l1_quant is not None,
+        shared_l1_quant=shared_l1_quant,
         recipe=recipe,
         activation=activation,
         activation_clamp=activation_clamp,
         activation_beta=activation_beta,
         activation_linear_beta=activation_linear_beta,
-        routed_scaling_factor=routed_scaling_factor,
-        norm_eps=norm_eps,
         fast_math=fast_math,
-    )
-
-    t = config.tokens
-    if fc1_quant is not None:
-        fc1_quant = tuple(fc1_quant)
-    routed = sym_buffer.routed_latent[:t]
-    shared = sym_buffer.shared_output[:t]
-    shared_x = hidden_states if t else sym_buffer.shared_output[:1]
-    if shared_l1_quant is not None and not t:
-        placeholder = shared_x.view(torch.float8_e4m3fn)[:, : sym_buffer.shared_hidden]
-        shared_l1_quant = (placeholder, shared_l1_quant[1])
-    from dsl.moe.fused_latent_moe.launch import launch_fused_latent_moe
-
-    launch_fused_latent_moe(
-        config,
-        routed,
-        l1_weights,
-        l2_weights,
-        sym_buffer,
-        shared_l1_weights,
-        shared_l2_weights,
-        shared_x=shared_x,
-        shared_y=shared,
-        routed_norm=norm_weight if t else None,
-        projection=(up_proj_weight, prefix_sum, out, up_proj_weight_sf) if t else None,
-        front=(
-            (
-                front_weight,
-                router_bias,
-                valid_token_count,
-                bool(route_renormalize),
-                routed_expert_scale,
-                fc1_quant,
-            )
-            if t
-            else None
-        ),
-        shared_quant=shared_l1_quant,
     )
