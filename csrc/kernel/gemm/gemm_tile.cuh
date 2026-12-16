@@ -89,6 +89,8 @@ struct TileSpec {
     bool dual_m = false;       // Two MMA tiles along M share one B tile.
     int group_m = 1;           // Consecutive M tiles per N position.
     bool bf16_tma_store = false;
+    bool short_k_224 =
+        false;  // Persistent 224-wide pairs with power-of-two M tiles.
     bool direct_grid = false;  // One output tile per cluster.
     bool evict_b_first = false;  // Lower L2 retention priority on B loads.
 
@@ -225,12 +227,24 @@ struct BF16TmaStoreTile : Tile {
     static constexpr bool KBF16TmaStore = true;
 };
 
+template <class Tile>
+struct ShortK224Tile : Tile {
+    static constexpr bool KShortK224 = true;
+};
+
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
-using ScheduledTile = cute::conditional_t<
+using GroupTile = cute::conditional_t<
     (S.group_m > 1), GroupedMTile<BaseTile<Kind, Mode, S, Op>, S.group_m>,
     cute::conditional_t<S.dual_m, DualMTile<BaseTile<Kind, Mode, S, Op>>,
                         BaseTile<Kind, Mode, S, Op>>>;
+
+template <MmaKind Kind, KernelMode Mode, TileSpec S,
+          EpilogueOp Op = EpilogueOp::Identity>
+using ScheduledTile =
+    cute::conditional_t<S.short_k_224,
+                        ShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+                        GroupTile<Kind, Mode, S, Op>>;
 
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
@@ -781,7 +795,13 @@ constexpr auto kDirect128x64EvictB =
     DirectBF16Tile(kBF16_128x64_pair_p18, true);
 constexpr auto kDirect256x176 = DirectBF16Tile(kBF16_256x176_pair);
 
-inline constexpr std::array<TileSpec, 52> kBF16Tiles = {
+constexpr auto kBF16ShortK224 = [] {
+    auto t = kBF16_256x224_pair;
+    t.short_k_224 = true;
+    return t;
+}();
+
+inline constexpr std::array<TileSpec, 53> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -805,7 +825,7 @@ inline constexpr std::array<TileSpec, 52> kBF16Tiles = {
     kDirect128x128EvictB, kDirect256x224EvictB,
     kDirect128x192EvictB, kDirect128x224EvictB, kDirect256x192EvictB,
     kDirect128x96EvictB, kDirect128x64EvictB, kDirect256x176,
-    kBF16_256x176_pair,
+    kBF16_256x176_pair, kBF16ShortK224,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {

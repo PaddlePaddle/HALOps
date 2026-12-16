@@ -96,6 +96,7 @@ struct GemmKernelTraits {
     static constexpr bool KDualM = KernelConfig_::KDualM;
     static constexpr int KGroupM = KernelConfig_::KGroupM;
     static constexpr bool KBF16TmaStore = KernelConfig_::KBF16TmaStore;
+    static constexpr bool KShortK224 = KernelConfig_::KShortK224;
     static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
     static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;
     static_assert(!KEvictBFirst || (KDirectGrid && IsPairUmma));
@@ -196,6 +197,13 @@ struct GemmKernelTraits {
     using EpilogueTile =
         cute::Shape<cute::Int<KBlockM / KNumCTA>, cute::Int<KBlockN>>;
     static constexpr int KEpiComputeN = KBlockN / KEpilogueWarpGroupCount;
+    static_assert(!KShortK224 ||
+                  (KIsBF16 && KIsDense && !SwapAB && !HasAlpha && !KDualM &&
+                   !KDirectGrid && !KBF16TmaStore && !KSupportsStreamK &&
+                   !UseTileSwizzle && KTmemOverlapCols == 0 && KGroupM == 1 &&
+                   KNumCTA == 2 && KClusterM == 2 && KClusterN == 1 &&
+                   KBlockM == 256 && KBlockN == 224 && KEpiComputeN == 112 &&
+                   KernelConfig_::KEpiOp == EpilogueOp::Identity));
     using EpiComputeTile =
         cute::Shape<cute::Int<KBlockM / KNumCTA>, cute::Int<KEpiComputeN>>;
     // Overlap widths need 16-column alignment;

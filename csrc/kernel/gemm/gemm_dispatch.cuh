@@ -69,11 +69,18 @@ constexpr int TileNDivisor(const TileSpec& t) {
                : (((t.block_n & (t.block_n - 1)) != 0) ? 32 : t.block_n);
 }
 
+constexpr bool FitsShortK224(int m, int n, int k) {
+    return k == 1024 && m >= 256 && m <= 2048 &&
+           std::has_single_bit(static_cast<unsigned>(m)) && n >= 8192 &&
+           n <= 32768 && n % 256 == 0;
+}
+
 constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
                              KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
     if (kind == MmaKind::BF16) {
         const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
-        return s.op == EpilogueOp::Identity && s.m % t.m_divisor() == 0 &&
+        return (!t.short_k_224 || FitsShortK224(s.m, s.n, s.k)) &&
+               s.op == EpilogueOp::Identity && s.m % t.m_divisor() == 0 &&
                s.n % n_div == 0 && s.k % t.block_k == 0;
     }
     // A small tile only pays off when the grid would otherwise be too small.
@@ -652,6 +659,7 @@ enum DenseTile : int {
     kGrid128x64EvictB = Bf16TileId(kDirect128x64EvictB),
     kGrid256x176 = Bf16TileId(kDirect256x176),
     kPair256x176 = Bf16TileId(kBF16_256x176_pair),
+    kShortK224 = Bf16TileId(kBF16ShortK224),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -1144,7 +1152,7 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
         const int tiles = (m / 256) * CeilDiv(n, kBF16_256x224_pair.block_n);
         const int waves = CeilDiv(tiles, pairs);
         if (waves <= 4 && 100 * tiles >= 96 * waves * pairs) {
-            return kPair256x224;
+            return FitsShortK224(m, n, k) ? kShortK224 : kPair256x224;
         }
         if (m >= 1024 && n >= 16384) {
             const int count = (m / 256) * CeilDiv(n, kBF16_256x192_pair.block_n);
@@ -1194,6 +1202,9 @@ static_assert(SelectBalancedPair(4096, 1600, 4096, 152) == -1);
 static_assert(SelectBalancedPair(4096, 1536, 4096, 148) == -1);
 static_assert(SelectBalancedPair(2048, 32768, 1024, 152) == kPair256x192);
 static_assert(SelectBalancedPair(2048, 32512, 1024, 152) == -1);
+static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kShortK224);
+static_assert(SelectBalancedPair(2048, 8192, 1024, 148) == -1);
+static_assert(SelectBalancedPair(768, 16384, 1024, 152) == kPair256x224);
 
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
@@ -1212,6 +1223,14 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
             return single_wave;
         }
         const int balanced = SelectBalancedPair(m, n, k, target);
+        if (balanced == kShortK224) {
+            // Preserve the diagnostic N-fast override on the original tile.
+            static const bool m_fast = [] {
+                const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");
+                return e == nullptr || e[0] != '0';
+            }();
+            if (!m_fast) return kPair256x224;
+        }
         if (balanced >= 0) {
             return balanced;
         }

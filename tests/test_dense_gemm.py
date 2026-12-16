@@ -540,6 +540,32 @@ def test_gemm_bf16_pair224(monkeypatch, m, n, k, use_pdl):
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("m,n", [(256, 16384), (512, 32768), (1024, 8448), (2048, 8192)])
+def test_gemm_bf16_short_k_224(monkeypatch, m, n, use_pdl):
+    # Compare against the original 224 pair, including partial final columns
+    # in either warp group, idle pairs and multiple accumulator reuses.
+    x, w, _, _, ref, _ = make_empty_inputs(m, n, 1024, "bf16")
+    x.normal_()
+    w.normal_()
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "29")
+    dense_gemm(x, w, None, None, ref, mode="bf16", use_pdl=use_pdl)
+    buf = torch.full((m * n + 64,), -999.0, dtype=x.dtype, device=x.device)
+    out = buf[32:-32].view(m, n)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "52")
+    dense_gemm(x, w, None, None, out, mode="bf16", use_pdl=use_pdl)
+    assert torch.equal(out, ref)
+    assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
+
+
+@pytest.mark.parametrize("m,n,k", [(768, 8192, 1024), (512, 8224, 1024), (512, 8192, 1088)])
+def test_gemm_bf16_short_k_224_rejects_unsupported_shape(monkeypatch, m, n, k):
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "52")
+    x, w, _, _, out, _ = make_empty_inputs(m, n, k, "bf16")
+    with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
+        dense_gemm(x, w, None, None, out, mode="bf16")
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize("cfg", [28, 32])
 @pytest.mark.parametrize("m,n,k", [(512, 256, 64), (8192, 1792, 448)])
 def test_gemm_bf16_dual_m(monkeypatch, cfg, m, n, k, use_pdl):

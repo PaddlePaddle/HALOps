@@ -422,6 +422,42 @@ class CollectiveEpilogue {
     static constexpr int KAccColsPerOut = KernelTraits::KAccColsPerOut;
     static constexpr int KEpilogueWgs = KernelTraits::KEpilogueWarpGroupCount;
 
+    // A 224-column pair assigns 112 contiguous columns to each warp group.
+    // Read all three TMEM segments before releasing the accumulator. A later
+    // MMA can then reuse the stage while this warp converts and stores BF16.
+    CUTLASS_DEVICE static void store_short_k_224(
+        uint32_t acc, AccumulatorPipeline& pipeline,
+        AccumulatorPipelineState& state, TypeD* dst, int col, int n) {
+        uint32_t words[112];
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b64x>(
+            acc, reinterpret_cast<uint32_t(&)[64]>(words[0]));
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b32x>(
+            acc + 64, reinterpret_cast<uint32_t(&)[32]>(words[64]));
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
+            acc + 96, reinterpret_cast<uint32_t(&)[16]>(words[96]));
+        cutlass::arch::fence_view_async_tmem_load();
+        pipeline.consumer_release(state);
+        ++state;
+
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < 112; j += 16) {
+            if (col + j + 16 <= n) {
+                uint32_t v[8];
+                CUTLASS_PRAGMA_UNROLL
+                for (int q = 0; q < 8; ++q) {
+                    const int i = j + 2 * q;
+                    auto pair =
+                        __floats2bfloat162_rn(__uint_as_float(words[i]),
+                                              __uint_as_float(words[i + 1]));
+                    __builtin_memcpy(&v[q], &pair, sizeof(pair));
+                }
+                cute::SM100_STORE_256bit_CACHE_NOALLOCATION::copy(
+                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                    *reinterpret_cast<cute::uint256_t*>(dst + col + j));
+            }
+        }
+    }
+
     // Each warp group stages four 128x32 boxes in two alternating buffers.
     CUTLASS_DEVICE static void store_bf16(
         Params const& params, TypeD const* values, uint8_t* stage, int wg,
@@ -1062,6 +1098,15 @@ class CollectiveEpilogue {
                                 cutlass::NumThreadsPerWarp)
                      << 16) +
                     wg * kCols;
+                if constexpr (KernelTraits::KShortK224) {
+                    // The host guarantees complete M tiles and aligned N.
+                    store_short_k_224(acc, acc_pipeline,
+                                      acc_pipe_consumer_state,
+                                      epilogue_params.ptr_d + row * d_ld, col0,
+                                      epilogue_params.n);
+                    scheduler.advance();
+                    continue;
+                }
                 const auto load_unit = [&](int u, uint32_t(&r)[kU]) {
                     if constexpr (kPartitionedLoad) {
                         cute::copy(tiled_t2r_sub,

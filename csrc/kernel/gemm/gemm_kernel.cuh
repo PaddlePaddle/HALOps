@@ -222,7 +222,11 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         }
     }
 
-    if constexpr (KClusterNum > 1) {
+    if constexpr (KernelTraits::KShortK224) {
+        cute::cluster_arrive();
+        scheduler.init_short_k_224();
+        cute::cluster_wait();
+    } else if constexpr (KClusterNum > 1) {
         cute::cluster_sync();
     } else {
         __syncthreads();
@@ -343,6 +347,12 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
         if constexpr (KernelTraits::KDualM) {
             TORCH_CHECK(params.m % KernelTraits::KScheduledM == 0,
                         "Dual-M GEMM requires whole M tiles");
+        }
+        if constexpr (KernelTraits::KShortK224) {
+            TORCH_CHECK(params.m % 256 == 0 && (params.m & (params.m - 1)) == 0,
+                        "Short-K 224 requires power-of-two M tile rows");
+            TORCH_CHECK(reinterpret_cast<uintptr_t>(params.ptr_d) % 32 == 0,
+                        "Short-K 224 requires 32-byte aligned output");
         }
         TORCH_CHECK(params.num_experts == 1,
                     "Dense gemm_impl requires num_experts == 1, got ",
