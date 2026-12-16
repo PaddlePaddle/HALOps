@@ -37,7 +37,8 @@ std::vector<torch::Tensor> VhaPostmixQuant(
     const torch::Tensor& freqs, const torch::Tensor& positions,
     const int64_t groups, const bool group_major, const bool use_pdl,
     const std::optional<torch::Tensor>& output_quant,
-    const std::optional<torch::Tensor>& output_sf);
+    const std::optional<torch::Tensor>& output_sf, const bool pad_group_rows,
+    const std::optional<torch::Tensor>& clear_flags);
 
 }  // namespace halops
 
@@ -558,7 +559,8 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
                       .reshape({postmix_freqs.size(0), T::kQRopeDims})
                 : postmix_freqs;
         return halops::VhaPostmixQuant(o_tmp, mix, freqs_f32, postmix_positions,
-                                       groups, group_major, use_pdl, xq, xsf);
+                                       groups, group_major, use_pdl, xq, xsf,
+                                       /*pad_group_rows=*/false, std::nullopt);
     }
 
     p.mix = reinterpret_cast<const __nv_bfloat16*>(mix.data_ptr());
