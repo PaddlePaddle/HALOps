@@ -127,7 +127,10 @@ struct QuantSpec<QuantMethod::kMXFP4, BlockSize> {
 
 template <QuantMethod LatentQuant = QuantMethod::kBlockwiseFP8,
           QuantMethod SharedQuant = QuantMethod::kBlockwiseFP8,
-          QuantMethod ExpertsQuant = QuantMethod::kBlockwiseFP8>
+          QuantMethod ExpertsQuant = QuantMethod::kBlockwiseFP8,
+          QuantMethod TailQuant = (LatentQuant == QuantMethod::kBlockwiseFP8
+                                       ? QuantMethod::kBlockwiseFP8
+                                       : QuantMethod::kMXFP8)>
 struct QuantConfig {
     static constexpr QuantMethod kLatentQuant = LatentQuant;
     static constexpr QuantMethod kSharedQuant = SharedQuant;
@@ -135,9 +138,7 @@ struct QuantConfig {
     static constexpr QuantMethod kExpertsActQuant =
         ExpertsQuant == QuantMethod::kMXFP4 ? QuantMethod::kMXFP8
                                             : ExpertsQuant;
-    static constexpr QuantMethod kTailQuant =
-        LatentQuant == QuantMethod::kBlockwiseFP8 ? QuantMethod::kBlockwiseFP8
-                                                  : QuantMethod::kMXFP8;
+    static constexpr QuantMethod kTailQuant = TailQuant;
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
@@ -177,14 +178,21 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
         static constexpr std::uint32_t kNumAccSlots = 4;
         // Tail configs
         static constexpr int kTpSize = TpSize;
-        static constexpr int kTailTpg = 2;
-        static constexpr int kTailGsize = 32;
+        static constexpr bool kSingleBf16Tail =
+            TpSize == 1 && Config.kTailQuant == QuantMethod::kNone;
+        static constexpr bool kSingleMxTail =
+            TpSize == 1 && Config.kTailQuant == QuantMethod::kMXFP8;
+        static constexpr int kTailCtas = 128;
+        static constexpr int kTailTpg = TpSize == 1 ? 8 : 2;
+        static constexpr int kTailGsize = kTailCtas * kTailTpg / kNumTokens;
         static constexpr int kTailThreads = 256;
-        static constexpr int kTailStage = 1;
-        static constexpr int kTailHiddenTileRows = 32;
+        static constexpr int kTailStage =
+            TpSize == 1 || Config.kTailQuant != QuantMethod::kNone;
+        static constexpr int kTailHiddenTileRows = kSingleMxTail ? 16 : 32;
         static constexpr int kTailSuperBlocksPerKChunk = 4;
-        static constexpr int kTailWStagePad = 64;
-        static constexpr int kTailXPad = 8;
+        static constexpr int kTailWStagePad =
+            kSingleBf16Tail ? 8 : (kSingleMxTail ? 32 : 64);
+        static constexpr int kTailXPad = kSingleMxTail ? 32 : 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
         static constexpr std::uint32_t kTailPrefetchChunk = 16384;
     };
@@ -194,8 +202,10 @@ template <QuantConfig Config, bool UseLatent = true, int TpSize = 4>
 struct Dims_BS16_E512_N512_K2048_SM100
     : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent, TpSize> {
     static constexpr uint32_t kNumTokens = 16;
-    struct KernelConfig : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
-                                                         TpSize>::KernelConfig {
+    using BaseConfig =
+        typename Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
+                                                TpSize>::KernelConfig;
+    struct KernelConfig : BaseConfig {
         static constexpr std::uint32_t kNumUpInputSlots = 4;
         // Router configs.
         static constexpr std::uint32_t kNumCtasForRouter = 32;
@@ -209,7 +219,15 @@ struct Dims_BS16_E512_N512_K2048_SM100
         // SharedExpert configs.
         static constexpr bool kSharedUseSplitK = true;
         // Tail configs
-        static constexpr int kTailTpg = 4;
+        static constexpr int kTailTpg =
+            BaseConfig::kSingleBf16Tail ? 16 : (TpSize == 1 ? 8 : 4);
+        static constexpr int kTailGsize =
+            BaseConfig::kTailCtas * kTailTpg / kNumTokens;
+        static constexpr int kTailHiddenTileRows =
+            BaseConfig::kSingleBf16Tail ? 16 : BaseConfig::kTailHiddenTileRows;
+        static constexpr int kTailSuperBlocksPerKChunk =
+            BaseConfig::kSingleBf16Tail ? 2
+                                        : BaseConfig::kTailSuperBlocksPerKChunk;
     };
 };
 

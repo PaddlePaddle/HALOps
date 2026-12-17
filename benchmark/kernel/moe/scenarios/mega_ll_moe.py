@@ -70,6 +70,7 @@ def _validate_config(cfg: dict) -> dict:
         "top_k": 8,
         "tp_size": 1,
         "quant_mode": "w8a8-blockwise",
+        "latent_dtype": "fp8",
         "scoring_func": "sigmoid",
         "renormalize": True,
         "routed_use_swizzle": True,
@@ -103,6 +104,13 @@ def _validate_config(cfg: dict) -> dict:
         raise ValueError("top_k must be an integer in [1, 10]")
     if options["quant_mode"] not in MOE_MODES:
         raise ValueError(f"quant_mode must be one of {MOE_MODES}")
+    latent_dtype = options["latent_dtype"]
+    if latent_dtype == "fp8":
+        options["latent_dtype"] = "fp8"
+    elif latent_dtype in ("bf16", "bfloat16"):
+        options["latent_dtype"] = "bf16"
+    else:
+        raise ValueError("latent_dtype must be 'fp8' or 'bf16'")
     if options["scoring_func"] not in ("sigmoid", "softmax"):
         raise ValueError("scoring_func must be sigmoid or softmax")
     if options["activation"] not in ("silu", "situ"):
@@ -149,7 +157,7 @@ def _build_inputs(cfg: dict) -> MoeInput:
         "shared_up_weight": normal((2 * n, h), h**-0.5),
         "shared_down_weight": normal((h, n), n**-0.5),
         "latent_down_weight": normal((z, h), h**-0.5),
-        "tail_fc2_weight": normal((h, z), z**-0.5),
+        "latent_up_weight": normal((h, z), z**-0.5),
         "tail_norm_weight": normal((z,), 0.1).add_(1.0),
     }
     # Router steering stays neutral: a zero bias keeps the selection (and the
@@ -188,7 +196,12 @@ def _quantize_weights(weights: dict, options: dict) -> dict:
         if name in ("router_weight", "tail_norm_weight"):
             quantized[name] = weight
             continue
-        if name == "tail_fc2_weight":
+        if (
+            name in ("latent_down_weight", "latent_up_weight")
+            and options["latent_dtype"] == "bf16"
+        ):
+            quant, scale = weight.contiguous(), None
+        elif name == "latent_up_weight":
             # The tail's fc2 follows the latent recipe, scale layout included.
             if quant_mode == "w8a8-blockwise":
                 quant, scale = _quant_fp8_blockwise(weight, power_of_two=True)
@@ -224,9 +237,7 @@ def _quantize_weights(weights: dict, options: dict) -> dict:
             quant = quant.reshape(*weight.shape[:-1], quant.shape[-1])
             scale = scale.reshape(*weight.shape[:-1], weight.shape[-1] // 32)
         quantized[name] = quant
-        quantized[
-            "tail_fc2_scale" if name == "tail_fc2_weight" else name + "_scale"
-        ] = scale
+        quantized[name + "_scale"] = scale
     return quantized
 
 
@@ -284,13 +295,14 @@ def adapt_golden(raw: MoeInput) -> dict:
             continue
         if name in ("router_weight", "tail_norm_weight"):
             weights[name] = weight
+        elif (
+            name in ("latent_down_weight", "latent_up_weight")
+            and raw.options["latent_dtype"] == "bf16"
+        ):
+            weights[name] = weight
         else:
-            scale_name = (
-                "tail_fc2_scale" if name == "tail_fc2_weight" else name + "_scale"
-            )
-            if name == "tail_fc2_weight":
-                sfatom = raw.options["latent_use_swizzle"]
-            elif name == "latent_down_weight":
+            scale_name = name + "_scale"
+            if name in ("latent_down_weight", "latent_up_weight"):
                 sfatom = raw.options["latent_use_swizzle"]
             elif name in ("shared_up_weight", "expert_up_weights"):
                 # The up scale tables are packed with the interleaved rows.
@@ -347,9 +359,7 @@ def _bytes_io(inputs: dict, num_experts: int, name: str, unique_experts: int) ->
     """Per-GPU bytes touched: the weights it reads plus the input and output."""
     bytes_io = inputs["input"].numel() * inputs["input"].element_size() * 2
     for key, value in inputs.items():
-        if not isinstance(value, torch.Tensor) or not (
-            "weight" in key or key == "tail_fc2_scale"
-        ):
+        if not isinstance(value, torch.Tensor) or "weight" not in key:
             continue
         if name == "golden" and key == "router_weight":
             continue
@@ -389,6 +399,13 @@ def _bench_entry(
 
 def run_scenario(cfg: dict) -> None:
     """Benchmark the full fused operator on one GPU."""
+    latent_dtypes = cfg.get("latent_dtype", "fp8")
+    if isinstance(latent_dtypes, (list, tuple)):
+        if not latent_dtypes:
+            raise ValueError("latent_dtype list must not be empty")
+        for latent_dtype in latent_dtypes:
+            run_scenario({**cfg, "latent_dtype": latent_dtype})
+        return
     backend_names = list(dict.fromkeys(cfg.get("backends", ["halops"])))
     _get_backends(backend_names)
     if not backend_names:
@@ -461,7 +478,7 @@ def run_scenario(cfg: dict) -> None:
                 active_experts=timing.active_experts if timing else None,
                 tp_size=local["tp_size"],
                 quant_mode=local["quant_mode"],
-                dtype="bfloat16" if name == "golden" else local["quant_mode"],
+                dtype=local["latent_dtype"],
                 activation=local["activation"],
                 scoring_func=local["scoring_func"],
                 renormalize=local["renormalize"],

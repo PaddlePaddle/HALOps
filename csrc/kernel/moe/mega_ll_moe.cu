@@ -44,11 +44,49 @@ void CheckRouterWeightShape(const torch::Tensor& router_weight) {
 }
 
 template <typename MoEDims>
-void CheckLatentDownShape(const torch::Tensor& latent_down_weight) {
+void CheckLatentDownShape(
+    const torch::Tensor& latent_down_weight,
+    const std::optional<torch::Tensor>& latent_down_weight_scale,
+    const c10::Device& expected_device) {
     TORCH_CHECK(latent_down_weight.dim() == 2 &&
                     latent_down_weight.size(0) == MoEDims::kLatentSize &&
                     latent_down_weight.size(1) == MoEDims::kHiddenSize,
                 "latent_down_weight must be [kLatentSize, kHiddenSize].");
+    TORCH_CHECK(
+        latent_down_weight.is_cuda() &&
+            latent_down_weight.device() == expected_device &&
+            latent_down_weight.is_contiguous(),
+        "latent_down_weight must be contiguous and on the same CUDA device "
+        "as input.");
+    if constexpr (MoEDims::kQuantConfig.kLatentQuant ==
+                  moe::QuantMethod::kNone) {
+        TORCH_CHECK(latent_down_weight.scalar_type() == at::kBFloat16,
+                    "latent_down_weight must be bfloat16 for the BF16 "
+                    "latent configuration.");
+        TORCH_CHECK(!latent_down_weight_scale.has_value(),
+                    "latent_down_weight_scale must be None when "
+                    "latent_down_weight is bfloat16.");
+    } else {
+        TORCH_CHECK(latent_down_weight.scalar_type() == at::kFloat8_e4m3fn,
+                    "latent_down_weight must be float8_e4m3fn for the "
+                    "quantized latent configuration.");
+        TORCH_CHECK(latent_down_weight_scale.has_value(),
+                    "latent_down_weight_scale is required for quantized "
+                    "latent_down_weight.");
+        const auto& scale = *latent_down_weight_scale;
+        TORCH_CHECK(scale.is_cuda() &&
+                        scale.device() == latent_down_weight.device() &&
+                        scale.is_contiguous(),
+                    "latent_down_weight_scale must be contiguous and on the "
+                    "same CUDA device as latent_down_weight.");
+        TORCH_CHECK(
+            scale.scalar_type() == (MoEDims::kQuantConfig.kLatentQuant ==
+                                            moe::QuantMethod::kBlockwiseFP8
+                                        ? at::kFloat
+                                        : at::kByte),
+            "latent_down_weight_scale has the wrong dtype for "
+            "quant_mode.");
+    }
 }
 
 template <typename MoEDims>
@@ -99,19 +137,49 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
 
 template <typename MoEDims>
 void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
-                       const torch::Tensor& tail_fc2_scale) {
-    constexpr std::int64_t kBlock =
-        moe::TailGeometryT<MoEDims>::WeightQuant::kBlockSize;
-    constexpr std::int64_t kScaleRows = moe::TailGeometryT<MoEDims>::kMxfp8
-                                            ? MoEDims::kHiddenSize
-                                            : MoEDims::kHiddenSize / kBlock;
-    constexpr std::int64_t kScaleCols = moe::TailGeometryT<MoEDims>::kScaleCols;
-    TORCH_CHECK(
-        tail_fc2_weight.sizes() ==
-                at::IntArrayRef({MoEDims::kHiddenSize, MoEDims::kLatentSize}) &&
-            tail_fc2_scale.sizes() == at::IntArrayRef({kScaleRows, kScaleCols}),
-        "fc2_weight must be [H, L] and fc2_scale must be [", kScaleRows, ", ",
-        kScaleCols, "].");
+                       const std::optional<torch::Tensor>& tail_fc2_scale,
+                       const c10::Device& expected_device) {
+    using Geometry = moe::TailGeometryT<MoEDims>;
+    constexpr std::int64_t kBlock = Geometry::kScaleBlock;
+    constexpr std::int64_t kScaleRows =
+        Geometry::kMxfp8 ? MoEDims::kHiddenSize : MoEDims::kHiddenSize / kBlock;
+    constexpr std::int64_t kScaleCols = Geometry::kScaleCols;
+    TORCH_CHECK(tail_fc2_weight.dim() == 2 &&
+                    tail_fc2_weight.size(0) == MoEDims::kHiddenSize &&
+                    tail_fc2_weight.size(1) == MoEDims::kLatentSize,
+                "latent_up_weight must be [H, L].");
+    TORCH_CHECK(tail_fc2_weight.is_cuda() &&
+                    tail_fc2_weight.device() == expected_device &&
+                    tail_fc2_weight.is_contiguous(),
+                "latent_up_weight must be contiguous and on the same CUDA "
+                "device as input.");
+    if constexpr (Geometry::kNoQuant) {
+        TORCH_CHECK(tail_fc2_weight.scalar_type() == at::kBFloat16,
+                    "latent_up_weight must be bfloat16 for the BF16 "
+                    "latent configuration.");
+        TORCH_CHECK(!tail_fc2_scale.has_value(),
+                    "latent_up_weight_scale must be None when "
+                    "latent_up_weight is bfloat16.");
+    } else {
+        TORCH_CHECK(tail_fc2_weight.scalar_type() == at::kFloat8_e4m3fn,
+                    "latent_up_weight must be float8_e4m3fn for the "
+                    "quantized latent configuration.");
+        TORCH_CHECK(tail_fc2_scale.has_value(),
+                    "latent_up_weight_scale is required for quantized "
+                    "latent_up_weight.");
+        const auto& scale = *tail_fc2_scale;
+        TORCH_CHECK(scale.dim() == 2 && scale.size(0) == kScaleRows &&
+                        scale.size(1) == kScaleCols,
+                    "latent_up_weight_scale must be [", kScaleRows, ", ",
+                    kScaleCols, "].");
+        TORCH_CHECK(scale.is_cuda() && scale.device() == expected_device &&
+                        scale.is_contiguous(),
+                    "latent_up_weight_scale must be contiguous and on the "
+                    "same CUDA device as input.");
+        TORCH_CHECK(
+            scale.scalar_type() == (Geometry::kMxfp8 ? at::kByte : at::kFloat),
+            "latent_up_weight_scale has the wrong dtype for quant_mode.");
+    }
 }
 
 // All CTAs must remain resident for the kernel lifetime.
@@ -183,9 +251,9 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
              const torch::Tensor& shared_down_weight,
              const torch::Tensor& shared_down_weight_scale,
              const torch::Tensor& latent_down_weight,
-             const torch::Tensor& latent_down_weight_scale,
+             const std::optional<torch::Tensor>& latent_down_weight_scale,
              const torch::Tensor& tail_fc2_weight,
-             const torch::Tensor& tail_fc2_scale,
+             const std::optional<torch::Tensor>& tail_fc2_scale,
              const torch::Tensor& tail_norm_weight,
              const std::optional<torch::Tensor>& correction_bias,
              const std::optional<torch::Tensor>& per_expert_scale,
@@ -211,10 +279,16 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     CheckRouterWeightShape<MoEDims>(router_weight);
     CheckRoutedExpertShape<MoEDims>(expert_up_weights, expert_down_weights);
     if constexpr (MoEDims::kUseLatent) {
-        CheckLatentDownShape<MoEDims>(latent_down_weight);
+        CheckLatentDownShape<MoEDims>(latent_down_weight,
+                                      latent_down_weight_scale, input.device());
     }
     CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
-    CheckTailFc2Shape<MoEDims>(tail_fc2_weight, tail_fc2_scale);
+    CheckTailFc2Shape<MoEDims>(tail_fc2_weight, tail_fc2_scale, input.device());
+    if constexpr (MoEDims::kUseLatent) {
+        TORCH_CHECK(
+            latent_down_weight.scalar_type() == tail_fc2_weight.scalar_type(),
+            "latent_down_weight and latent_up_weight must use the same dtype.");
+    }
     CheckRoutingVectors<MoEDims>(correction_bias, per_expert_scale);
 
     using Traits = moe::MoEKernelTraits<MoEDims>;
@@ -280,9 +354,10 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     using LatentScale =
         typename moe::LatentDownGemmTraits<MoEDims>::ElementScale;
     args.latent_down_weight_scale =
-        MoEDims::kUseLatent ? static_cast<const LatentScale*>(
-                                  latent_down_weight_scale.const_data_ptr())
-                            : nullptr;
+        MoEDims::kUseLatent && latent_down_weight_scale.has_value()
+            ? static_cast<const LatentScale*>(
+                  latent_down_weight_scale->const_data_ptr())
+            : nullptr;
 
     args.workspace = static_cast<char*>(workspace.data_ptr());
 
@@ -301,7 +376,8 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
         tail_fc2_weight.const_data_ptr());
     args.tail_fc2_scale =
         static_cast<const typename TailGeometry::ElementScale*>(
-            tail_fc2_scale.const_data_ptr());
+            tail_fc2_scale.has_value() ? tail_fc2_scale->const_data_ptr()
+                                       : nullptr);
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(
         tail_norm_weight.const_data_ptr());
     args.tail_out = static_cast<DataType::ElementOut*>(tail_out.data_ptr());
@@ -331,19 +407,36 @@ int64_t GetWorkspaceSize(int64_t max_tokens) {
     using QuantBWFP8 = moe::QuantConfig<kBWFP8, kBWFP8, kBWFP8>;
     using QuantMXFP8 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP8>;
     using QuantMXFP4 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP4>;
+    using QuantBf16BWFP8 = moe::QuantConfig<moe::QuantMethod::kNone, kBWFP8,
+                                            kBWFP8, moe::QuantMethod::kNone>;
+    using QuantBf16MXFP8 = moe::QuantConfig<moe::QuantMethod::kNone, kMXFP8,
+                                            kMXFP8, moe::QuantMethod::kNone>;
+    using QuantBf16MXFP4 = moe::QuantConfig<moe::QuantMethod::kNone, kMXFP8,
+                                            kMXFP4, moe::QuantMethod::kNone>;
 
     constexpr int64_t kBs8Bytes = std::max(
         {WorkspaceBytesFor<moe::Dims_BS8_E512_N512_K2048_SM100<QuantBWFP8{}>>(),
          WorkspaceBytesFor<moe::Dims_BS8_E512_N512_K2048_SM100<QuantMXFP8{}>>(),
+         WorkspaceBytesFor<moe::Dims_BS8_E512_N512_K2048_SM100<QuantMXFP4{}>>(),
          WorkspaceBytesFor<
-             moe::Dims_BS8_E512_N512_K2048_SM100<QuantMXFP4{}>>()});
-    constexpr int64_t kBs16Bytes =
-        std::max({WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantBWFP8{}>>(),
-                  WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP8{}>>(),
-                  WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP4{}>>()});
+             moe::Dims_BS8_E512_N512_K2048_SM100<QuantBf16BWFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS8_E512_N512_K2048_SM100<QuantBf16MXFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS8_E512_N512_K2048_SM100<QuantBf16MXFP4{}>>()});
+    constexpr int64_t kBs16Bytes = std::max(
+        {WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantBWFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP4{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantBf16BWFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantBf16MXFP8{}>>(),
+         WorkspaceBytesFor<
+             moe::Dims_BS16_E512_N512_K2048_SM100<QuantBf16MXFP4{}>>()});
     if (max_tokens <= 0) {
         return kBs8Bytes > kBs16Bytes ? kBs8Bytes : kBs16Bytes;
     }
@@ -360,9 +453,9 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
-               const torch::Tensor& latent_down_weight_scale,
+               const std::optional<torch::Tensor>& latent_down_weight_scale,
                const torch::Tensor& tail_fc2_weight,
-               const torch::Tensor& tail_fc2_scale,
+               const std::optional<torch::Tensor>& tail_fc2_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -426,32 +519,50 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
     using QuantBWFP8 = moe::QuantConfig<kBWFP8, kBWFP8, kBWFP8>;
     using QuantMXFP8 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP8>;
     using QuantMXFP4 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP4>;
+    using QuantBf16BWFP8 = moe::QuantConfig<moe::QuantMethod::kNone, kBWFP8,
+                                            kBWFP8, moe::QuantMethod::kNone>;
+    using QuantBf16MXFP8 = moe::QuantConfig<moe::QuantMethod::kNone, kMXFP8,
+                                            kMXFP8, moe::QuantMethod::kNone>;
+    using QuantBf16MXFP4 = moe::QuantConfig<moe::QuantMethod::kNone, kMXFP8,
+                                            kMXFP4, moe::QuantMethod::kNone>;
 
-    const auto launch_for_tp_size = [&](auto quant_tag) {
+    const auto launch_for_tp_size = [&]<typename QuantConfig>(QuantConfig) {
         if (tp_size == 1) {
             if (num_tokens <= 8) {
-                launch_func(
-                    moe::Dims_BS8_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                        true, 1>{});
+                launch_func(moe::Dims_BS8_E512_N512_K2048_SM100<QuantConfig{},
+                                                                true, 1>{});
             } else {
-                launch_func(
-                    moe::Dims_BS16_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                         true, 1>{});
+                launch_func(moe::Dims_BS16_E512_N512_K2048_SM100<QuantConfig{},
+                                                                 true, 1>{});
             }
         } else {
             if (num_tokens <= 8) {
-                launch_func(
-                    moe::Dims_BS8_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                        true, 4>{});
+                launch_func(moe::Dims_BS8_E512_N512_K2048_SM100<QuantConfig{},
+                                                                true, 4>{});
             } else {
-                launch_func(
-                    moe::Dims_BS16_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                         true, 4>{});
+                launch_func(moe::Dims_BS16_E512_N512_K2048_SM100<QuantConfig{},
+                                                                 true, 4>{});
             }
         }
     };
 
-    if (quant_mode == "w4a8-mxfp4") {
+    const bool latent_down_bf16 =
+        latent_down_weight.scalar_type() == at::kBFloat16;
+    const bool latent_up_bf16 = tail_fc2_weight.scalar_type() == at::kBFloat16;
+    TORCH_CHECK(latent_down_bf16 == latent_up_bf16,
+                "latent_down_weight and latent_up_weight must use the same "
+                "dtype (both fp8 or both bf16).");
+    if (latent_down_bf16) {
+        TORCH_CHECK(latent_down_weight.device() == input.device(),
+                    "latent_down_weight must be on the same device as input.");
+        if (quant_mode == "w4a8-mxfp4") {
+            launch_for_tp_size(QuantBf16MXFP4{});
+        } else if (quant_mode == "w8a8-mxfp8") {
+            launch_for_tp_size(QuantBf16MXFP8{});
+        } else {
+            launch_for_tp_size(QuantBf16BWFP8{});
+        }
+    } else if (quant_mode == "w4a8-mxfp4") {
         launch_for_tp_size(QuantMXFP4{});
     } else if (quant_mode == "w8a8-mxfp8") {
         launch_for_tp_size(QuantMXFP8{});

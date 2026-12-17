@@ -152,7 +152,7 @@ def tail(inp: dict, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
     routed_float = routed.float()
     rms = torch.rsqrt(routed_float.square().mean(dim=-1, keepdim=True) + inp["eps"])
     normed = (routed_float * rms * inp["tail_norm_weight"].float()).bfloat16()
-    fc2 = normed @ inp["tail_fc2_weight"].T
+    fc2 = normed @ inp["latent_up_weight"].T
     return (fc2.float() + shared.float()).bfloat16()
 
 

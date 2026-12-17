@@ -35,7 +35,7 @@ struct TailPhase {
     template <class P>
     __device__ static void prefetch_weights(P const& params) {
         constexpr std::uint32_t group_size = Geometry::kGroupSize;
-        constexpr std::uint32_t kLd = Geometry::kTailFc2Ld;
+        constexpr std::uint32_t kRowBytes = Geometry::kWRowBytes;
         constexpr std::uint32_t kCols = Geometry::kScaleCols;
         constexpr std::uint32_t kChunk = Geometry::kPrefetchChunk;
         [[maybe_unused]] constexpr std::uint32_t kScale = Geometry::kScaleBlock;
@@ -47,28 +47,30 @@ struct TailPhase {
         const std::uint64_t row0 = std::uint64_t(tail::kElementsPerVector) *
                                    Geometry::Chunks::chunk_start(chunk);
         constexpr std::uint32_t rows = Geometry::Chunks::kChunkRows;
-        const std::uint32_t bytes = rows * kLd;
+        const std::uint32_t bytes = rows * kRowBytes;
         const std::uint8_t* w =
             reinterpret_cast<const std::uint8_t*>(params.tail_fc2_w8) +
-            row0 * kLd;
+            row0 * kRowBytes;
         for (std::uint32_t off = 0; off < bytes; off += kChunk) {
             prefetch_l2_bulk(w + off,
                              (bytes - off) < kChunk ? (bytes - off) : kChunk);
         }
-        const std::uint8_t* sf_begin;
-        std::uint64_t sf_bytes;
-        if constexpr (Geometry::kMxfp8) {
-            sf_begin = params.tail_fc2_scale + row0 * kCols;
-            sf_bytes = std::uint64_t(rows) * kCols;
-        } else {
-            const std::uint64_t first = row0 / kScale;
-            const std::uint64_t last = (row0 + rows - 1) / kScale;
-            sf_begin = reinterpret_cast<const std::uint8_t*>(
-                params.tail_fc2_scale + first * kCols);
-            sf_bytes = (last - first + 1) * kCols * sizeof(float);
-        }
-        for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
-            prefetch_l2_line(sf_begin + off);
+        if constexpr (!Geometry::kNoQuant) {
+            const std::uint8_t* sf_begin;
+            std::uint64_t sf_bytes;
+            if constexpr (Geometry::kMxfp8) {
+                sf_begin = params.tail_fc2_scale + row0 * kCols;
+                sf_bytes = std::uint64_t(rows) * kCols;
+            } else {
+                const std::uint64_t first = row0 / kScale;
+                const std::uint64_t last = (row0 + rows - 1) / kScale;
+                sf_begin = reinterpret_cast<const std::uint8_t*>(
+                    params.tail_fc2_scale + first * kCols);
+                sf_bytes = (last - first + 1) * kCols * sizeof(float);
+            }
+            for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
+                prefetch_l2_line(sf_begin + off);
+            }
         }
     }
 
@@ -100,6 +102,40 @@ struct TailPhase {
         }
     }
 
+    __device__ static __forceinline__ tail::Vec16 gather_local(
+        Workspace* workspace, std::uint32_t parity, std::uint32_t token,
+        std::uint32_t vec, std::uint32_t top_k) {
+        using Counts = PackedTokenCounts<Dims>;
+        constexpr auto kBlockCols = Traits::RoutedDownGemm::kTileShapeM;
+        static_assert(kBlockCols % tail::kElementsPerVector == 0);
+        const auto block = vec * tail::kElementsPerVector / kBlockCols;
+        workspace->cta_comm.wait_down_out_field(
+            parity, block, token * Counts::kBits, Counts::kMask, top_k);
+
+        tail::Vec16 slots[Dims::kMaxTopk]{};
+#pragma unroll
+        for (std::uint32_t slot = 0; slot < Dims::kMaxTopk; ++slot) {
+            if (slot < top_k) {
+                const auto* row = workspace->routed_down_out.row(
+                    token * Dims::kMaxTopk + slot);
+                ld_global_16B(slots[slot], row, vec);
+            }
+        }
+        tail::Vec16 result;
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            float2 sum{};
+#pragma unroll
+            for (int slot = 0; slot < Dims::kMaxTopk; ++slot) {
+                const auto value = tail::cast<float2>(slots[slot][pair]);
+                sum.x += value.x;
+                sum.y += value.y;
+            }
+            result[pair] = tail::cast<__nv_bfloat162>(sum);
+        }
+        return result;
+    }
+
     // AllReduce + RMSNorm + fc2 + shared-combine
     template <class P>
     __device__ static void run(P const& params,
@@ -109,9 +145,6 @@ struct TailPhase {
         const std::uint32_t shared_ctas = params.tail_shared_ctas;
         if (blockIdx.x >= Geometry::kNumCtas) return;
         if (!WarpRole::is_calc_warp(WarpRole::get_warp_idx())) return;
-        static_assert(Geometry::kSmemBytes <=
-                          sizeof(decltype(SharedStorage::routed_experts)),
-                      "the tail scratch must fit the weight-ring union");
         if (shared_ctas != 0u) {
             if (threadIdx.x == 0) {
                 workspace->cta_comm.wait_shared_down_done(smem->launch_parity,
@@ -121,12 +154,22 @@ struct TailPhase {
             __threadfence();
         }
 
-        ::halops::moe::tail::eb5_tail_group_body<
-            Geometry::kTpSize, Dims::kLatentSize, Dims::kHiddenSize,
-            Geometry::kMaxM, Geometry>(
-            params, blockIdx.x, threadIdx.x,
-            reinterpret_cast<std::uint8_t*>(&smem->routed_experts),
-            CalcWarpSync{}, smem->tail_parity);
+        const auto load_latent = [&](std::uint32_t token, std::uint32_t vec) {
+            if constexpr (Geometry::kTpSize == 1) {
+                return gather_local(workspace, smem->launch_parity, token, vec,
+                                    params.top_k);
+            } else {
+                return tail::poll_reduce<Geometry::kTpSize, Dims::kLatentSize,
+                                         Dims::kHiddenSize, Geometry::kMaxM>(
+                    params, 0, smem->tail_parity, token, Dims::kLatentSize,
+                    vec);
+            }
+        };
+        using Body = tail::TailGroup<Geometry::kTpSize, Dims::kLatentSize,
+                                     Dims::kHiddenSize, Geometry::kMaxM,
+                                     Geometry, P, CalcWarpSync>;
+        Body::run(params, blockIdx.x, threadIdx.x, smem->tail, CalcWarpSync{},
+                  smem->tail_parity, load_latent);
         WarpRole::sync_calc_threads();
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             __threadfence();

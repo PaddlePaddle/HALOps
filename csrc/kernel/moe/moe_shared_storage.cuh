@@ -515,6 +515,22 @@ struct QuantizedActivationSmem {
     alignas(128) ScaleArray scale;
 };
 
+template <std::uint32_t NumSlots, std::uint32_t TileShapeN,
+          std::uint32_t TileShapeK, std::uint32_t GemmN, std::uint32_t GemmK,
+          std::uint32_t QuantBlock>
+struct QuantizedActivationSmem<NumSlots, TileShapeN, TileShapeK, GemmN, GemmK,
+                               QuantBlock, QuantMethod::kNone> {
+    using Quant = QuantSpec<QuantMethod::kNone, QuantBlock>;
+    using ElementType = typename Quant::ElementType;
+    using ElementScale = typename Quant::ScaleType;
+
+    static constexpr std::uint32_t kNumSlots = NumSlots;
+    static constexpr std::uint32_t kLboChunkK = LboChunkK<ElementType>::value;
+    static constexpr std::uint32_t kNumLboChunksK = TileShapeK / kLboChunkK;
+    static_assert(TileShapeK % kLboChunkK == 0u,
+                  "a tile must be whole 16-B chunks");
+};
+
 template <typename GemmTraits>
 struct RouterSmem {
     ActivationSmem<GemmTraits::kNumInputSlots, GemmTraits::kTileShapeN,
@@ -552,8 +568,10 @@ struct LatentDownSmem {
 
     // MXFP8: this CTA's 128-row SfAtom scale slab.
     static constexpr std::uint32_t kSfaSlabBytes =
-        GemmTraits::MmaCore::kUseBlockscaled ? 128u * (GemmTraits::kGemmK / 32u)
-                                             : 0u;
+        GemmTraits::MmaCore::kUseBlockscaled
+            ? GemmTraits::MmaCore::ScaleTraits::kSfaSmemBytes *
+                  (GemmTraits::kNumTilesK / GemmTraits::kNumSplits)
+            : 0u;
     alignas(16) std::uint8_t sfa_slab[kSfaSlabBytes ? kSfaSlabBytes : 1u];
 
     // BF16 staging follows the quantized output's chunk boundaries.
@@ -659,6 +677,7 @@ struct MoESharedStorage {
         RoutedExpertsSmem<typename Traits::RoutedUpGemm,
                           typename Traits::RoutedDownGemm>
             routed_experts;
+        alignas(128) std::uint8_t tail[Traits::TailGeometry::kSmemBytes];
     };
 
     uint32_t tmem_ptr;

@@ -218,7 +218,7 @@ struct QuantizeTile {
 // Quantize a NumRows x NumCols tile into per-slot SfAtoms.
 template <bool Staged, std::size_t NumRows, std::size_t NumCols,
           std::size_t QuantBlock, std::size_t SwizzleBoxK,
-          std::size_t BlocksPerStage>
+          std::size_t BlocksPerStage, std::uint32_t ValuesPerLane = 4u>
 __device__ inline void quantize_mxfp8_groupwise_1x32(
     const DataType::ElementA* __restrict__ data, std::uint32_t k_base,
     DataType::ElementQA (*__restrict__ quantized_data)[QuantBlock *
@@ -236,14 +236,21 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
                   "one 128-K block is four 32-K sub-blocks");
     constexpr std::uint32_t kChunksPerBlock = QuantBlock / 16u;
     constexpr std::uint32_t kSubBlocks = QuantBlock / 32u;
+    static_assert(ValuesPerLane == 4u || ValuesPerLane == 8u);
+    constexpr std::uint32_t kBlocksPerWarp = ValuesPerLane * 32u / QuantBlock;
+    constexpr std::uint32_t kGroupLanes = 32u / ValuesPerLane;
+    static_assert(BlocksPerStage % kBlocksPerWarp == 0u);
+    struct alignas(ValuesPerLane) Packed {
+        std::uint32_t words[ValuesPerLane / 4u];
+    };
     const std::uint32_t lane = WarpRole::get_lane_idx();
-    const std::uint32_t col = lane * 4u;
-    const std::uint32_t sub = lane / 8u;
-    const bool leader = (lane % 8u) == 0u;
+    const std::uint32_t col = lane * ValuesPerLane;
+    const std::uint32_t sub = lane / kGroupLanes;
+    const bool leader = (lane % kGroupLanes) == 0u;
 
 #pragma unroll 1
-    for (std::uint32_t i = warp_idx; i < NumRows * NumQuantBlocks;
-         i += num_quant_warps) {
+    for (std::uint32_t i = warp_idx * kBlocksPerWarp;
+         i < NumRows * NumQuantBlocks; i += num_quant_warps * kBlocksPerWarp) {
         const std::uint32_t row = i / NumQuantBlocks;
         const std::uint32_t global_row = tile.row_start + row;
         const std::uint32_t blk = i % NumQuantBlocks;
@@ -253,15 +260,15 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
         const std::uint32_t k = (tile.block_base + blk) * QuantBlock + col;
         const std::uint32_t src_row =
             global_row < tile.actual_num_rows ? row : 0u;
-        const DataType::ElementA* bf16_4;
+        const DataType::ElementA* values;
         if constexpr (Staged) {
             const std::uint32_t rel = k - k_base;
             const std::uint32_t chunk = (rel % SwizzleBoxK) / 8u;
-            bf16_4 = data + (rel / SwizzleBoxK) * (NumRows * SwizzleBoxK) +
+            values = data + (rel / SwizzleBoxK) * (NumRows * SwizzleBoxK) +
                      src_row * SwizzleBoxK + (chunk ^ (src_row % 8u)) * 8u +
                      rel % 8u;
         } else {
-            bf16_4 = data +
+            values = data +
                      (global_row < tile.actual_num_rows ? global_row : 0u) *
                          NumCols +
                      k;
@@ -269,6 +276,8 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
 
         const std::uint32_t kc = chunk_at + col / 16u;
         const std::uint32_t ki = col % 16u;
+        auto* dst =
+            reinterpret_cast<Packed*>(&quantized_data[slot][kc][row][ki]);
         // Each slot stages BlocksPerStage quantization blocks.
         constexpr std::uint32_t kSfAtomBytes =
             128u * (QuantBlock * BlocksPerStage / 32u);
@@ -277,33 +286,42 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
             sf_atom_offset(row, (blk % BlocksPerStage) * kSubBlocks + sub);
         if (global_row >= tile.actual_num_rows) {
             // Zero padded data and store neutral scale exponents.
-            *reinterpret_cast<std::uint32_t*>(
-                &quantized_data[slot][kc][row][ki]) = 0u;
+            *dst = {};
             if (leader) *scale = 127u;
             continue;
         }
 
-        const float4 v = load_quantize_pair(bf16_4);
-        float local_max =
-            fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        local_max =
-            fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1, 8));
-        local_max =
-            fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 2, 8));
-        local_max =
-            fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 4, 8));
+        float4 fragments[ValuesPerLane / 4u];
+        float local_max = 0.0f;
+#pragma unroll
+        for (int idx = 0; idx < ValuesPerLane / 4u; ++idx) {
+            const float4 frag = load_quantize_pair(values + 4 * idx);
+            fragments[idx] = frag;
+            const float max_pair = fmaxf(fmaxf(fabsf(frag.x), fabsf(frag.y)),
+                                         fmaxf(fabsf(frag.z), fabsf(frag.w)));
+            local_max = fmaxf(local_max, max_pair);
+        }
+#pragma unroll
+        for (int offset = 1; offset < kGroupLanes; offset *= 2) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max,
+                                                         offset, kGroupLanes));
+        }
         std::uint32_t biased;
         const float inv_scale = mxfp8_ue8m0_scale(local_max, biased);
 
-        const float4 q = make_float4(v.x * inv_scale, v.y * inv_scale,
-                                     v.z * inv_scale, v.w * inv_scale);
-        const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
-            make_float2(q.x, q.y), __NV_SATFINITE, __NV_E4M3);
-        const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
-            make_float2(q.z, q.w), __NV_SATFINITE, __NV_E4M3);
-        *reinterpret_cast<std::uint32_t*>(&quantized_data[slot][kc][row][ki]) =
-            static_cast<std::uint32_t>(lo) |
-            (static_cast<std::uint32_t>(hi) << 16);
+        Packed packed;
+#pragma unroll
+        for (int idx = 0; idx < ValuesPerLane / 4u; ++idx) {
+            const auto& frag = fragments[idx];
+            const auto lo = __nv_cvt_float2_to_fp8x2(
+                make_float2(frag.x * inv_scale, frag.y * inv_scale),
+                __NV_SATFINITE, __NV_E4M3);
+            const auto hi = __nv_cvt_float2_to_fp8x2(
+                make_float2(frag.z * inv_scale, frag.w * inv_scale),
+                __NV_SATFINITE, __NV_E4M3);
+            packed.words[idx] = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+        }
+        *dst = packed;
         if (leader) {
             *scale = static_cast<std::uint8_t>(biased);
         }

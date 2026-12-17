@@ -21,9 +21,25 @@
 
 namespace halops::moe {
 namespace tail {
-template <int ROWS, int L, int PAD>
-constexpr int stage_smem_bytes() {
-    return ROWS * (L + PAD);
+template <class TC>
+__device__ __forceinline__ void load_x(const uint16_t* xs, int sb, bool has_x,
+                                       uint32_t (&xb)[8]) {
+    uint4 xlo{};
+    uint4 xhi{};
+    if (has_x) {
+        const auto* src = xs + sb * TC::kKSuperBlockSize;
+        xlo = *reinterpret_cast<const uint4*>(src);
+        if constexpr (TC::kKSuperBlockSize == 64)
+            xhi = *reinterpret_cast<const uint4*>(src + 8);
+    }
+    xb[0] = xlo.x;
+    xb[1] = xlo.y;
+    xb[2] = xlo.z;
+    xb[3] = xlo.w;
+    xb[4] = xhi.x;
+    xb[5] = xhi.y;
+    xb[6] = xhi.z;
+    xb[7] = xhi.w;
 }
 
 template <class TC, int L>
@@ -74,26 +90,6 @@ struct Fp8Block128 {
         return f;
     }
 
-    __device__ static void load_x(const uint16_t* xs, int sb, bool has_x,
-                                  uint32_t (&xb)[8]) {
-        uint4 xlo = make_uint4(0u, 0u, 0u, 0u);
-        uint4 xhi = make_uint4(0u, 0u, 0u, 0u);
-        if (has_x) {
-            xlo =
-                *reinterpret_cast<const uint4*>(xs + sb * TC::kKSuperBlockSize);
-            xhi = *reinterpret_cast<const uint4*>(
-                xs + sb * TC::kKSuperBlockSize + 8);
-        }
-        xb[0] = xlo.x;
-        xb[1] = xlo.y;
-        xb[2] = xlo.z;
-        xb[3] = xlo.w;
-        xb[4] = xhi.x;
-        xb[5] = xhi.y;
-        xb[6] = xhi.z;
-        xb[7] = xhi.w;
-    }
-
     __device__ static void step(State& s, float4& total, int sb, const Frag& A,
                                 const Frag& B, const uint32_t (&xb)[8]) {
         const uint32_t aw[4] = {A.x, A.y, A.z, A.w};
@@ -127,12 +123,15 @@ struct Fp8Block128 {
 template <class TC, int L>
 struct Mxfp8 {
     using Scale = uint8_t;
-    using Frag = uint4;
-    static constexpr int kTigStride = 16;
+    static constexpr int kTigStride = TC::kKSuperBlockSize / 4;
+    static constexpr int kGroupsPerStep = TC::kKSuperBlockSize / 32;
+    struct alignas(kTigStride) Frag {
+        uint32_t words[kTigStride / 4];
+    };
     static constexpr int KR = L / TC::kKSplitCount;
     static constexpr int kNG = KR / 32;
-    static_assert(TC::kTpg == 2 || TC::kTpg == 4,
-                  "both group parities must fit the 8 mma columns");
+    static_assert(TC::kTpg * kGroupsPerStep <= 8,
+                  "token and scale groups must fit the 8 mma columns");
     static_assert(KR % TC::kKSuperBlockSize == 0 &&
                       (KR / TC::kKSuperBlockSize) % TC::kSuperBlocksPerKChunk ==
                           0,
@@ -155,57 +154,37 @@ struct Mxfp8 {
 
     __device__ static int x_row(uint32_t grp, uint32_t tig) {
         constexpr uint32_t TPG = TC::kTpg;
+        if constexpr (kGroupsPerStep == 1) return int(grp);
         return grp < 2u * TPG && grp / TPG == tig / 2u ? int(grp % TPG) : -1;
     }
 
     template <bool STAGED>
     __device__ static Frag load_w(const uint8_t* p, int sb) {
-        Frag f;
-        if constexpr (STAGED) {
-            f = *reinterpret_cast<const uint4*>(p + sb * TC::kKSuperBlockSize);
+        const auto* src = p + sb * TC::kKSuperBlockSize;
+        if constexpr (STAGED || sizeof(Frag) == 8) {
+            return *reinterpret_cast<const Frag*>(src);
         } else {
-            ld_global_16B(f, p + sb * TC::kKSuperBlockSize, 0);
+            Frag frag;
+            ld_global_16B(frag, src, 0);
+            return frag;
         }
-        return f;
-    }
-
-    __device__ static void load_x(const uint16_t* xs, int sb, bool has_x,
-                                  uint32_t (&xb)[8]) {
-        uint4 xlo = make_uint4(0u, 0u, 0u, 0u);
-        uint4 xhi = make_uint4(0u, 0u, 0u, 0u);
-        if (has_x) {
-            xlo =
-                *reinterpret_cast<const uint4*>(xs + sb * TC::kKSuperBlockSize);
-            xhi = *reinterpret_cast<const uint4*>(
-                xs + sb * TC::kKSuperBlockSize + 8);
-        }
-        xb[0] = xlo.x;
-        xb[1] = xlo.y;
-        xb[2] = xlo.z;
-        xb[3] = xlo.w;
-        xb[4] = xhi.x;
-        xb[5] = xhi.y;
-        xb[6] = xhi.z;
-        xb[7] = xhi.w;
     }
 
     __device__ static float scale_of(const uint8_t* sf, int sb) {
-        return __uint_as_float(uint32_t(sf[2 * sb]) << 23);
+        return __uint_as_float(uint32_t(sf[kGroupsPerStep * sb]) << 23);
     }
 
     __device__ static void step(State& s, float4& total, int sb, const Frag& A,
                                 const Frag& B, const uint32_t (&xb)[8]) {
-        const uint32_t aw[4] = {A.x, A.y, A.z, A.w};
-        const uint32_t bw[4] = {B.x, B.y, B.z, B.w};
         float4 g = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
-        for (int mm = 0; mm < 4; ++mm) {
+        for (int mm = 0; mm < kTigStride / 4; ++mm) {
             uint32_t a0;
             uint32_t a1;
             uint32_t a2;
             uint32_t a3;
-            e4m3x4_to_f16x2x2(aw[mm], a0, a2);
-            e4m3x4_to_f16x2x2(bw[mm], a1, a3);
+            e4m3x4_to_f16x2x2(A.words[mm], a0, a2);
+            e4m3x4_to_f16x2x2(B.words[mm], a1, a3);
             mma_f16_m16n8k16(g, a0, a1, a2, a3, xb[2 * mm], xb[2 * mm + 1]);
         }
         const float sA = scale_of(s.sfa, sb);
@@ -217,12 +196,63 @@ struct Mxfp8 {
     }
 
     __device__ static void finish(float4& total) {
-        constexpr int kOther = TC::kTpg / 2;
-        total.x += __shfl_xor_sync(0xffffffffu, total.x, kOther);
-        total.y += __shfl_xor_sync(0xffffffffu, total.y, kOther);
-        total.z += __shfl_xor_sync(0xffffffffu, total.z, kOther);
-        total.w += __shfl_xor_sync(0xffffffffu, total.w, kOther);
+        if constexpr (kGroupsPerStep == 2) {
+            constexpr int kOther = TC::kTpg / 2;
+            total.x += __shfl_xor_sync(0xffffffffu, total.x, kOther);
+            total.y += __shfl_xor_sync(0xffffffffu, total.y, kOther);
+            total.z += __shfl_xor_sync(0xffffffffu, total.z, kOther);
+            total.w += __shfl_xor_sync(0xffffffffu, total.w, kOther);
+        }
     }
+};
+
+template <class TC, int L>
+struct Bf16 {
+    using Scale = void;
+    struct Frag {
+        uint4 lo;
+        uint4 hi;
+    };
+    static constexpr int kTigStride = 16;
+
+    struct State {};
+
+    __device__ static State init(const void*, int, int, uint32_t, int) {
+        return {};
+    }
+
+    __device__ static int x_row(uint32_t grp, uint32_t /*tig*/) {
+        return grp < uint32_t(TC::kTpg) ? int(grp) : -1;
+    }
+
+    template <bool STAGED>
+    __device__ static Frag load_w(const uint8_t* ptr, int sb) {
+        const uint8_t* src =
+            ptr + sb * TC::kKSuperBlockSize * TC::kElementBytes;
+        if constexpr (STAGED) {
+            return *reinterpret_cast<const Frag*>(src);
+        } else {
+            Frag frag;
+            ld_global_16B(frag.lo, src, 0);
+            ld_global_16B(frag.hi, src, 1);
+            return frag;
+        }
+    }
+
+    __device__ static void step(State&, float4& total, int, const Frag& A,
+                                const Frag& B, const uint32_t (&xb)[8]) {
+        const uint32_t aw[8] = {A.lo.x, A.lo.y, A.lo.z, A.lo.w,
+                                A.hi.x, A.hi.y, A.hi.z, A.hi.w};
+        const uint32_t bw[8] = {B.lo.x, B.lo.y, B.lo.z, B.lo.w,
+                                B.hi.x, B.hi.y, B.hi.z, B.hi.w};
+#pragma unroll
+        for (int mm = 0; mm < 4; ++mm) {
+            mma_bf16_m16n8k16(total, aw[2 * mm], bw[2 * mm], aw[2 * mm + 1],
+                              bw[2 * mm + 1], xb[2 * mm], xb[2 * mm + 1]);
+        }
+    }
+
+    __device__ static void finish(float4& /*total*/) {}
 };
 
 template <template <class, int> class Recipe, class TC, int PaddedL,
@@ -237,7 +267,6 @@ __device__ __forceinline__ void run_mma_gemv(
     constexpr int kNC = kNSB / TC::kSuperBlocksPerKChunk;
     constexpr bool kMask = !STAGED && LTRUE < PaddedL;
     constexpr bool kExactMmaWork = TC::kTotalMmaWorkItems % TC::kWarps == 0;
-    static_assert(TC::kTpg >= 1 && TC::kTpg <= 8, "mma N <= 8");
 
     const uint32_t grp = lane >> 2;
     const uint32_t tig = lane & 3;
@@ -253,11 +282,12 @@ __device__ __forceinline__ void run_mma_gemv(
         const int ks = item / TC::kHiddenMmaTiles;
         const int row = tile * 16 + int(grp);
         const int row_stride = STAGED ? w_stride : LD;
-        const uint8_t* wa = (STAGED ? s_w : w) + int64_t(row) * row_stride +
-                            ks * KR + tig * Recipe<TC, PaddedL>::kTigStride;
-        const uint8_t* wb = wa + int64_t(8) * row_stride;
-        const uint16_t* xs = s_x + (has_x ? x_row : 0) * x_stride + ks * KR +
-                             tig * Recipe<TC, PaddedL>::kTigStride;
+        const int col0 = ks * KR + int(tig) * Recipe<TC, PaddedL>::kTigStride;
+        const uint8_t* wa =
+            (STAGED ? s_w : w) +
+            (int64_t(row) * row_stride + col0) * TC::kElementBytes;
+        const uint8_t* wb = wa + int64_t(8) * row_stride * TC::kElementBytes;
+        const uint16_t* xs = s_x + (has_x ? x_row : 0) * x_stride + col0;
         float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
         auto load_chunk = [&](int c,
                               typename Recipe<TC, PaddedL>::Frag(
@@ -267,12 +297,10 @@ __device__ __forceinline__ void run_mma_gemv(
 #pragma unroll
             for (int k = 0; k < TC::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * TC::kSuperBlocksPerKChunk + k;
-                const int col = ks * KR +
-                                int(tig) * Recipe<TC, PaddedL>::kTigStride +
-                                sb * TC::kKSuperBlockSize;
+                const int col = col0 + sb * TC::kKSuperBlockSize;
                 if (kMask && col >= LTRUE) {
-                    da[k] = make_uint4(0u, 0u, 0u, 0u);
-                    db[k] = make_uint4(0u, 0u, 0u, 0u);
+                    da[k] = {};
+                    db[k] = {};
                 } else {
                     da[k] =
                         Recipe<TC, PaddedL>::template load_w<STAGED>(wa, sb);
@@ -295,7 +323,7 @@ __device__ __forceinline__ void run_mma_gemv(
             for (int k = 0; k < TC::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * TC::kSuperBlocksPerKChunk + k;
                 uint32_t xb[8];
-                Recipe<TC, PaddedL>::load_x(xs, sb, has_x, xb);
+                load_x<TC>(xs, sb, has_x, xb);
                 Recipe<TC, PaddedL>::step(state, total, sb, ca[k], cb[k], xb);
             }
             if (c + 1 < kNC) {
@@ -347,8 +375,9 @@ struct TailGroup {
     static_assert(kElementsPerVector * sizeof(__nv_bfloat16) == sizeof(Vec16),
                   "kElementsPerVector bf16 fill exactly one 16B vector");
     static_assert(MAXM % TC::kTpg == 0, "group tiling");
-    static_assert(TC::kTpg <= TC::kGroupSize && TC::kTpg <= 8,
-                  "round A needs one CTA per token; mma N = 8");
+    static_assert(TC::kTpg <= TC::kGroupSize &&
+                      (TC::kTpg <= 8 || (TC::kNoQuant && TC::kTpg == 16)),
+                  "round A needs one CTA per token; only BF16 tiles N = 16");
     static_assert(TC::kStage == 0 ||
                       (TC::kStage == 1 && TC::kSmemWStageBytes <=
                                               uint32_t(TC::kMaxStageSmemBytes)),
@@ -411,18 +440,25 @@ struct TailGroup {
     }
 
     __device__ static __forceinline__ bool gathers_sf(const Ctx& c) {
-        return kStageSf && (!TC::kSfBulk ||
-                            c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom);
+        if constexpr (!kStageSf) {
+            return false;
+        } else {
+            return !TC::kSfBulk ||
+                   c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom;
+        }
     }
 
     __device__ static __forceinline__ void arm_block(const Ctx& c, int tile,
                                                      int buf) {
         const bool gather_sf = tile == 0 && gathers_sf(c);
-        mbar_expect_tx(
-            c.s_wbar + buf,
-            (TC::kStage != 0 ? uint32_t(TC::kHiddenTileRows) * TC::kTailFc2Ld
-                             : 0u) +
-                (kStageSf && tile == 0 && !gather_sf ? TC::kSmemSfBytes : 0u));
+        std::uint32_t bytes = 0;
+        if constexpr (TC::kStage != 0) {
+            bytes += TC::kHiddenTileRows * TC::kWRowBytes;
+        }
+        if constexpr (kStageSf) {
+            if (tile == 0 && !gather_sf) bytes += TC::kSmemSfBytes;
+        }
+        mbar_expect_tx(c.s_wbar + buf, bytes);
     }
 
     __device__ static __forceinline__ void load_block(const Ctx& c, int tile,
@@ -430,51 +466,51 @@ struct TailGroup {
         uint64_t* const bar = c.s_wbar + buf;
         const bool with_sf = kStageSf && tile == 0;
         if constexpr (TC::kStage != 0) {
-            constexpr int kLd = TC::kTailFc2Ld;
             const int r = int(c.tid & 31u) * int(TC::kWarps) + int(c.tid >> 5);
             if (r < TC::kHiddenTileRows)
                 bulk_g2s(
                     c.s_wstage + buf * TC::kStageBufBytes +
-                        r * (TC::kStageLd + TC::kWStagePad),
+                        r * TC::kWStrideBytes,
                     reinterpret_cast<const uint8_t*>(c.p.tail_fc2_w8) +
                         (row0(c) + int64_t(tile) * TC::kHiddenTileRows + r) *
-                            kLd,
-                    kLd, bar);
+                            TC::kWRowBytes,
+                    TC::kWRowBytes, bar);
         }
-        if (!with_sf) return;
-        if (gathers_sf(c)) {
-            constexpr int kGroups = TC::kScaleCols;
-            constexpr int kAtomBytes = (TC::kSfAtomGroups / 4) * 512;
-            const auto* sf =
-                reinterpret_cast<const uint8_t*>(c.p.tail_fc2_scale);
-            const bool atom =
-                c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom;
+        if constexpr (!TC::kNoQuant) {
+            if (!with_sf) return;
+            if (gathers_sf(c)) {
+                constexpr int kGroups = TC::kScaleCols;
+                constexpr int kAtomBytes = (TC::kSfAtomGroups / 4) * 512;
+                const auto* sf =
+                    reinterpret_cast<const uint8_t*>(c.p.tail_fc2_scale);
+                const bool atom =
+                    c.p.layouts.tail_fc2_scale == ScaleLayout::kSfAtom;
 #pragma unroll 1
-            for (int i = int(c.tid); i < TC::kHiddenRows * kSfStride;
-                 i += int(TC::kThreads)) {
-                const int r = i / kSfStride;
-                const int64_t row = row0(c) + r;
-                const int g = i % kSfStride;
-                std::uint8_t s = 0;
-                if (g < kGroups) {
-                    s = atom ? sf[(row / 128) * kAtomBytes +
-                                  sf_atom_offset(uint32_t(row % 128),
-                                                 uint32_t(g))]
-                             : sf[row * kGroups + g];
+                for (int i = int(c.tid); i < TC::kHiddenRows * kSfStride;
+                     i += int(TC::kThreads)) {
+                    const int r = i / kSfStride;
+                    const int64_t row = row0(c) + r;
+                    const int g = i % kSfStride;
+                    std::uint8_t s = 0;
+                    if (g < kGroups) {
+                        s = atom ? sf[(row / 128) * kAtomBytes +
+                                      sf_atom_offset(uint32_t(row % 128),
+                                                     uint32_t(g))]
+                                 : sf[row * kGroups + g];
+                    }
+                    c.s_sf[i] = s;
                 }
-                c.s_sf[i] = s;
+            } else if (c.tid == 0u) {
+                bulk_g2s(c.s_sf, c.p.tail_fc2_scale + row0(c) * (L / 32),
+                         TC::kSmemSfBytes, bar);
             }
-        } else if (c.tid == 0u) {
-            bulk_g2s(c.s_sf, c.p.tail_fc2_scale + row0(c) * (L / 32),
-                     TC::kSmemSfBytes, bar);
         }
     }
 
     __device__ static __forceinline__ void zero_stage_padding(const Ctx& c) {
         if constexpr (TC::kStage != 0 && TC::kStageLd > TC::kTailFc2Ld) {
-            constexpr int kPadVec =
-                (TC::kStageLd - TC::kTailFc2Ld) / kVectorBytes;
-            constexpr int kRowStride = TC::kStageLd + TC::kWStagePad;
+            constexpr int kPadVec = (TC::kStageLd - TC::kTailFc2Ld) *
+                                    TC::kElementBytes / kVectorBytes;
             for (int i = int(c.tid);
                  i < TC::kStageBufs * TC::kHiddenTileRows * kPadVec;
                  i += int(TC::kThreads)) {
@@ -483,8 +519,8 @@ struct TailGroup {
                 const int buf = row / TC::kHiddenTileRows;
                 const int r = row % TC::kHiddenTileRows;
                 *reinterpret_cast<uint4*>(
-                    c.s_wstage + buf * TC::kStageBufBytes + r * kRowStride +
-                    TC::kTailFc2Ld + j * kVectorBytes) =
+                    c.s_wstage + buf * TC::kStageBufBytes +
+                    r * TC::kWStrideBytes + TC::kWRowBytes + j * kVectorBytes) =
                     make_uint4(0u, 0u, 0u, 0u);
             }
         }
@@ -519,7 +555,9 @@ struct TailGroup {
         }
     }
 
-    __device__ static __forceinline__ void round_a_produce(const Ctx& c) {
+    template <class LoadLatent>
+    __device__ static __forceinline__ void round_a_produce(
+        const Ctx& c, LoadLatent load_latent) {
         const P& p = c.p;
         const uint32_t tid = c.tid;
         uint4 xrow[kLIters];
@@ -533,8 +571,7 @@ struct TailGroup {
             for (int i = 0; i < kLIters; ++i) {
                 const int v = int(tid) + i * int(TC::kThreads);
                 if (v >= kLV) continue;
-                lat[i] = poll_reduce<WORLD, L, H, MAXM>(
-                    p, /*round=*/0, c.launchParity, t, L, v);
+                lat[i] = load_latent(t, v);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const auto f = cast<float2>(lat[i][j]);
@@ -564,30 +601,64 @@ struct TailGroup {
                     normed[j] = cast<__nv_bfloat162>(
                         float2{x.x * inv * g.x, x.y * inv * g.y});
                 }
-                uint4 h;
-                uint32_t* hw = reinterpret_cast<uint32_t*>(&h);
+                if constexpr (TC::kNoQuant) {
+                    xrow[i] = *reinterpret_cast<const uint4*>(&normed);
+                } else {
+                    uint4 half_row;
+                    uint32_t* half_words =
+                        reinterpret_cast<uint32_t*>(&half_row);
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const auto f = cast<float2>(normed[j]);
-                    const __half2 h2 = __floats2half2_rn(f.x, f.y);
-                    hw[j] = *reinterpret_cast<const uint32_t*>(&h2);
+                    for (int j = 0; j < 4; ++j) {
+                        const auto f = cast<float2>(normed[j]);
+                        const __half2 h2 = __floats2half2_rn(f.x, f.y);
+                        half_words[j] = *reinterpret_cast<const uint32_t*>(&h2);
+                    }
+                    xrow[i] = half_row;
                 }
-                xrow[i] = h;
             }
         }
 #pragma unroll
         for (int i = 0; i < kLIters; ++i) {
             const int v = int(tid) + i * int(TC::kThreads);
             if (v >= kLV) continue;
-            *reinterpret_cast<uint4*>(
-                reinterpret_cast<uint8_t*>(&c.s_x[c.grank * TC::kXStride]) +
-                v * kVectorBytes) = xrow[i];
+            if constexpr (WORLD > 1) {
+                *reinterpret_cast<uint4*>(c.s_x + c.grank * TC::kXStride +
+                                          v * kElementsPerVector) = xrow[i];
+            }
             Vec16 pv = *reinterpret_cast<const Vec16*>(&xrow[i]);
             sanitize(pv);
             if (t < c.m)
                 st_global_16B(
                     pv, c.xbuf + (int64_t(c.launchParity) * MAXM + t) * (L * 2),
                     v);
+        }
+    }
+
+    __device__ static __forceinline__ void round_a_gather_group(const Ctx& c) {
+        static_assert(kLV == TC::kThreads);
+        const auto* xbuf =
+            c.xbuf + (int64_t(c.launchParity) * MAXM + c.t0) * (L * 2);
+        uint4 rows[TC::kTpg]{};
+        bool ready;
+        do {
+#pragma unroll
+            for (int row = 0; row < TC::kTpg; ++row) {
+                if (c.t0 + row < c.m)
+                    ld_relaxed_16B(rows[row], xbuf + row * (L * 2), c.tid);
+            }
+            ready = true;
+#pragma unroll
+            for (int row = 0; row < TC::kTpg; ++row) {
+                const auto& value = rows[row];
+                ready &=
+                    (c.t0 + row >= c.m) | ((value.x != 0) & (value.y != 0) &
+                                           (value.z != 0) & (value.w != 0));
+            }
+        } while (!ready);
+#pragma unroll
+        for (int row = 0; row < TC::kTpg; ++row) {
+            *reinterpret_cast<uint4*>(c.s_x + row * TC::kXStride +
+                                      c.tid * kElementsPerVector) = rows[row];
         }
     }
 
@@ -649,16 +720,24 @@ struct TailGroup {
                                                             int tile, int buf) {
         const P& p = c.p;
         constexpr int kLd = TC::kTailFc2Ld;
-        constexpr int kWStride = TC::kStageLd + TC::kWStagePad;
+        constexpr int kWStride = TC::kWStride;
         const uint8_t* w_global =
             reinterpret_cast<const uint8_t*>(p.tail_fc2_w8) +
-            (row0(c) + int64_t(tile) * TC::kHiddenTileRows) * kLd;
+            (row0(c) + int64_t(tile) * TC::kHiddenTileRows) * TC::kWRowBytes;
         const uint8_t* s_w = c.s_wstage + buf * TC::kStageBufBytes;
         const int grow = int(row0(c)) + tile * TC::kHiddenTileRows;
         float* const part = c.s_part + tile * TC::kHiddenTileRows;
         const uint32_t warp = c.tid >> 5;
         const uint32_t lane = c.tid & 31;
-        if constexpr (TC::kMxfp8) {
+        if constexpr (TC::kNoQuant) {
+#pragma unroll
+            for (int token = 0; token < TC::kTpg; token += 8) {
+                run_mma_gemv<Bf16, TC, TC::Lg, TC::kStage != 0, kLd, L>(
+                    w_global, nullptr, s_x + token * TC::kXStride, s_w,
+                    part + token * TC::kHiddenRows, TC::kXStride, kWStride,
+                    warp, lane, grow);
+            }
+        } else if constexpr (TC::kMxfp8) {
             const uint8_t* sf = c.s_sf + tile * TC::kHiddenTileRows * kSfStride;
             if constexpr (TC::kStage != 0) {
                 run_mma_gemv<Mxfp8, TC, TC::Lg, true, TC::Lg, L>(
@@ -739,8 +818,10 @@ struct TailGroup {
                                       j * kElementsPerVector + 2 * e + 1]});
                 }
             }
-            v = push_reduce<WORLD, L, H, MAXM>(p, v, /*round=*/1,
-                                               c.launchParity, t, H, hv);
+            if constexpr (WORLD > 1) {
+                v = push_reduce<WORLD, L, H, MAXM>(p, v, /*round=*/1,
+                                                   c.launchParity, t, H, hv);
+            }
             st_global_16B(v, p.tail_out + int64_t(t) * H, hv);
         }
     }
@@ -759,10 +840,12 @@ struct TailGroup {
         }
     }
 
+    template <class LoadLatent>
     __device__ static __forceinline__ void run(const P& p, uint32_t cta,
                                                uint32_t tid, uint8_t* scratch,
                                                Sync sync,
-                                               uint32_t launch_parity) {
+                                               uint32_t launch_parity,
+                                               LoadLatent load_latent) {
         const Ctx c = make_ctx(p, cta, tid, scratch, sync, launch_parity);
         const bool active = c.t0 < c.m;
         if (active) stage_weights(c);
@@ -770,23 +853,18 @@ struct TailGroup {
         if (!active) return;
 
         zero_x_padding(c);
-        if (c.grank < TC::kTpg) round_a_produce(c);
-        round_a_gather(c);
+        if (c.grank < TC::kTpg) round_a_produce(c, load_latent);
+        if constexpr (WORLD == 1) {
+            round_a_gather_group(c);
+        } else {
+            round_a_gather(c);
+        }
         sync();
         const Vec16 vpre = prefetch_round_c(c);
         round_b(c);
         round_c(c, vpre);
     }
 };
-
-template <int WORLD, int L, int H, int MAXM, class TC, class P, class Sync>
-__device__ __forceinline__ void eb5_tail_group_body(const P& p, uint32_t cta,
-                                                    uint32_t tid,
-                                                    uint8_t* scratch, Sync sync,
-                                                    uint32_t launch_parity) {
-    TailGroup<WORLD, L, H, MAXM, TC, P, Sync>::run(p, cta, tid, scratch, sync,
-                                                   launch_parity);
-}
 
 }  // namespace tail
 }  // namespace halops::moe

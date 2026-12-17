@@ -223,13 +223,18 @@ def moe_scenario_str(
     tp_size: int,
     quant_mode: str,
     active_experts: int | None = None,
+    latent_dtype: str | None = None,
 ) -> str:
     """Format a latent MoE scenario descriptor for logs and reports."""
     active = f" | active_E={active_experts}" if active_experts is not None else ""
+    latent_dtype_part = (
+        f" | latent_dtype={latent_dtype}" if latent_dtype in ("fp8", "bf16") else ""
+    )
     return (
         f"scenario: {scenario} | tokens={tokens} | top_k={top_k}"
         f" | E={num_experts}{active} | H={hidden_size} | N={intermediate_size}"
         f" | L={latent_size} | tp_size={tp_size} | mode={quant_mode}"
+        f"{latent_dtype_part}"
     )
 
 
@@ -259,6 +264,7 @@ def scenario_header_str(
             row.tp_size,
             row.quant_mode,
             row.active_experts,
+            row.dtype if row.dtype in ("fp8", "bf16") else None,
         )
     else:
         s = attention_scenario_str(

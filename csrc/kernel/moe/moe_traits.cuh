@@ -86,7 +86,9 @@ struct LatentDownGemmTraits {
     static constexpr std::uint32_t kTileShapeN = Dims::kNumTokens;
     static constexpr std::uint32_t kNumTilesN = kGemmN / kTileShapeN;
 
-    static constexpr bool kUseSplitK = Dims::KernelConfig::kLatentDownUseSplitK;
+    static constexpr bool kUseSplitK =
+        Dims::KernelConfig::kLatentDownUseSplitK &&
+        WeightQuant::kMethod != QuantMethod::kNone;
 
     static constexpr std::uint32_t kNumSplits =
         kUseSplitK ? kNumCtas / ((kGemmM / 128u) * kNumTilesN) : 1u;
@@ -113,17 +115,28 @@ struct LatentDownGemmTraits {
     using MmaCore = moe::UmmaCore<WeightQuant, InputQuant, float, TileShape>;
 
     static constexpr std::uint32_t kNumAccSlots =
-        MmaCore::kUseBlockscaled ? 1 : Dims::KernelConfig::kNumAccSlots;
+        (MmaCore::kUseBlockscaled ||
+         Dims::kQuantConfig.kLatentQuant == QuantMethod::kNone)
+            ? 1u
+            : Dims::KernelConfig::kNumAccSlots;
     static constexpr std::uint32_t kMaxWeightSlots =
-        (128u * 1024u) / (kTileShapeM * kTileShapeK);
+        WeightQuant::kMethod == QuantMethod::kNone
+            ? (216u * 1024u) / (MmaCore::kWeightTileBytes +
+                                kTileShapeN * kTileShapeK * sizeof(MmaElement))
+            : (128u * 1024u) / MmaCore::kWeightTileBytes;
     static constexpr std::uint32_t kNumWeightSlots =
         Dims::KernelConfig::kNumLatentDownWeightSlots < kMaxWeightSlots
             ? Dims::KernelConfig::kNumLatentDownWeightSlots
             : kMaxWeightSlots;
     static constexpr std::uint32_t kNumInputSlots = kNumWeightSlots;
     static constexpr std::uint32_t kWeightScaleSlots = kNumWeightSlots;
-    static constexpr auto kWeightScaleShape =
-        WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
+    static constexpr auto kWeightScaleShape = [] {
+        if constexpr (WeightQuant::kMethod == QuantMethod::kNone) {
+            return cute::make_shape(cute::_1{}, cute::_1{});
+        } else {
+            return WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
+        }
+    }();
 };
 
 // Router Linear (logits = input x weight, bf16 in, fp32 accumulate, bf16 out).
