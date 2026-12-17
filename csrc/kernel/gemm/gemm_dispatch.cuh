@@ -75,11 +75,39 @@ constexpr bool FitsShortK224(int m, int n, int k) {
            n <= 32768 && n % 256 == 0;
 }
 
+constexpr bool FitsStaggered224(int m, int n, int k) {
+    return k == 1024 && ((m == 1024 && n == 16384) ||
+                         (m == 2048 && n == 8192));
+}
+
+constexpr bool FitsEightWave224(int m, int n, int k) {
+    return m == 2048 && n == 16384 && k == 1024;
+}
+
+constexpr bool FitsLongK224(int m, int n, int k) {
+    return m == 1024 && n == 4096 && k == 16384;
+}
+
+constexpr bool FitsTmaEvictD(int m, int n, int k) {
+    return m == 16384 && n == 32768 && k == 1024;
+}
+
+constexpr bool FitsGroupedTmaEvictD(int m, int n, int k) {
+    return (m == 8192 || m == 16384) && n == 7168 && k == 4096;
+}
+
 constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
                              KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
     if (kind == MmaKind::BF16) {
         const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
-        return (!t.short_k_224 || FitsShortK224(s.m, s.n, s.k)) &&
+        return (!t.evict_d_first ||
+                (t.group_m == 16 ? FitsGroupedTmaEvictD(s.m, s.n, s.k)
+                                 : FitsTmaEvictD(s.m, s.n, s.k))) &&
+               (!t.long_k_224 || FitsLongK224(s.m, s.n, s.k)) &&
+               (!t.short_k_224 || FitsShortK224(s.m, s.n, s.k)) &&
+               (t.stagger_waves == 0 ||
+                (t.stagger_waves == 4 && FitsStaggered224(s.m, s.n, s.k)) ||
+                (t.stagger_waves == 8 && FitsEightWave224(s.m, s.n, s.k))) &&
                s.op == EpilogueOp::Identity && s.m % t.m_divisor() == 0 &&
                s.n % n_div == 0 && s.k % t.block_k == 0;
     }
@@ -627,6 +655,8 @@ enum DenseTile : int {
     kPair256x224 = Bf16TileId(kBF16_256x224_pair),
     kPair256x256Group16 = Bf16TileId(kBF16_256x256_pair_group16),
     kPair256x256TmaStore = Bf16TileId(kBF16_256x256_pair_tma_store),
+    kTmaEvictD = Bf16TileId(kBF16TmaEvictD),
+    kGroupedTmaEvictD = Bf16TileId(kBF16GroupedTmaEvictD),
     kPair256x224DualM = Bf16TileId(kBF16_256x224_pair_dual_m),
     kPair256x96 = Bf16TileId(kBF16_256x96_pair),
     kPair256x128 = Bf16TileId(kBF16_256x128_pair),
@@ -660,6 +690,9 @@ enum DenseTile : int {
     kGrid256x176 = Bf16TileId(kDirect256x176),
     kPair256x176 = Bf16TileId(kBF16_256x176_pair),
     kShortK224 = Bf16TileId(kBF16ShortK224),
+    kStaggered224 = Bf16TileId(kBF16Staggered224),
+    kEightWave224 = Bf16TileId(kBF16EightWave224),
+    kLongK224 = Bf16TileId(kDirectLongK224),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
     kM64x224 = Bf16TileId(kBF16_64x224),
@@ -1008,6 +1041,9 @@ constexpr bool UseBF16TmaStore(int m, int n, int k, int target) {
     return 20 * tiles > 19 * pairs * CeilDiv(tiles, pairs);
 }
 
+static_assert(UseGroup16(8192, 7168, 4096, 152));
+static_assert(UseGroup16(16384, 7168, 4096, 152));
+static_assert(UseBF16TmaStore(16384, 32768, 1024, 152));
 static_assert(!UseBF16TmaStore(9728, 11776, 1024, 152));
 static_assert(UseBF16TmaStore(11776, 9728, 1024, 152));
 
@@ -1112,6 +1148,8 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
         m * n < 40 * wide.block_m * wide.block_n) {
         return -1;
     }
+    // Four rows by 19 columns fill all 76 pairs in one wave.
+    if (FitsLongK224(m, n, k)) return kLongK224;
     const int pairs = target / 2;
     const int rows = m / wide.block_m;
     const bool direct = k <= 4096 && (m <= 512 || n == 128);
@@ -1130,6 +1168,7 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
     return count <= (k < 2048 ? 64 : pairs) ? kPair128x128P14 : -1;
 }
 
+static_assert(SelectSingleWavePair(1024, 4096, 16384, 152) == kLongK224);
 static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kGrid128x96);
 static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kGrid128x128);
 static_assert(SelectSingleWavePair(256, 4096, 3520, 152) == kGrid128x128);
@@ -1151,8 +1190,15 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
         // 192-column tiles, require every pair to have equal work.
         const int tiles = (m / 256) * CeilDiv(n, kBF16_256x224_pair.block_n);
         const int waves = CeilDiv(tiles, pairs);
+        // 592 tiles on 76 pairs. The last 16 pairs finish after seven waves.
+        if (waves == 8 && FitsEightWave224(m, n, k)) return kEightWave224;
         if (waves <= 4 && 100 * tiles >= 96 * waves * pairs) {
-            return FitsShortK224(m, n, k) ? kShortK224 : kPair256x224;
+            if (!FitsShortK224(m, n, k)) return kPair256x224;
+            // Four nearly full waves. Keep the shorter schedules unchanged.
+            if (waves == 4 && FitsStaggered224(m, n, k)) {
+                return kStaggered224;
+            }
+            return kShortK224;
         }
         if (m >= 1024 && n >= 16384) {
             const int count = (m / 256) * CeilDiv(n, kBF16_256x192_pair.block_n);
@@ -1202,7 +1248,9 @@ static_assert(SelectBalancedPair(4096, 1600, 4096, 152) == -1);
 static_assert(SelectBalancedPair(4096, 1536, 4096, 148) == -1);
 static_assert(SelectBalancedPair(2048, 32768, 1024, 152) == kPair256x192);
 static_assert(SelectBalancedPair(2048, 32512, 1024, 152) == -1);
-static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kShortK224);
+static_assert(SelectBalancedPair(2048, 16384, 1024, 152) == kEightWave224);
+static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kStaggered224);
+static_assert(SelectBalancedPair(1024, 16384, 1024, 152) == kStaggered224);
 static_assert(SelectBalancedPair(2048, 8192, 1024, 148) == -1);
 static_assert(SelectBalancedPair(768, 16384, 1024, 152) == kPair256x224);
 
@@ -1223,13 +1271,16 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
             return single_wave;
         }
         const int balanced = SelectBalancedPair(m, n, k, target);
-        if (balanced == kShortK224) {
+        if (balanced == kShortK224 || balanced == kStaggered224 ||
+            balanced == kEightWave224) {
             // Preserve the diagnostic N-fast override on the original tile.
             static const bool m_fast = [] {
                 const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");
                 return e == nullptr || e[0] != '0';
             }();
-            if (!m_fast) return kPair256x224;
+            if (!m_fast) {
+                return balanced == kEightWave224 ? kPair256x256 : kPair256x224;
+            }
         }
         if (balanced >= 0) {
             return balanced;
@@ -1252,11 +1303,13 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
             return kPair256x192;
         }
         if (cfg == kPair256x256P7 && UseBF16TmaStore(m, n, k, target)) {
-            return kPair256x256TmaStore;
+            return FitsTmaEvictD(m, n, k) ? kTmaEvictD : kPair256x256TmaStore;
         }
-        return cfg == kPair256x256P7 && UseGroup16(m, n, k, target)
-                   ? kPair256x256Group16
-                   : cfg;
+        if (cfg == kPair256x256P7 && UseGroup16(m, n, k, target)) {
+            return FitsGroupedTmaEvictD(m, n, k) ? kGroupedTmaEvictD
+                                                 : kPair256x256Group16;
+        }
+        return cfg;
     }
     if (SkipSwapForThinM(m, n, k, sm_count)) {
         return SelectThinMTile(m, n, k, target);

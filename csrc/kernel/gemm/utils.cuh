@@ -68,8 +68,11 @@ struct GemmKernelConfig {
     static constexpr bool KDualM = false;
     static constexpr int KGroupM = 1;
     static constexpr bool KBF16TmaStore = false;
+    static constexpr bool KEvictDFirst = false;
     static constexpr bool KShortK224 = false;
+    static constexpr unsigned KStoreTransitions = 0;
     static constexpr bool KDirectGrid = false;
+    static constexpr bool KLongK224 = false;
     static constexpr bool KEvictBFirst = false;
     static constexpr bool HasAlpha = false;
     // Scale-factor vector size: 16 = NVFP4 (UE4M3), 32 = MXFP4 (UE8M0). Fixes

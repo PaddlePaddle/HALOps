@@ -708,6 +708,7 @@ struct CollectiveMainloop {
                               row);
             };
 
+        unsigned load_tile = 0;
         while (scheduler.is_valid()) {
             uint32_t m_idx = scheduler.m_idx();
             uint32_t n_idx = scheduler.n_idx();
@@ -745,6 +746,29 @@ struct CollectiveMainloop {
                                 &shared_storage.sf_full[prologue_stage_idx]),
                             prologue_stage_idx, k_tile_id, b_row0, expert_idx);
                     }
+                    // Neighboring pairs reuse B immediately in M-fast order.
+                    // Only the four-wave short-K schedule lowers B retention.
+                    auto issue_b = [&]() {
+                        auto load_b = [&]() {
+                            if constexpr (KernelTraits::KEvictBFirst) {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b,
+                                    cute::TMA::CacheHintSm100::EVICT_FIRST);
+                            } else {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b);
+                            }
+                        }();
+                        cute::copy(load_b,
+                                   b_tile(tma_gB, n_idx, k_tile_id, expert_idx),
+                                   tma_sB(cute::_, (cute::Int<0>{},
+                                                    prologue_stage_idx)));
+                    };
+                    constexpr bool load_b_first =
+                        KernelTraits::KStaggerStores || KernelTraits::KLongK224;
+                    if constexpr (load_b_first) {
+                        issue_b();
+                    }
                     bool a_issued = false;
                     if constexpr (KDualM) {
                         load_rows(&mainloop_params.a_run_desc, tma_barrier,
@@ -778,22 +802,8 @@ struct CollectiveMainloop {
                                   b_row0 + scheduler.cta_v() *
                                                (KernelTraits::KBlockN /
                                                 KernelTraits::KNumCTA));
-                    } else {
-                        // B sees less reuse than A across a wide output grid.
-                        auto load_b = [&]() {
-                            if constexpr (KernelTraits::KEvictBFirst) {
-                                return mainloop_params.tma_load_B.with(
-                                    *tma_barrier, mcast_mask_b,
-                                    cute::TMA::CacheHintSm100::EVICT_FIRST);
-                            } else {
-                                return mainloop_params.tma_load_B.with(
-                                    *tma_barrier, mcast_mask_b);
-                            }
-                        }();
-                        cute::copy(load_b,
-                                   b_tile(tma_gB, n_idx, k_tile_id, expert_idx),
-                                   tma_sB(cute::_, (cute::Int<0>{},
-                                                    prologue_stage_idx)));
+                    } else if constexpr (!load_b_first) {
+                        issue_b();
                     }
                     if constexpr (!KIsBF16) {
                         cute::copy(
@@ -816,8 +826,21 @@ struct CollectiveMainloop {
                                       k_tile_id, b_row0, expert_idx);
                     }
                 }
+                if constexpr (KernelTraits::KStaggerStores) {
+                    // Let group 0 store immediately. Signal the other groups
+                    // after submitting steps 8, 12 and 16 of the next tile.
+                    const unsigned group = blockIdx.y & 3;
+                    const unsigned mark = 3u + 4u * group;
+                    if (select_thr && group && load_tile > 0 &&
+                        load_tile <= KernelTraits::KStoreTransitions &&
+                        k_tile_id == cute::min(mark, k_hi - 1)) {
+                        cutlass::arch::ClusterBarrier::arrive(
+                            &shared_storage.store_ready[load_tile - 1]);
+                    }
+                }
                 ++mainloop_pipe_producer_state;
             }
+            if constexpr (KernelTraits::KStaggerStores) ++load_tile;
             scheduler.advance();
         }
         ab_pipeline.producer_tail(mainloop_pipe_producer_state);

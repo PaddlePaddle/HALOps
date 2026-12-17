@@ -223,6 +223,13 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     }
 
     if constexpr (KernelTraits::KShortK224) {
+        if constexpr (KernelTraits::KStaggerStores) {
+            if (threadIdx.x < KernelTraits::KStoreTransitions) {
+                cutlass::arch::ClusterBarrier::init(
+                    &shared_storage.store_ready[threadIdx.x], 1);
+                cutlass::arch::fence_barrier_init();
+            }
+        }
         cute::cluster_arrive();
         scheduler.init_short_k_224();
         cute::cluster_wait();
@@ -654,7 +661,12 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
         TORCH_CHECK(rows > 0 && cols > 0 &&
                         int64_t(rows) * cols <= num_clusters,
                     "BF16 direct grid requires one wave");
-        dimGrid = dim3(dimCluster.x, rows, cols);
+        if constexpr (KernelTraits::KLongK224) {
+            TORCH_CHECK(rows % 2 == 0, "Long-K 224 requires pairs of M rows");
+            dimGrid = dim3(dimCluster.x, cols * 2, rows / 2);
+        } else {
+            dimGrid = dim3(dimCluster.x, rows, cols);
+        }
     }
 
     LaunchGemmKernel<KernelTraits>(kernel_ptr, dimGrid, dimCluster, dimBlock,

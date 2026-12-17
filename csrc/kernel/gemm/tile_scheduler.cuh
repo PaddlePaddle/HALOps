@@ -451,8 +451,14 @@ struct TileScheduler {
             // One complete output tile per cluster. The two CTAs of a
             // pair share y and z, and x selects the local MMA participant.
             cta_v_ = blockIdx.x;
-            m_idx_ = blockIdx.y;
-            n_idx_ = blockIdx.z;
+            if constexpr (KernelTraits::KLongK224) {
+                // Each z plane covers two M rows across all N columns.
+                m_idx_ = (blockIdx.y % 2) + blockIdx.z * 2;
+                n_idx_ = blockIdx.y / 2;
+            } else {
+                m_idx_ = blockIdx.y;
+                n_idx_ = blockIdx.z;
+            }
             expert_idx_ = 0;
             k_begin_ = 0;
             k_end_ = k_tiles_;

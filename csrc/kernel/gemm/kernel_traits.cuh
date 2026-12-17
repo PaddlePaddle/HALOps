@@ -96,10 +96,20 @@ struct GemmKernelTraits {
     static constexpr bool KDualM = KernelConfig_::KDualM;
     static constexpr int KGroupM = KernelConfig_::KGroupM;
     static constexpr bool KBF16TmaStore = KernelConfig_::KBF16TmaStore;
+    static constexpr bool KEvictDFirst = KernelConfig_::KEvictDFirst;
+    static_assert(!KEvictDFirst || KBF16TmaStore);
     static constexpr bool KShortK224 = KernelConfig_::KShortK224;
+    static constexpr unsigned KStoreTransitions =
+        KernelConfig_::KStoreTransitions;
+    static constexpr bool KStaggerStores = KStoreTransitions != 0;
+    static_assert(!KStaggerStores || (KShortK224 && KBlockK == 64));
     static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
     static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;
-    static_assert(!KEvictBFirst || (KDirectGrid && IsPairUmma));
+    static_assert(!KEvictBFirst || ((KDirectGrid || KStaggerStores) && IsPairUmma));
+    static constexpr bool KLongK224 = KernelConfig_::KLongK224;
+    static_assert(!KLongK224 ||
+                  (KDirectGrid && KEvictBFirst && KBlockM == 256 &&
+                   KBlockN == 224 && KBlockK == 128 && KPrologueStages == 3));
     static_assert(!KDirectGrid ||
                   (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
                    !KDualM && KGroupM == 1 && !KBF16TmaStore &&
@@ -109,7 +119,8 @@ struct GemmKernelTraits {
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
     static_assert(!KBF16TmaStore ||
                   (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
-                   !KDualM && KGroupM == 1 && IsPairUmma && KClusterM == 2 &&
+                   !KDualM && (KGroupM == 1 || KGroupM == 16) &&
+                   IsPairUmma && KClusterM == 2 &&
                    KClusterN == 1 && KBlockM == 256 && KBlockN == 256 &&
                    !KernelConfig_::KForceEpiNPredicate &&
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
@@ -662,6 +673,10 @@ struct GemmKernelTraits {
             IsSfbRowShift ? KPrologueStages : 1;
         alignas(8) typename cutlass::arch::ClusterTransactionBarrier::ValueType
             sf_full[KSfFullStages];
+
+        // One local barrier for each transition in a four-wave grid.
+        alignas(8) typename cutlass::arch::ClusterBarrier::ValueType
+            store_ready[KStoreTransitions];
     };
 
     static constexpr bool KActRowTma = KernelType == KernelMode::Batch &&

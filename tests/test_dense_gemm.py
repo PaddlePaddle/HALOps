@@ -505,6 +505,29 @@ def test_gemm_bf16_tma_store(monkeypatch, use_pdl, layout):
         assert (buf[:pad] == 42).all() and (buf[-pad:] == 42).all()
 
 
+@pytest.mark.parametrize(
+    "m,n,k,previous,current",
+    [
+        pytest.param(16384, 32768, 1024, "31", "56", id="linear"),
+        pytest.param(8192, 7168, 4096, "30", "57", id="group16-8192"),
+        pytest.param(16384, 7168, 4096, "30", "57", id="group16"),
+    ],
+)
+def test_gemm_bf16_tma_evict_d(monkeypatch, m, n, k, previous, current):
+    # TMA writeback must preserve all data and store boundaries.
+    x, w, _, _, ref, _ = make_empty_inputs(m, n, k, "bf16")
+    x.normal_()
+    w.normal_()
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", previous)
+    dense_gemm(x, w, None, None, ref, sm_count=152, mode="bf16")
+    buf = torch.full((m * n + 64,), -999.0, dtype=x.dtype, device=x.device)
+    out = buf[32:-32].view(m, n)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", current)
+    dense_gemm(x, w, None, None, out, sm_count=152, mode="bf16")
+    assert torch.equal(out, ref)
+    assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
+
+
 @pytest.mark.parametrize("m,n", [(384, 256), (512, 320)])
 def test_gemm_bf16_tma_store_rejects_partial_tile(monkeypatch, m, n):
     monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "31")
@@ -553,6 +576,26 @@ def test_gemm_bf16_short_k_224(monkeypatch, m, n, use_pdl):
     out = buf[32:-32].view(m, n)
     monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "52")
     dense_gemm(x, w, None, None, out, mode="bf16", use_pdl=use_pdl)
+    assert torch.equal(out, ref)
+    assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
+
+
+@pytest.mark.parametrize(
+    "m,n,previous,candidate",
+    [(2048, 8192, 52, 53), (1024, 16384, 52, 53), (2048, 16384, 0, 54)],
+)
+def test_gemm_bf16_staggered_short_k_224(monkeypatch, m, n, previous, candidate):
+    # Pairs finish in different waves. The last store must complete
+    # without waiting for another tile's A/B requests.
+    x, w, _, _, ref, _ = make_empty_inputs(m, n, 1024, "bf16")
+    x.normal_()
+    w.normal_()
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(previous))
+    dense_gemm(x, w, None, None, ref, mode="bf16")
+    buf = torch.full((m * n + 64,), -999.0, dtype=x.dtype, device=x.device)
+    out = buf[32:-32].view(m, n)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(candidate))
+    dense_gemm(x, w, None, None, out, mode="bf16")
     assert torch.equal(out, ref)
     assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
 
@@ -658,6 +701,22 @@ def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
     dense_gemm(*args, out, sm_count=152, mode="bf16", use_pdl=use_pdl)
     torch.testing.assert_close(out.float(), ref.float(), **tol)
     assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
+
+
+def test_gemm_bf16_long_k_224(monkeypatch):
+    # Both schedules cover four M rows and a partial 19th N column.
+    m, n, k = 1024, 4096, 16384
+    x, w, _, _, ref, _ = make_empty_inputs(m, n, k, "bf16")
+    x.normal_()
+    w.normal_()
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "44")
+    dense_gemm(x, w, None, None, ref, sm_count=152, mode="bf16")
+    buf = torch.full((m * n + 64,), -999.0, dtype=x.dtype, device=x.device)
+    out = buf[32:-32].view(m, n)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "55")
+    dense_gemm(x, w, None, None, out, sm_count=152, mode="bf16")
+    assert torch.equal(out, ref)
+    assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
 
 
 @pytest.mark.parametrize("cfg,n,sm_count", [(39, 4928, 152), (41, 8192, 126)])

@@ -427,7 +427,9 @@ class CollectiveEpilogue {
     // MMA can then reuse the stage while this warp converts and stores BF16.
     CUTLASS_DEVICE static void store_short_k_224(
         uint32_t acc, AccumulatorPipeline& pipeline,
-        AccumulatorPipelineState& state, TypeD* dst, int col, int n) {
+        AccumulatorPipelineState& state, TypeD* dst, int col, int n,
+        const cutlass::arch::ClusterBarrier::ValueType* ready = nullptr,
+        unsigned tile = 0, bool more = false) {
         uint32_t words[112];
         copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b64x>(
             acc, reinterpret_cast<uint32_t(&)[64]>(words[0]));
@@ -438,6 +440,14 @@ class CollectiveEpilogue {
         cutlass::arch::fence_view_async_tmem_load();
         pipeline.consumer_release(state);
         ++state;
+        if constexpr (KernelTraits::KStaggerStores) {
+            // Release TMEM before waiting so the next MMA can make progress.
+            // Each barrier is used once. The last tile always stores directly.
+            if (more && tile < KernelTraits::KStoreTransitions &&
+                (blockIdx.y & 3)) {
+                cutlass::arch::ClusterBarrier::wait(ready + tile, 0);
+            }
+        }
 
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j < 112; j += 16) {
@@ -485,8 +495,26 @@ class CollectiveEpilogue {
             cutlass::arch::NamedBarrier::sync(
                 cutlass::NumThreadsPerWarpGroup, KEpiBarrier + wg);
             if (tx == 0) {
-                cute::SM90_TMA_STORE_2D::copy(&params.d_desc, buf,
-                                              col + part * cols, row);
+                if constexpr (KernelTraits::KEvictDFirst) {
+                    // Stream the output at lower priority than A and B.
+                    // The CuTe 2D store wrapper has no cache-hint argument.
+                    constexpr uint64_t policy = static_cast<uint64_t>(
+                        cute::TMA::CacheHintSm100::EVICT_FIRST);
+                    const auto desc =
+                        reinterpret_cast<uint64_t>(&params.d_desc);
+                    const auto ptr = cute::cast_smem_ptr_to_uint(buf);
+                    cutlass::arch::synclog_emit_tma_store(__LINE__, desc, ptr);
+                    asm volatile(
+                        "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
+                        ".L2::cache_hint [%0, {%1, %2}], [%3], %4;"
+                        :
+                        : "l"(desc), "r"(col + part * cols), "r"(row),
+                          "r"(ptr), "l"(policy)
+                        : "memory");
+                } else {
+                    cute::SM90_TMA_STORE_2D::copy(&params.d_desc, buf,
+                                                  col + part * cols, row);
+                }
                 cute::tma_store_arrive();
             }
         }
@@ -1029,6 +1057,7 @@ class CollectiveEpilogue {
 
             AccumulatorPipelineState acc_pipe_consumer_state;
             BiasPipelineState bias_pipe_consumer_state;
+            [[maybe_unused]] unsigned store_tile = 0;
             while (scheduler.is_valid()) {
                 const uint32_t n_idx = scheduler.n_idx();
                 // Each CTA loads adjacent A tiles. Its accumulator stages
@@ -1100,11 +1129,19 @@ class CollectiveEpilogue {
                     wg * kCols;
                 if constexpr (KernelTraits::KShortK224) {
                     // The host guarantees complete M tiles and aligned N.
-                    store_short_k_224(acc, acc_pipeline,
-                                      acc_pipe_consumer_state,
-                                      epilogue_params.ptr_d + row * d_ld, col0,
-                                      epilogue_params.n);
-                    scheduler.advance();
+                    auto* dst = epilogue_params.ptr_d + row * d_ld;
+                    if constexpr (KernelTraits::KStaggerStores) {
+                        scheduler.advance();
+                        store_short_k_224(
+                            acc, acc_pipeline, acc_pipe_consumer_state, dst,
+                            col0, epilogue_params.n, shared_storage.store_ready,
+                            store_tile++, scheduler.is_valid());
+                    } else {
+                        store_short_k_224(acc, acc_pipeline,
+                                          acc_pipe_consumer_state, dst, col0,
+                                          epilogue_params.n);
+                        scheduler.advance();
+                    }
                     continue;
                 }
                 const auto load_unit = [&](int u, uint32_t(&r)[kU]) {
