@@ -103,6 +103,14 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
             CheckDivisible(m, 64, "BF16 GEMM SwapAB M");
             CheckDivisible(k, 64, "BF16 GEMM SwapAB K");
         }
+        // Both vectorized stores and TMA need an aligned, packed destination.
+        // A contiguous view can still start at an unaligned storage offset.
+        torch::Tensor packed;
+        if (!output.is_contiguous() ||
+            reinterpret_cast<uintptr_t>(params.ptr_d) % 32 != 0) {
+            packed = torch::empty({m, n}, output.options());
+            params.ptr_d = packed.data_ptr();
+        }
         LaunchCfg<KernelMode::Dense, MmaKind::BF16>(params,
                                                     {.m = m,
                                                      .n = n,
@@ -111,6 +119,9 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                                                      .sm_count = sm,
                                                      .has_bias = false},
                                                     stream);
+        if (packed.defined()) {
+            output.copy_(packed);
+        }
     } else if (mode == "w8a8-mxfp8") {
         TORCH_CHECK(sfa.has_value() && sfb.has_value(),
                     "w8a8-mxfp8 dense GEMM requires sfa/sfb scale factors "

@@ -140,7 +140,17 @@ class CollectiveEpilogue {
         const int64_t d_ld =
             batch ? (args.batch_out_bmn ? q_n : num_experts * q_n) : q_n;
         cute::TmaDescriptor d_desc{};
-        if constexpr (KQuantD && !SwapAB) {
+        if constexpr (KBF16TmaStore) {
+            TORCH_CHECK(reinterpret_cast<uintptr_t>(args.ptr_d) % 16 == 0,
+                        "BF16 TMA store requires 16-byte aligned output");
+            EncodeTmaDesc<2>(
+                &d_desc, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, args.ptr_d,
+                {static_cast<cuuint64_t>(n), static_cast<cuuint64_t>(m)},
+                {static_cast<cuuint64_t>(d_ld) * sizeof(TypeD)},
+                {KernelTraits::KBF16StoreCols, KTileRows},
+                CU_TENSOR_MAP_SWIZZLE_64B, "BF16 D",
+                CU_TENSOR_MAP_L2_PROMOTION_NONE);
+        } else if constexpr (KQuantD && !SwapAB) {
             EncodeTmaDesc<3>(
                 &d_desc, CU_TENSOR_MAP_DATA_TYPE_UINT8, args.ptr_d,
                 {static_cast<cuuint64_t>(q_n), static_cast<cuuint64_t>(rows),
@@ -406,10 +416,109 @@ class CollectiveEpilogue {
     static constexpr int KVec = sizeof(uint4);
     static constexpr bool KAct = KernelTraits::KEpiOp == EpilogueOp::Sigmoid;
     static constexpr bool KQuantD = KernelTraits::KQuantD;
+    static constexpr bool KBF16TmaStore = KernelTraits::KBF16TmaStore;
     static constexpr bool KGateMul = KernelTraits::KGateMul;
     static constexpr bool KGlu = KernelTraits::KGlu;
     static constexpr int KAccColsPerOut = KernelTraits::KAccColsPerOut;
     static constexpr int KEpilogueWgs = KernelTraits::KEpilogueWarpGroupCount;
+
+    // A 224-column pair assigns 112 contiguous columns to each warp group.
+    // Read all three TMEM segments before releasing the accumulator. A later
+    // MMA can then reuse the stage while this warp converts and stores BF16.
+    CUTLASS_DEVICE static void store_short_k_224(
+        uint32_t acc, AccumulatorPipeline& pipeline,
+        AccumulatorPipelineState& state, TypeD* dst, int col, int n,
+        const cutlass::arch::ClusterBarrier::ValueType* ready = nullptr,
+        unsigned tile = 0, bool more = false) {
+        uint32_t words[112];
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b64x>(
+            acc, reinterpret_cast<uint32_t(&)[64]>(words[0]));
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b32x>(
+            acc + 64, reinterpret_cast<uint32_t(&)[32]>(words[64]));
+        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
+            acc + 96, reinterpret_cast<uint32_t(&)[16]>(words[96]));
+        cutlass::arch::fence_view_async_tmem_load();
+        pipeline.consumer_release(state);
+        ++state;
+        if constexpr (KernelTraits::KStaggerStores) {
+            // Release TMEM before waiting so the next MMA can make progress.
+            // Each barrier is used once. The last tile always stores directly.
+            if (more && tile < KernelTraits::KStoreTransitions &&
+                (blockIdx.y & 3)) {
+                cutlass::arch::ClusterBarrier::wait(ready + tile, 0);
+            }
+        }
+
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < 112; j += 16) {
+            if (col + j + 16 <= n) {
+                uint32_t v[8];
+                CUTLASS_PRAGMA_UNROLL
+                for (int q = 0; q < 8; ++q) {
+                    const int i = j + 2 * q;
+                    auto pair =
+                        __floats2bfloat162_rn(__uint_as_float(words[i]),
+                                              __uint_as_float(words[i + 1]));
+                    __builtin_memcpy(&v[q], &pair, sizeof(pair));
+                }
+                cute::SM100_STORE_256bit_CACHE_NOALLOCATION::copy(
+                    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                    *reinterpret_cast<cute::uint256_t*>(dst + col + j));
+            }
+        }
+    }
+
+    // Each warp group stages four 128x32 boxes in two alternating buffers.
+    CUTLASS_DEVICE static void store_bf16(
+        Params const& params, TypeD const* values, uint8_t* stage, int wg,
+        int tx, int row, int col) {
+        constexpr int cols = KernelTraits::KBF16StoreCols;
+        constexpr int vecs = cols * sizeof(TypeD) / sizeof(uint4);
+        static_assert(cols == 32 && vecs == 4 && KTileRows == 128);
+        // 64-byte TMA swizzle: adjacent pairs of rows share an XOR mask.
+        const int mask = (tx >> 1) & 3;
+        CUTLASS_PRAGMA_UNROLL
+        for (int part = 0; part < 4; ++part) {
+            auto* buf = stage + (part % 2) * KernelTraits::KEpiBufBytes;
+            CUTLASS_PRAGMA_UNROLL
+            for (int v = 0; v < vecs; ++v) {
+                uint4 data;
+                __builtin_memcpy(&data, values + part * cols + v * 8,
+                                 sizeof(data));
+                reinterpret_cast<uint4*>(buf)[tx * vecs + (v ^ mask)] = data;
+            }
+            cutlass::arch::fence_view_async_shared();
+            // Finish reading the other buffer before any writer reuses it.
+            if (tx == 0) {
+                cute::tma_store_wait<0>();
+            }
+            cutlass::arch::NamedBarrier::sync(
+                cutlass::NumThreadsPerWarpGroup, KEpiBarrier + wg);
+            if (tx == 0) {
+                if constexpr (KernelTraits::KEvictDFirst) {
+                    // Stream the output at lower priority than A and B.
+                    // The CuTe 2D store wrapper has no cache-hint argument.
+                    constexpr uint64_t policy = static_cast<uint64_t>(
+                        cute::TMA::CacheHintSm100::EVICT_FIRST);
+                    const auto desc =
+                        reinterpret_cast<uint64_t>(&params.d_desc);
+                    const auto ptr = cute::cast_smem_ptr_to_uint(buf);
+                    cutlass::arch::synclog_emit_tma_store(__LINE__, desc, ptr);
+                    asm volatile(
+                        "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
+                        ".L2::cache_hint [%0, {%1, %2}], [%3], %4;"
+                        :
+                        : "l"(desc), "r"(col + part * cols), "r"(row),
+                          "r"(ptr), "l"(policy)
+                        : "memory");
+                } else {
+                    cute::SM90_TMA_STORE_2D::copy(&params.d_desc, buf,
+                                                  col + part * cols, row);
+                }
+                cute::tma_store_arrive();
+            }
+        }
+    }
 
     template <class TmemStorage>
     CUTLASS_DEVICE void epilogue_swap(Params const& epilogue_params,
@@ -827,11 +936,6 @@ class CollectiveEpilogue {
             cute::Tensor dst_sub = thr_r2g.partition_D(sub_tiles(mD));
             auto dst_coords_sub = thr_r2g.partition_D(
                 sub_tiles(cute::make_identity_tensor(shape_d)));
-            auto tiled_s2r_bias = cute::make_tiled_copy_D(
-                cute::Copy_Atom<CopyOpS2R, TypeC>{}, tiled_t2r_sub);
-            cute::Tensor thr_sC_sub =
-                tiled_s2r_bias.get_slice(tx).partition_S(cute::flat_divide(
-                    shared_storage.tensor_sC(), OverlapComputeTile{}));
             cute::Tensor thr_rC_sub =
                 cute::make_tensor<TypeC>(cute::shape(thr_rd_sub));
             const TileRows whole_d{0, out_m, 0,
@@ -880,7 +984,7 @@ class CollectiveEpilogue {
                                    wg * 2 * KernelTraits::KEpiBufBytes;
             const int st_off = tx * kGroup;
             const int st_x = (tx / (kBankBytes / kGroup)) % 2 * KVec;
-            const bool issuer = KQuantD && tx == 0;
+            const bool issuer = (KQuantD || KBF16TmaStore) && tx == 0;
             if (issuer) {
                 cute::prefetch_tma_descriptor(&epilogue_params.d_desc);
             }
@@ -953,10 +1057,16 @@ class CollectiveEpilogue {
 
             AccumulatorPipelineState acc_pipe_consumer_state;
             BiasPipelineState bias_pipe_consumer_state;
+            [[maybe_unused]] unsigned store_tile = 0;
             while (scheduler.is_valid()) {
                 const uint32_t n_idx = scheduler.n_idx();
+                // Each CTA loads adjacent A tiles. Its accumulator stages
+                // must write the corresponding adjacent rows of D.
                 const uint32_t block_m_idx =
-                    scheduler.m_idx() * KNumCTA + cta_v;
+                    (scheduler.m_idx() * KNumCTA + cta_v) *
+                        KernelTraits::KMTiles +
+                    (KernelTraits::KDualM ? acc_pipe_consumer_state.index()
+                                          : 0);
                 const TileRows rows =
                     tile_rows(scheduler, out_m, block_m_idx, n_idx);
                 const float alpha = tile_alpha(shared_storage, scheduler);
@@ -1017,6 +1127,23 @@ class CollectiveEpilogue {
                                 cutlass::NumThreadsPerWarp)
                      << 16) +
                     wg * kCols;
+                if constexpr (KernelTraits::KShortK224) {
+                    // The host guarantees complete M tiles and aligned N.
+                    auto* dst = epilogue_params.ptr_d + row * d_ld;
+                    if constexpr (KernelTraits::KStaggerStores) {
+                        scheduler.advance();
+                        store_short_k_224(
+                            acc, acc_pipeline, acc_pipe_consumer_state, dst,
+                            col0, epilogue_params.n, shared_storage.store_ready,
+                            store_tile++, scheduler.is_valid());
+                    } else {
+                        store_short_k_224(acc, acc_pipeline,
+                                          acc_pipe_consumer_state, dst, col0,
+                                          epilogue_params.n);
+                        scheduler.advance();
+                    }
+                    continue;
+                }
                 const auto load_unit = [&](int u, uint32_t(&r)[kU]) {
                     if constexpr (kPartitionedLoad) {
                         cute::copy(tiled_t2r_sub,
@@ -1069,7 +1196,8 @@ class CollectiveEpilogue {
                         }
                     } else {
                         const int sub_idx = wg * kUnits + u;
-                        // N alignment makes each sub-tile wholly in or out.
+                        // Skip whole sub-tiles. A guarded pair can have a
+                        // partially valid tile, masked at the store below.
                         if constexpr ((KernelTraits::IsSfbUnaligned &&
                                        !SwapAB) ||
                                       KernelTraits::KEpiNeedsNPredicate) {
@@ -1093,6 +1221,13 @@ class CollectiveEpilogue {
                             }
                         }
                         if constexpr (AddBias) {
+                            auto tiled_s2r_bias = cute::make_tiled_copy_D(
+                                cute::Copy_Atom<CopyOpS2R, TypeC>{},
+                                tiled_t2r_sub);
+                            auto thr_sC_sub =
+                                tiled_s2r_bias.get_slice(tx).partition_S(
+                                    cute::flat_divide(shared_storage.tensor_sC(),
+                                                      OverlapComputeTile{}));
                             cute::copy(
                                 tiled_s2r_bias,
                                 thr_sC_sub(cute::_, cute::_, cute::_,
@@ -1122,16 +1257,35 @@ class CollectiveEpilogue {
                                 d[i] = d[i] + static_cast<TypeD>(thr_rC_sub[i]);
                             }
                         }
-                        const auto dst_tile = cute::make_tensor(
-                            dst_sub.data() + row_shift, dst_sub.layout());
-                        store_rows(tiled_r2g, src_sub,
-                                   dst_tile((cute::_, cute::_), cute::_,
-                                            cute::_, cute::Int<0>{}, sub_idx,
-                                            block_m_idx, n_idx),
-                                   dst_coords_sub((cute::_, cute::_), cute::_,
-                                                  cute::_, cute::Int<0>{},
-                                                  sub_idx, block_m_idx, n_idx),
-                                   clip_rows(rows));
+                        if constexpr (KBF16TmaStore) {
+                            static_assert(!KStreamK && kUnits == 1 &&
+                                          kN == 128 && kCols == 128);
+                            store_bf16(epilogue_params, d.data(), stage, wg, tx,
+                                       block_m_idx * KTileRows, col0);
+                        } else {
+                            const auto dst_tile = cute::make_tensor(
+                                dst_sub.data() + row_shift, dst_sub.layout());
+                            auto dst = dst_tile((cute::_, cute::_), cute::_,
+                                                cute::_, cute::_0{}, sub_idx,
+                                                block_m_idx, n_idx);
+                            auto coords = dst_coords_sub(
+                                (cute::_, cute::_), cute::_, cute::_, cute::_0{},
+                                sub_idx, block_m_idx, n_idx);
+                            if constexpr (KernelTraits::KPairNGuard) {
+                                // Dense pairs have complete M tiles. Use the
+                                // partitioned coordinates for partial N tiles.
+                                auto pred = cute::make_tensor<bool>(
+                                    cute::shape(src_sub));
+                                CUTLASS_PRAGMA_UNROLL
+                                for (int j = 0; j < cute::size(src_sub); ++j) {
+                                    pred(j) = cute::get<1>(coords(j)) < out_n;
+                                }
+                                cute::copy_if(tiled_r2g, pred, src_sub, dst);
+                            } else {
+                                store_rows(tiled_r2g, src_sub, dst, coords,
+                                           clip_rows(rows));
+                            }
+                        }
                     }
                 };
                 const bool ovlp_wg =
@@ -1175,7 +1329,10 @@ class CollectiveEpilogue {
                     store_quant(vals, rows, row, row_ok, bcol0, col0,
                                 scheduler.expert_idx());
                 }
-                scheduler.advance();
+                if (!KernelTraits::KDualM ||
+                    acc_pipe_consumer_state.index() == 0) {
+                    scheduler.advance();
+                }
             }
             if (issuer) {
                 bulk_store_wait_all();
