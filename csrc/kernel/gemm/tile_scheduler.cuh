@@ -562,9 +562,10 @@ struct TileScheduler {
         current_tile_id_ = blockIdx.y;
         advance_step_ = gridDim.y;
         cta_v_ = blockIdx.x;
-        // Every pair now participates in the last wave, including the
-        // eight pairs which would stop after three ordinary 224 tiles.
-        tile_end_ = KernelTraits::KMixedN ? 4 * advance_step_ : total_tiles_;
+        // Every pair participates in the narrow last wave.
+        tile_end_ = KernelTraits::KMixedN
+                        ? (KernelTraits::KStoreTransitions + 1) * advance_step_
+                        : total_tiles_;
         k_begin_ = 0;
         k_end_ = k_tiles_;
         partial_slot_ = -1;
@@ -572,15 +573,16 @@ struct TileScheduler {
     }
 
     CUTLASS_DEVICE bool mixed_tail() const {
-        return KernelTraits::KMixedN && current_tile_id_ >= 3 * 76;
+        return KernelTraits::KMixedN &&
+               current_tile_id_ >= KernelTraits::KStoreTransitions * 76;
     }
 
-    // The first 228 tiles cover 29 N tiles for M rows 0..3 and 28
-    // for rows 4..7. Every eight pairs revisit a row. Each preceding
-    // tail tile on that row shifts its successor left by 224 - 192.
+    // Every eight pairs revisit the same M row. For each earlier
+    // narrow tile on that row, subtract the unused columns.
     CUTLASS_DEVICE uint32_t column_begin() const {
+        constexpr unsigned delta = KernelTraits::KBlockN - KernelTraits::KLastWaveN;
         return n_idx_ * KernelTraits::KBlockN -
-               (mixed_tail() ? 32u * (blockIdx.y >> 3) : 0u);
+               (mixed_tail() ? delta * (blockIdx.y >> 3) : 0u);
     }
 
     CUTLASS_DEVICE int cta_v() const { return cta_v_; }

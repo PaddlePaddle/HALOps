@@ -103,8 +103,11 @@ struct GemmKernelTraits {
         KernelConfig_::KStoreTransitions;
     static constexpr bool KStaggerStores = KStoreTransitions != 0;
     static constexpr bool KMixedN = KernelConfig_::KMixedN;
-    static_assert(!KMixedN || (KStoreTransitions == 3 && KPrologueStages == 7 &&
-                               KEpilogueStages == 2 && KBlockN == 224));
+    static_assert(!KMixedN || ((KStoreTransitions == 3 || KStoreTransitions == 7) &&
+                               KPrologueStages == 7 && KEpilogueStages == 2 &&
+                               KBlockN == 224));
+    static constexpr int KLastWaveN =
+        KMixedN ? (KStoreTransitions == 7 ? 160 : 192) : KBlockN;
     static_assert(!KStaggerStores || (KShortK224 && KBlockK == 64));
     static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
     static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;

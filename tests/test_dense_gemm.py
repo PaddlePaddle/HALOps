@@ -703,19 +703,20 @@ def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
     assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
 
 
-def test_gemm_bf16_mixed_n_tail(monkeypatch):
+@pytest.mark.parametrize("n,previous,mixed", [(8192, 53, 58), (16384, 54, 59)])
+def test_gemm_bf16_mixed_n_tail(monkeypatch, n, previous, mixed):
     # Last-wave tiles start at different N offsets on the two sets of
     # four M rows. A missing store or an incorrect B offset must be visible.
-    m, n, k = 2048, 8192, 1024
+    m, k = 2048, 1024
     x, w, _, _, ref, _ = make_empty_inputs(m, n, k, "bf16")
     x.normal_()
     w.normal_()
-    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "53")
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(previous))
     dense_gemm(x, w, None, None, ref, sm_count=152, mode="bf16")
     buf = torch.full((m * n + 256,), -999.0, dtype=x.dtype, device=x.device)
     out = buf[128:-128].view(m, n)
     out.fill_(float("nan"))
-    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "58")
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(mixed))
     dense_gemm(x, w, None, None, out, sm_count=152, mode="bf16")
     assert torch.equal(out, ref)
     assert torch.all(buf[:128] == -999) and torch.all(buf[-128:] == -999)

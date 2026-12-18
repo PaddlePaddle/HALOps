@@ -93,7 +93,7 @@ struct TileSpec {
     bool short_k_224 =
         false;  // Persistent 224-wide pairs with power-of-two M tiles.
     int stagger_waves = 0;  // One store barrier per transition between waves.
-    bool mixed_n = false;  // Three 224-column waves and a 192-column tail.
+    bool mixed_n = false;  // Use a narrower final wave for short K.
     bool long_k_224 = false;  // Two M rows per group, B issued before A.
     bool direct_grid = false;  // One output tile per cluster.
     bool evict_b_first = false;  // Lower L2 retention priority on B loads.
@@ -262,6 +262,11 @@ struct EightWaveShortK224Tile : ShortK224Tile<Tile> {
     static constexpr unsigned KStoreTransitions = 7;
 };
 
+template <class Tile>
+struct MixedEightWaveTile : EightWaveShortK224Tile<Tile> {
+    static constexpr bool KMixedN = true;
+};
+
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
 using GroupTile = cute::conditional_t<
@@ -272,7 +277,10 @@ using GroupTile = cute::conditional_t<
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
 using ScheduledTile = cute::conditional_t<
-    S.stagger_waves == 8, EightWaveShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+    S.stagger_waves == 8,
+    cute::conditional_t<S.mixed_n,
+                        MixedEightWaveTile<BaseTile<Kind, Mode, S, Op>>,
+                        EightWaveShortK224Tile<BaseTile<Kind, Mode, S, Op>>>,
     cute::conditional_t<
         S.mixed_n, MixedShortKTile<BaseTile<Kind, Mode, S, Op>>,
         cute::conditional_t<
@@ -880,7 +888,13 @@ constexpr auto kBF16MixedN = [] {
     return t;
 }();
 
-inline constexpr std::array<TileSpec, 59> kBF16Tiles = {
+constexpr auto kBF16MixedEightWave = [] {
+    auto t = kBF16EightWave224;
+    t.mixed_n = true;
+    return t;
+}();
+
+inline constexpr std::array<TileSpec, 60> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -906,7 +920,7 @@ inline constexpr std::array<TileSpec, 59> kBF16Tiles = {
     kDirect128x96EvictB, kDirect128x64EvictB, kDirect256x176,
     kBF16_256x176_pair, kBF16ShortK224, kBF16Staggered224,
     kBF16EightWave224, kDirectLongK224, kBF16TmaEvictD,
-    kBF16GroupedTmaEvictD, kBF16MixedN,
+    kBF16GroupedTmaEvictD, kBF16MixedN, kBF16MixedEightWave,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {

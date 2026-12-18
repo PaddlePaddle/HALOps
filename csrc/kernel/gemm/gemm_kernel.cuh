@@ -361,9 +361,12 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
                         "Dual-M GEMM requires whole M tiles");
         }
         if constexpr (KernelTraits::KMixedN) {
-            TORCH_CHECK(params.m == 2048 && params.n == 8192 &&
-                        params.k == 1024 && runtime_sm_count == 152,
-                        "Mixed BF16 tail requires 2048x8192x1024 on 76 pairs");
+            constexpr int expected_n =
+                KernelTraits::KStoreTransitions == 7 ? 16384 : 8192;
+            TORCH_CHECK(params.m == 2048 && params.n == expected_n &&
+                            params.k == 1024 && runtime_sm_count == 152,
+                        "Mixed BF16 tail requires 2048x", expected_n,
+                        "x1024 on 76 pairs");
         }
         if constexpr (KernelTraits::KShortK224) {
             TORCH_CHECK(params.m % 256 == 0 && (params.m & (params.m - 1)) == 0,

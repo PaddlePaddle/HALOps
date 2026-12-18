@@ -422,7 +422,7 @@ class CollectiveEpilogue {
     static constexpr int KAccColsPerOut = KernelTraits::KAccColsPerOut;
     static constexpr int KEpilogueWgs = KernelTraits::KEpilogueWarpGroupCount;
 
-    // Each warp group owns 112 columns, or 96 on a mixed-width tail.
+    // Each warp group owns 112 columns, or 96/80 on a mixed-width tail.
     // Read all live TMEM segments before releasing the accumulator. A later
     // MMA can then reuse the stage while this warp converts and stores BF16.
     CUTLASS_DEVICE static void store_short_k_224(
@@ -433,9 +433,16 @@ class CollectiveEpilogue {
         uint32_t words[112];
         copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b64x>(
             acc, reinterpret_cast<uint32_t(&)[64]>(words[0]));
-        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b32x>(
-            acc + 64, reinterpret_cast<uint32_t(&)[32]>(words[64]));
-        const bool narrow = KernelTraits::KMixedN && tile == 3;
+        constexpr int tail_cols = KernelTraits::KLastWaveN / 2;
+        const bool narrow =
+            KernelTraits::KMixedN && tile == KernelTraits::KStoreTransitions;
+        if (narrow && tail_cols == 80) {
+            copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
+                acc + 64, reinterpret_cast<uint32_t(&)[16]>(words[64]));
+        } else {
+            copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b32x>(
+                acc + 64, reinterpret_cast<uint32_t(&)[32]>(words[64]));
+        }
         if (!narrow) {
             copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
                 acc + 96, reinterpret_cast<uint32_t(&)[16]>(words[96]));
@@ -454,7 +461,7 @@ class CollectiveEpilogue {
 
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j < 112; j += 16) {
-            if ((!narrow || j < 96) && col + j + 16 <= n) {
+            if ((!narrow || j < tail_cols) && col + j + 16 <= n) {
                 uint32_t v[8];
                 CUTLASS_PRAGMA_UNROLL
                 for (int q = 0; q < 8; ++q) {
@@ -1137,8 +1144,9 @@ class CollectiveEpilogue {
                         int store_col = col0;
                         uint32_t store_acc = acc;
                         if constexpr (KernelTraits::KMixedN) {
+                            constexpr int tail_cols = KernelTraits::KLastWaveN / 2;
                             const int wg_col =
-                                wg * (scheduler.mixed_tail() ? 96 : kCols);
+                                wg * (scheduler.mixed_tail() ? tail_cols : kCols);
                             store_col = scheduler.column_begin() + wg_col;
                             store_acc = acc - wg * kCols + wg_col;
                         }
