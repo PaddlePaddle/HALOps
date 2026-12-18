@@ -64,6 +64,7 @@ struct GemmKernelConfig {
     static constexpr bool AddBias = false;
     static constexpr bool SwapAB = false;
     static constexpr bool KIsFP4 = false;
+    static constexpr bool KIsBF16 = false;
     static constexpr bool HasAlpha = false;
     // Scale-factor vector size: 16 = NVFP4 (UE4M3), 32 = MXFP4 (UE8M0). Fixes
     // the MMA and SF atom shapes, so it is a compile-time config.
@@ -72,6 +73,10 @@ struct GemmKernelConfig {
     static constexpr bool SkipTmemFence = false;
     static constexpr EpilogueOp KEpiOp = EpilogueOp::Identity;
     static constexpr bool KSwapSfbRun = false;
+    // 0 selects automatically; CtaM=64 requires KEpiComputeN >= 32.
+    static constexpr int KEpilogueWarpGroupsOverride = 0;
+    // Predicate N tails even for power-of-two tiles.
+    static constexpr bool KForceEpiNPredicate = false;
 };
 
 static constexpr int get_num_warps(int load_c_warp_id, bool add_bias) {

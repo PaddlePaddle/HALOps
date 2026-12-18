@@ -1,13 +1,13 @@
 [project]
 name = "halops"
-version = "0.1.0"
+version = "0.2.0"
 description = "High-performance Accelerated LLM Operators: Attention, MLA, GEMM and quantization CUDA kernels for LLM inference"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "PaddlePaddle Authors" }]
-keywords = ["cuda", "llm", "inference", "kernels", "blackwell"]
+keywords = ["cuda", "llm", "inference", "kernels", "sm100"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU :: NVIDIA CUDA",
@@ -21,7 +21,9 @@ classifiers = [
 dependencies = [
     "torch>=2.13.0",
     "apache-tvm-ffi>=0.1.11",
-    "nvidia-cutlass-dsl[cu13]>=4.6.2",
+    "nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9",
+    "cuda-bindings>=13.2,<14",
+    "nvidia-cuda-nvcc>=13.5,<14",
 ]
 
 [project.urls]
@@ -69,7 +71,7 @@ target-version = ["py310"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["halops*"]
+include = ["halops*", "dsl*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

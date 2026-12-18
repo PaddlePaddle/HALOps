@@ -12,7 +12,7 @@ To use HALOps, install the prebuilt package; see [Quick Start](../README.md#quic
 | --- | --- |
 | Python | 3.10 or later |
 | CUDA Toolkit | 13.0 or later; `nvcc` must support `compute_100f/sm_100f` |
-| NVIDIA GPU | Blackwell GPU with compute capability compatible with `sm_100f` |
+| NVIDIA GPU | GPU with compute capability compatible with `sm_100f` |
 | NVIDIA Driver | R580 or later, compatible with CUDA 13.x |
 | PyTorch | 2.13.0 or later |
 | C++ compiler | C++20 support |
@@ -128,7 +128,7 @@ PY
 
 ### 4.2 Operator Tests
 
-Operator tests require an NVIDIA Blackwell GPU compatible with `sm_100f`; the build does not run on other architectures.
+Operator tests require a GPU compatible with `sm_100f`; the build does not run on other architectures.
 
 A minimal operator test:
 

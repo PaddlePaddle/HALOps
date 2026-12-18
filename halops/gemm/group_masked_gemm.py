@@ -26,8 +26,8 @@ __all__ = ["group_masked_gemm"]
 def group_masked_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
-    sfa: torch.Tensor,
-    sfb: torch.Tensor,
+    sfa: Optional[torch.Tensor],
+    sfb: Optional[torch.Tensor],
     masked_m: torch.Tensor,
     output: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
@@ -36,7 +36,7 @@ def group_masked_gemm(
     sm_count: int = -1,
     mode: str = "w8a8-mxfp8",
 ) -> None:
-    """Grouped masked GEMM for MoE on Blackwell with per-expert token masking.
+    """Grouped masked GEMM for MoE on SM100 with per-expert token masking.
 
     Tokens are pre-arranged in a padded ``[num_experts * max_m_per_expert, K]``
     layout. ``masked_m`` specifies how many rows are valid per expert, enabling
@@ -73,7 +73,9 @@ def group_masked_gemm(
             and K a multiple of 256.
         sm_count: Number of SMs to use (-1 for all available).
         mode: ``"w8a8-mxfp8"``, ``"w4a4-mxfp4"``, ``"w4a4-nvfp4"`` or
-            ``"w4a8-mxfp4"`` (FP8 activation x MXFP4 weight).
+            ``"w4a8-mxfp4"`` for quantized GEMM, or ``"bf16"`` for
+            native BF16 GEMM (no quantization; pass ``sfa=None,
+            sfb=None``).
 
     Returns:
         None. The result is written in-place to output.

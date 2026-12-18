@@ -38,6 +38,8 @@ struct GemmParams {
     int *__restrict__ masked_m = nullptr;
     int *__restrict__ expert_ids = nullptr;
     bool use_pdl = false;
+    // Batch D layout: false = [M, B * N] (default), true = [B, M, N].
+    bool batch_out_bmn = false;
     void *__restrict__ ptr_sfd = nullptr;
     void const *__restrict__ ptr_gate = nullptr;
     int64_t gate_ld = 0;
@@ -88,16 +90,23 @@ struct GemmKernelTraits {
     static constexpr int KClusterM = KernelConfig_::KClusterM;
     static constexpr int KClusterN = KernelConfig_::KClusterN;
     // KNumCTA 1: cta_group::1 UMMA; 2: pair-UMMA (2x1SM, cta_group::2).
-    // MMA K step: 64 elements for FP4, 32 for FP8.
+    // MMA K step: 64 for FP4, 32 for FP8, 16 for BF16.
     static constexpr bool KIsFP4 = KernelConfig_::KIsFP4;
+    static constexpr bool KIsBF16 = KernelConfig_::KIsBF16;
     // Narrow the A TMA box to the real M below KBlockM (the UMMA still reads
     // KBlockM rows; the epilogue drops D past M).
     static constexpr bool KNarrowA =
         NarrowA_ &&
         (KDenseW8A8MXFP8 || (KernelType == KernelMode::Batch && !AddBias)) &&
-        !SwapAB && !IsPairUmma && !KernelConfig_::KIsFP4 && KBlockK == 128;
+        !KIsBF16 && !SwapAB && !IsPairUmma && !KernelConfig_::KIsFP4 &&
+        KBlockK == 128;
     static constexpr bool KUsePdl = UsePdl_;
-    static constexpr int KMmaK = KIsFP4 ? 64 : 32;
+    static constexpr int KMmaK = KIsFP4 ? 64 : (KIsBF16 ? 16 : 32);
+    // Stream-K partials require non-SwapAB traversal and unpredicated N.
+    static constexpr bool KSupportsStreamK =
+        KernelType == KernelMode::Dense && KIsBF16 && !AddBias && !HasAlpha &&
+        !SwapAB && (KBlockN % 128 == 0 || KBlockN == 32 || KBlockN == 64) &&
+        !KernelConfig_::KForceEpiNPredicate;
     static constexpr int kItersK = KBlockK / KMmaK;
     static constexpr bool KBFp4Unpack =
         !KIsFP4 && cute::sizeof_bits_v<TypeB> == 4;
@@ -123,10 +132,12 @@ struct GemmKernelTraits {
     // Epilogue warp groups split N: 1 for bf16 SwapAB (small N) and for a
     // quantized tile narrower than two quant groups, 2 otherwise.
     static constexpr int KEpilogueWarpGroupCount =
-        (SwapAB && !KQuantD) ||
-                (KQuantD && !SwapAB && KBlockN < 2 * KQuantAccCols)
-            ? 1
-            : 2;
+        KernelConfig_::KEpilogueWarpGroupsOverride != 0
+            ? KernelConfig_::KEpilogueWarpGroupsOverride
+            : (((SwapAB && !KQuantD) ||
+                (KQuantD && !SwapAB && KBlockN < 2 * KQuantAccCols))
+                   ? 1
+                   : 2);
     static constexpr int KEpilogueWarpStartId = 0;
     static constexpr int KEpilogueWarpEndId = KEpilogueWarpGroupCount * 4 - 1;
     static constexpr int KLoadABWarpId = KEpilogueWarpEndId + 1;
@@ -137,6 +148,11 @@ struct GemmKernelTraits {
     static constexpr int KNumRegsEpilogue = KernelConfig_::KNumRegsEpilogue;
     static constexpr bool SkipTmemFence = KernelConfig_::SkipTmemFence;
     static constexpr int KNumRegsOther = 88;
+    // Redistribute BF16 registers to avoid a flat per-warp epilogue budget.
+    static constexpr bool KRedistributeRegs =
+        KIsBF16
+            ? (KNumWarp >= 8 && (!SwapAB || KernelType == KernelMode::Dense))
+            : KEpilogueWarpGroupCount != 1;
 
     using TileShape =
         cute::Shape<cute::Int<KBlockM>, cute::Int<KBlockN>, cute::Int<KBlockK>>;
@@ -148,20 +164,32 @@ struct GemmKernelTraits {
     static constexpr int KEpiComputeN = KBlockN / KEpilogueWarpGroupCount;
     using EpiComputeTile =
         cute::Shape<cute::Int<KBlockM / KNumCTA>, cute::Int<KEpiComputeN>>;
-    // TMEM is read in 16-wide sub-tiles when overlap is on or the per-WG width
-    // has no TMEM load atom (e.g. 112); KTmemOverlapCols and KEpiComputeN only
-    // need to be multiples of 16.
+    // Overlap widths need 16-column alignment;
+    // fallback sub-tiles must fill a 256-bit store.
+    static constexpr bool KEpiNIsSingleAtom =
+        (KEpiComputeN == 16 || KEpiComputeN == 32 || KEpiComputeN == 64 ||
+         KEpiComputeN == 128);
     static constexpr bool KEpiComputeNHasAtom =
-        KEpiComputeN == 128 || KEpiComputeN == 64 || KEpiComputeN == 32 ||
-        KEpiComputeN == 16 || KEpiComputeN == 8;
+        KEpiNIsSingleAtom || KEpiComputeN == 8;
     static constexpr int KSubTileN =
-        (KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN : 16;
+        KIsBF16
+            ? (KTmemOverlapCols != 0
+                   ? 16
+                   : (KEpiNIsSingleAtom ? KEpiComputeN
+                                        : (KEpiComputeN % 32 == 0 ? 32 : 16)))
+            : ((KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN
+                                                              : 16);
+    static_assert(!KIsBF16 || KEpiNIsSingleAtom ||
+                      !(KNumCTA == 2 && KBlockM == 128),
+                  "a non-power-of-2 KBlockN cannot use the 2SM 128-row \"2x2\" "
+                  "TMEM layout: its N dimension is (KBlockN/2, 2) over two "
+                  "datapath halves, so the 32-wide epilogue sub-tiles straddle "
+                  "the half boundary and the store lands on wrong elements "
+                  "(measured 67.85% mismatch). Use a 1-CTA KBlockM=64 config, "
+                  "whose 16-datapath layout maps N straight to columns.");
     using OverlapComputeTile = cute::conditional_t<
         KSubTileN == KEpiComputeN, EpiComputeTile,
         cute::Shape<cute::Int<KBlockM / KNumCTA>, cute::Int<KSubTileN>>>;
-    static constexpr int KSubTilesPerWG = KEpiComputeN / KSubTileN;
-    // Overlap sub-tiles sit at the boundary between adjacent stages.
-    static constexpr int KOverlapSubCount = KTmemOverlapCols / KSubTileN;
     // Overlap region fits one TMEM load (widths with a hardware op), so MMA can
     // resume right after T2R; other widths (e.g. 48) interleave per sub-tile.
     static constexpr bool KOverlapSingleLoad =
@@ -169,49 +197,150 @@ struct GemmKernelTraits {
         (KTmemOverlapCols == 16 || KTmemOverlapCols == 32 ||
          KTmemOverlapCols == 64 || KTmemOverlapCols == 128);
 
-    // The op width (`Nx` = columns per datapath) must equal KEpiComputeN: a
-    // narrower op that fits moves only part of the tile. Widths with no atom
-    // (e.g. 48) use the 16-wide sub-tile path (CopyOpT2R_Sub).
+    // tcgen05.alloc requires power-of-two columns in [32, 512].
+    // Keep the full allocation for SF storage or overlapping accumulator
+    // stages.
+    static constexpr int KAccTmemColumns = KEpilogueStages * KBlockN;
+    static constexpr int round_up_tmem_columns(int v) {
+        int r = 32;
+        while (r < v) {
+            r *= 2;
+        }
+        return r > 512 ? 512 : r;
+    }
+    static constexpr int KTmemColumns =
+        (KIsBF16 && KTmemOverlapCols == 0)
+            ? round_up_tmem_columns(KAccTmemColumns)
+            : 512;
+
+    static constexpr int KEpiCtaM = KBlockM / KNumCTA;
+    static_assert(KEpiCtaM == 64 || KEpiCtaM == 128,
+                  "UMMA accumulators support 64 or 128 rows per CTA only "
+                  "(mma_traits_sm100.hpp:502).");
+    static_assert(KEpiCtaM == 128 || KEpiComputeN >= 32,
+                  "CtaM==64 needs a 16dp TMEM load atom, whose N repeat count "
+                  "is half the 32dp one; KEpiComputeN < 32 would land on "
+                  "16dp32b8x, which cannot fill SM100_STORE_256bit.");
+
+    // 1CTA M=64: 16dp; 2CTA M=128: 2x2, N/2 columns.
+    // 2CTA M=256: 4x1, N columns.
+    static constexpr bool KIs2SmHalfM = (KNumCTA == 2) && (KEpiCtaM == 64);
+    static constexpr int KEpiTmemDp =
+        (KNumCTA == 1 && KEpiCtaM == 64) ? 16 : 32;
+    static_assert(!KIs2SmHalfM || KEpiComputeN == KBlockN,
+                  "2SM accumulators with KBlockM=128 use the 2x2 TMEM layout, "
+                  "whose second N half sits on datapaths 64-127; the epilogue "
+                  "tile must cover the full KBlockN (set "
+                  "KEpilogueWarpGroupsOverride = 1) or warps 2/3 address "
+                  "outside the tile and the output is silently wrong.");
+
     using CopyOpT2R = cute::conditional_t<
-        KEpiComputeN == 128, cute::SM100_TMEM_LOAD_32dp32b128x,
+        KEpiTmemDp == 16,
         cute::conditional_t<
-            KEpiComputeN == 64, cute::SM100_TMEM_LOAD_32dp32b64x,
+            KEpiComputeN == 128, cute::SM100_TMEM_LOAD_16dp32b64x,
+            cute::conditional_t<KEpiComputeN == 64,
+                                cute::SM100_TMEM_LOAD_16dp32b32x,
+                                cute::SM100_TMEM_LOAD_16dp32b16x>>,
+        cute::conditional_t<
+            KIs2SmHalfM,
             cute::conditional_t<
-                KEpiComputeN == 32, cute::SM100_TMEM_LOAD_32dp32b32x,
-                cute::conditional_t<KEpiComputeN == 8,
-                                    cute::SM100_TMEM_LOAD_32dp32b8x,
-                                    cute::SM100_TMEM_LOAD_32dp32b16x>>>>;
-    // 16x yields 16 bf16 values per thread, exactly one 256-bit store; 8x is
-    // too narrow for the store atom.
-    using CopyOpT2R_Sub =
+                KEpiComputeN == 128, cute::SM100_TMEM_LOAD_32dp32b64x,
+                cute::conditional_t<KEpiComputeN == 64,
+                                    cute::SM100_TMEM_LOAD_32dp32b32x,
+                                    cute::SM100_TMEM_LOAD_32dp32b16x>>,
+            cute::conditional_t<
+                KEpiComputeN == 128, cute::SM100_TMEM_LOAD_32dp32b128x,
+                cute::conditional_t<
+                    KEpiComputeN == 64, cute::SM100_TMEM_LOAD_32dp32b64x,
+                    cute::conditional_t<
+                        KEpiComputeN == 32, cute::SM100_TMEM_LOAD_32dp32b32x,
+                        cute::conditional_t<
+                            KEpiComputeN == 8, cute::SM100_TMEM_LOAD_32dp32b8x,
+                            cute::SM100_TMEM_LOAD_32dp32b16x>>>>>>;
+    // 16dp and 2x2 use N/2 TMEM columns per sub-tile.
+    static constexpr int KSubTileTmemCols =
+        (KEpiTmemDp == 16 || KIs2SmHalfM) ? KSubTileN / 2 : KSubTileN;
+    using CopyOpT2R_SubWide = cute::conditional_t<
+        KEpiTmemDp == 16,
+        cute::conditional_t<
+            KSubTileTmemCols == 64, cute::SM100_TMEM_LOAD_16dp32b64x,
+            cute::conditional_t<
+                KSubTileTmemCols == 32, cute::SM100_TMEM_LOAD_16dp32b32x,
+                cute::conditional_t<KSubTileTmemCols == 16,
+                                    cute::SM100_TMEM_LOAD_16dp32b16x,
+                                    cute::SM100_TMEM_LOAD_16dp32b8x>>>,
+        cute::conditional_t<
+            KSubTileTmemCols == 128, cute::SM100_TMEM_LOAD_32dp32b128x,
+            cute::conditional_t<
+                KSubTileTmemCols == 64, cute::SM100_TMEM_LOAD_32dp32b64x,
+                cute::conditional_t<
+                    KSubTileTmemCols == 32, cute::SM100_TMEM_LOAD_32dp32b32x,
+                    cute::conditional_t<KSubTileTmemCols == 16,
+                                        cute::SM100_TMEM_LOAD_32dp32b16x,
+                                        cute::SM100_TMEM_LOAD_32dp32b8x>>>>>;
+    using CopyOpT2R_Sub = cute::conditional_t<
+        !KIsBF16,
         cute::conditional_t<KSubTileN == KEpiComputeN, CopyOpT2R,
-                            cute::SM100_TMEM_LOAD_32dp32b16x>;
+                            cute::SM100_TMEM_LOAD_32dp32b16x>,
+        cute::conditional_t<
+            KTmemOverlapCols == 0,
+            cute::conditional_t<KEpiNIsSingleAtom, CopyOpT2R,
+                                CopyOpT2R_SubWide>,
+            cute::conditional_t<KEpiTmemDp == 16,
+                                cute::SM100_TMEM_LOAD_16dp32b8x,
+                                cute::SM100_TMEM_LOAD_32dp32b16x>>>;
+
+    static_assert(!KIsBF16 || KEpiComputeN % KSubTileN == 0,
+                  "the epilogue sub-tile loop must cover KEpiComputeN exactly");
+    static_assert(!KIsBF16 || KEpiNIsSingleAtom || KTmemOverlapCols != 0 ||
+                      KSubTileTmemCols % 16 == 0,
+                  "KEpiComputeN outside {16,32,64,128} falls through to the "
+                  "16-column atom; make_tmem_copy can only replicate that over "
+                  "the tile when the tile's TMEM column count is a multiple of "
+                  "16. Widen the table before using such a width.");
+
+    // N predication is per KSubTileN; N must be a multiple of it.
+    static constexpr bool KEpiNeedsNPredicate =
+        KIsBF16 && (((KBlockN & (KBlockN - 1)) != 0) ||
+                    KernelConfig_::KForceEpiNPredicate);
 
     // Scale-factor vector size: 16 = NVFP4, 32 = MXFP4.
     static constexpr int KSFVecSize = KernelConfig_::KSfVecSize;
 
     using MMA_T = cute::conditional_t<
-        KIsFP4,
+        KIsBF16,
         cute::conditional_t<
             KNumCTA == 1,
-            cute::SM100_MMA_MXF4_SS<TypeA_Mma, TypeB_Mma, TypeAccumulate_,
-                                    TypeSF, cute::get<0>(TileShape{}),
-                                    cute::get<1>(TileShape{}), KSFVecSize,
-                                    cute::UMMA::Major::K, cute::UMMA::Major::K>,
-            cute::SM100_MMA_MXF4_2x1SM_SS<
-                TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
-                cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
-                KSFVecSize, cute::UMMA::Major::K, cute::UMMA::Major::K>>,
-        cute::conditional_t<
-            KNumCTA == 1,
-            cute::SM100_MMA_MXF8F6F4_SS<
-                TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+            cute::SM100_MMA_F16BF16_SS<
+                TypeA_Mma, TypeB_Mma, TypeAccumulate_,
                 cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
                 cute::UMMA::Major::K, cute::UMMA::Major::K>,
-            cute::SM100_MMA_MXF8F6F4_2x1SM_SS<
-                TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+            cute::SM100_MMA_F16BF16_2x1SM_SS<
+                TypeA_Mma, TypeB_Mma, TypeAccumulate_,
                 cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
-                cute::UMMA::Major::K, cute::UMMA::Major::K>>>;
+                cute::UMMA::Major::K, cute::UMMA::Major::K>>,
+        cute::conditional_t<
+            KIsFP4,
+            cute::conditional_t<
+                KNumCTA == 1,
+                cute::SM100_MMA_MXF4_SS<
+                    TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+                    cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
+                    KSFVecSize, cute::UMMA::Major::K, cute::UMMA::Major::K>,
+                cute::SM100_MMA_MXF4_2x1SM_SS<
+                    TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+                    cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
+                    KSFVecSize, cute::UMMA::Major::K, cute::UMMA::Major::K>>,
+            cute::conditional_t<
+                KNumCTA == 1,
+                cute::SM100_MMA_MXF8F6F4_SS<
+                    TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+                    cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
+                    cute::UMMA::Major::K, cute::UMMA::Major::K>,
+                cute::SM100_MMA_MXF8F6F4_2x1SM_SS<
+                    TypeA_Mma, TypeB_Mma, TypeAccumulate_, TypeSF,
+                    cute::get<0>(TileShape{}), cute::get<1>(TileShape{}),
+                    cute::UMMA::Major::K, cute::UMMA::Major::K>>>>;
     using TiledMma = decltype(cute::make_tiled_mma(MMA_T{}));
 
     CUTE_STATIC_ASSERT_V(cute::evenly_divides(TileShape{},
@@ -219,10 +348,33 @@ struct GemmKernelTraits {
                          "Static cluster shape used: TileShape should be "
                          "evenly divided by TiledMma");
 
-    // An unaligned-N tile (see IsSfbUnaligned) reads its scale as a run of
-    // 128-row atoms, so its SF MMA atom is 128 wide, in the tile's own recipe.
+    // BF16 uses a type-only MXF4 SF atom: 64/16 matches the 4-in-K layout.
+    // A fixed dummy tile keeps block-scaled constraints out of BF16 tiles.
+    static constexpr int KSFDummyM = KNumCTA == 1 ? 128 : 256;
+    using SFTileShape = cute::conditional_t<
+        KIsBF16,
+        cute::Shape<cute::Int<KSFDummyM>, cute::Int<128>, cute::Int<64>>,
+        TileShape>;
+    using DummySFMma_T = cute::conditional_t<
+        KNumCTA == 1,
+        cute::SM100_MMA_MXF4_SS<cutlass::float_e2m1_t, cutlass::float_e2m1_t,
+                                TypeAccumulate_, cutlass::float_ue4m3_t,
+                                cute::get<0>(SFTileShape{}),
+                                cute::get<1>(SFTileShape{}), 16,
+                                cute::UMMA::Major::K, cute::UMMA::Major::K>,
+        cute::SM100_MMA_MXF4_2x1SM_SS<
+            cutlass::float_e2m1_t, cutlass::float_e2m1_t, TypeAccumulate_,
+            cutlass::float_ue4m3_t, cute::get<0>(SFTileShape{}),
+            cute::get<1>(SFTileShape{}), 16, cute::UMMA::Major::K,
+            cute::UMMA::Major::K>>;
+    using TiledMmaForSF =
+        cute::conditional_t<KIsBF16, decltype(make_tiled_mma(DummySFMma_T{})),
+                            TiledMma>;
+
+    // Unaligned-N SFB uses 128-row atoms, independent of the GEMM tile width.
     using MMA_SF_T = cute::conditional_t<
-        SwapAB || KBlockN % 128 == 0, typename TiledMma::MMA_ScaleFactor,
+        KIsBF16 || SwapAB || KBlockN % 128 == 0,
+        typename TiledMmaForSF::MMA_ScaleFactor,
         cute::conditional_t<
             KIsFP4,
             cute::SM100_MMA_MXF4_SS<TypeA_Mma, TypeB_Mma, TypeAccumulate_,
@@ -237,23 +389,30 @@ struct GemmKernelTraits {
         cute::Layout<cute::Shape<cute::_1, cute::_1, cute::_1>>,
         cute::Tile<cute::Underscore, cute::Underscore, cute::Underscore>>;
 
+    using FrgTypeSFA = typename TiledMmaForSF::FrgTypeSFA;
+    using FrgTypeSFB = typename TiledMmaForSF::FrgTypeSFB;
+
     using AtomThrShapeMNK =
         cute::Shape<decltype(cute::shape<0>(
                         typename TiledMma::ThrLayoutVMNK{})),
                     cute::_1, cute::_1>;
     using CtaShape_MNK =
         decltype(cute::shape_div(TileShape{}, AtomThrShapeMNK{}));
+    using SFCtaShape_MNK =
+        decltype(cute::shape_div(SFTileShape{}, AtomThrShapeMNK{}));
 
-    static constexpr uint32_t SFVectorSize = TiledMma::SFVecSize;
+    static constexpr uint32_t SFVectorSize = TiledMmaForSF::SFVecSize;
     using Sm1xxBlkScaledConfig =
         cutlass::detail::Sm1xxBlockScaledConfig<SFVectorSize>;
     using Blk_MN = typename Sm1xxBlkScaledConfig::Blk_MN;
     static constexpr bool IsCtaNSmall =
         cute::size<1>(CtaShape_MNK{}) < Blk_MN{};
     static constexpr int IsCtaN64 = cute::size<1>(CtaShape_MNK{}) == 64;
+    // Unaligned SFB uses a whole-atom load window and an offset MMA address.
+    // One TMEM column covers 32 SF rows.
     static constexpr bool IsSfbUnaligned =
-        !KIsFP4 && (!SwapAB || KernelConfig_::KSwapSfbRun) && KBlockN > 128 &&
-        KBlockN % 128 != 0;
+        !KIsBF16 && !KIsFP4 && (!SwapAB || KernelConfig_::KSwapSfbRun) &&
+        KBlockN > 128 && KBlockN % 128 != 0;
     static_assert(!IsSfbUnaligned || KBlockN % 32 == 0,
                   "unaligned SFB tiles need KBlockN % 32 == 0");
     // Used when BLOCK_N=224.
@@ -273,14 +432,14 @@ struct GemmKernelTraits {
     static int constexpr CTA_N_SF =
         IsSfbUnaligned
             ? KSfbLoadN
-            : int(cutlass::ceil_div(cute::size<1>(CtaShape_MNK{}), Blk_MN{}) *
+            : int(cutlass::ceil_div(cute::size<1>(SFCtaShape_MNK{}), Blk_MN{}) *
                   Blk_MN{});
 
     using TileShape_SF = decltype(cute::make_shape(
-        cute::get<0>(CtaShape_MNK{}),
+        cute::get<0>(SFCtaShape_MNK{}),
         cute::Int<CTA_N_SF>{} *
-            cute::shape<2>(typename TiledMma::ThrLayoutVMNK()),
-        cute::get<2>(TileShape{})));
+            cute::shape<2>(typename TiledMmaForSF::ThrLayoutVMNK()),
+        cute::get<2>(SFTileShape{})));
     using MmaShapeA_MK = decltype(cute::partition_shape_A(
         TiledMma{}, cute::make_shape(cute::size<0>(TileShape{}),
                                      cute::size<2>(TileShape{}))));
@@ -318,12 +477,16 @@ struct GemmKernelTraits {
     using LayoutSFB = decltype(Sm1xxBlkScaledConfig::deduce_layoutSFB());
 
     using SmemLayoutAtomSFA =
-        decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFA(TiledMma{},
-                                                             TileShape{}));
-    using SmemLayoutAtomSFB =
+        decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFA(TiledMmaForSF{},
+                                                             SFTileShape{}));
+    using SmemLayoutAtomSFB = cute::conditional_t<
+        IsSfbUnaligned,
         decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFB(
-            TiledMma{}, cute::Shape<cute::Int<KBlockM>, cute::Int<CTA_N_SF>,
-                                    cute::Int<KBlockK>>{}));
+            TiledMmaForSF{},
+            cute::Shape<cute::Int<KBlockM>, cute::Int<CTA_N_SF>,
+                        cute::Int<KBlockK>>{})),
+        decltype(Sm1xxBlkScaledConfig::deduce_smem_layoutSFB(TiledMmaForSF{},
+                                                             SFTileShape{}))>;
 
     using SmemLayoutSFA = decltype(cute::make_layout(
         cute::append(cute::shape(SmemLayoutAtomSFA{}),
@@ -375,10 +538,10 @@ struct GemmKernelTraits {
             128) cute::ArrayEngine<TypeA_Smem, cute::cosize_v<SmemLayoutA>> A;
         alignas(
             128) cute::ArrayEngine<TypeB_Smem, cute::cosize_v<SmemLayoutB>> B;
-        alignas(
-            128) cute::ArrayEngine<TypeSF, cute::cosize_v<SmemLayoutSFA>> SFA;
-        alignas(
-            128) cute::ArrayEngine<TypeSF, cute::cosize_v<SmemLayoutSFB>> SFB;
+        alignas(128) cute::ArrayEngine<
+            TypeSF, KIsBF16 ? 0 : cute::cosize_v<SmemLayoutSFA>> SFA;
+        alignas(128) cute::ArrayEngine<
+            TypeSF, KIsBF16 ? 0 : cute::cosize_v<SmemLayoutSFB>> SFB;
         // Zero-sized unless AddBias.
         alignas(128) cute::ArrayEngine<
             TypeC, AddBias ? cute::cosize_v<SmemLayoutBiasC> : 0> C;
@@ -419,9 +582,8 @@ struct GemmKernelTraits {
             typename AccumulatorPipeline::SharedStorage;
         alignas(16) AccumulatorPipelineStorage accumulator;
 
-        // Pair-UMMA overlap: the peer CTA's overlap WG must finish T2R before
-        // the leader issues the next UMMA; the leader's NamedBarrier cannot see
-        // it, so the peer arrives on this cluster barrier.
+        // The peer overlap WG must finish T2R before the next UMMA;
+        // the leader's NamedBarrier cannot synchronize it.
         alignas(8) typename cutlass::arch::ClusterBarrier::ValueType
             overlap_cluster_bar;
 
@@ -431,8 +593,9 @@ struct GemmKernelTraits {
             sf_full[KSfFullStages];
     };
 
-    static constexpr bool KActRowTma =
-        KernelType == KernelMode::Batch && SwapAB && IsPairUmma && !KIsFP4;
+    static constexpr bool KActRowTma = KernelType == KernelMode::Batch &&
+                                       SwapAB && IsPairUmma && !KIsFP4 &&
+                                       !KIsBF16;
     static constexpr int KActRowAlign = std::gcd(KBlockN, mxfp8::kAtomRows);
 
     static constexpr int KCtaRows = KBlockM / KNumCTA;
@@ -459,7 +622,7 @@ struct GemmKernelTraits {
     static constexpr bool KEpiStageFits =
         KEpiStageOffset + KEpiStageBytes <=
         cutlass::arch::sm100_smem_capacity_bytes;
-    static constexpr bool KSwapStaged = SwapAB && KEpiStageFits;
+    static constexpr bool KSwapStaged = SwapAB && !KIsBF16 && KEpiStageFits;
     static constexpr int KSmemBytes = KSwapStaged || KQuantD
                                           ? KEpiStageOffset + KEpiStageBytes
                                           : (int)sizeof(SharedStorage);

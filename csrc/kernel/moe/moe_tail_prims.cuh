@@ -24,6 +24,10 @@
 namespace halops::moe {
 namespace tail {
 
+inline constexpr int kVectorBytes = 16;
+inline constexpr int kElementsPerVector =
+    kVectorBytes / sizeof(DataType::ElementOut);
+
 template <int N>
 struct alignas(sizeof(__nv_bfloat162) * N) Vec {
     __nv_bfloat162 d[N];
@@ -40,6 +44,8 @@ struct alignas(sizeof(__nv_bfloat162) * N) Vec {
 };
 
 using Vec16 = Vec<4>;
+static_assert(sizeof(Vec16) == kVectorBytes,
+              "tail vectors must match the 16B memory operations");
 
 template <typename To, typename From>
 __device__ __forceinline__ To cast(const From&);

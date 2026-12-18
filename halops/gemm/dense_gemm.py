@@ -44,8 +44,8 @@ def interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
 def dense_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
-    sfa: torch.Tensor,
-    sfb: torch.Tensor,
+    sfa: Optional[torch.Tensor],
+    sfb: Optional[torch.Tensor],
     output: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     alpha: Optional[torch.Tensor] = None,
@@ -57,7 +57,7 @@ def dense_gemm(
     situ_beta: float = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
 ) -> None:
-    """Dense GEMM on Blackwell SM100 tensor cores.
+    """Dense GEMM on SM100 tensor cores.
 
     Computes ``output = input @ weight^T + bias``. Supports FP8 (W8A8-MXFP8) and
     FP4 (W4A4) quantized GEMM via CUTLASS, where the FP4 recipe is selected
@@ -87,8 +87,9 @@ def dense_gemm(
         alpha: Optional float32 scaling factor with shape [1]. Required for
             ``w4a4-nvfp4``; not accepted for ``w4a4-mxfp4``.
         sm_count: Number of SMs to use (-1 for all available).
-        mode: Quantization mode: ``"w8a8-mxfp8"``, ``"w4a4-mxfp4"`` or
-            ``"w4a4-nvfp4"``.
+        mode: ``"w8a8-mxfp8"``, ``"w4a4-mxfp4"`` or ``"w4a4-nvfp4"`` for
+            quantized GEMM, or ``"bf16"`` for native BF16 GEMM (no
+            quantization; pass ``sfa=None, sfb=None``).
         use_pdl: Enable Programmatic Dependent Launch (on by default).
         epilogue: ``EpilogueOp.Identity``, ``EpilogueOp.Sigmoid`` (bfloat16
             ``sigmoid(input @ weight^T + bias)``) or ``EpilogueOp.SituQuant``

@@ -19,7 +19,6 @@
 
 namespace halops {
 
-#if 0  // TEMP: only group_wise_quant and the MoE kernel are built.
 void WriteCacheKVEncoder(
     const torch::Tensor& qkv_input, const torch::Tensor& cu_seq_q,
     const torch::Tensor& cu_seq_k, const torch::Tensor& rotary_embs,
@@ -73,8 +72,9 @@ void DecoderAttention(
     const int mtp_steps, const std::string& cache_quant_type_str);
 
 void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const torch::Tensor& sfa, const torch::Tensor& sfb,
-               torch::Tensor& output, const std::optional<torch::Tensor>& bias,
+               const std::optional<torch::Tensor>& sfa,
+               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+               const std::optional<torch::Tensor>& bias,
                const std::optional<torch::Tensor>& alpha, const int sm_count,
                const std::string& mode, const bool use_pdl,
                const EpilogueOp epilogue,
@@ -83,7 +83,8 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                const std::optional<double> situ_linear_beta);
 
 void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
-                     const torch::Tensor& sfa, const torch::Tensor& sfb,
+                     const std::optional<torch::Tensor>& sfa,
+                     const std::optional<torch::Tensor>& sfb,
                      const torch::Tensor& masked_m, torch::Tensor& output,
                      const std::optional<torch::Tensor>& bias,
                      const std::optional<torch::Tensor>& alpha,
@@ -91,16 +92,18 @@ void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
                      const std::string& mode);
 
 void GroupContiguousGemm(const torch::Tensor& input,
-                         const torch::Tensor& weight, const torch::Tensor& sfa,
-                         const torch::Tensor& sfb,
+                         const torch::Tensor& weight,
+                         const std::optional<torch::Tensor>& sfa,
+                         const std::optional<torch::Tensor>& sfb,
                          const torch::Tensor& expert_ids, torch::Tensor& output,
                          const std::optional<torch::Tensor>& bias,
                          const std::optional<torch::Tensor>& alpha,
                          const int sm_count, const std::string& mode);
 
 void BatchGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const torch::Tensor& sfa, const torch::Tensor& sfb,
-               torch::Tensor& output, const std::optional<torch::Tensor>& bias,
+               const std::optional<torch::Tensor>& sfa,
+               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+               const std::optional<torch::Tensor>& bias,
                const std::optional<torch::Tensor>& alpha, const int sm_count,
                const std::string& mode, const EpilogueOp epilogue,
                const std::optional<torch::Tensor>& output_sf,
@@ -117,14 +120,11 @@ void LowLatencyMmaGemm(const torch::Tensor& input, const torch::Tensor& weight,
                        const int sm_count, const bool use_pdl,
                        const bool use_sigmoid);
 
-#endif
-
 std::vector<torch::Tensor> GroupWiseQuant(
     const torch::Tensor& input, const std::string& mode, const bool use_swizzle,
     const bool use_pdl, const std::optional<torch::Tensor>& output_quant,
     const std::optional<torch::Tensor>& output_sf);
 
-#if 0
 std::vector<torch::Tensor> RmsNormQuant(const torch::Tensor& input,
                                         const torch::Tensor& weight,
                                         const double eps,
@@ -136,7 +136,8 @@ std::vector<torch::Tensor> VhaPostmixQuant(
     const torch::Tensor& freqs, const torch::Tensor& positions,
     const int64_t groups, const bool group_major, const bool use_pdl,
     const std::optional<torch::Tensor>& output_quant,
-    const std::optional<torch::Tensor>& output_sf);
+    const std::optional<torch::Tensor>& output_sf, const bool pad_group_rows,
+    const std::optional<torch::Tensor>& clear_flags);
 
 std::vector<torch::Tensor> MegaLlMhc(
     const torch::Tensor& x, const torch::Tensor& residual,
@@ -147,6 +148,68 @@ std::vector<torch::Tensor> MegaLlMhc(
     double hc_post_mult_value, int64_t sinkhorn_repeat, double norm_eps,
     bool mhc_align_fleet, const std::optional<torch::Tensor>& shared,
     bool use_pdl, bool use_swizzle, int64_t token_tiles);
+torch::Tensor DecodePairMla(
+    const torch::Tensor& q, const torch::Tensor& k_cache,
+    const torch::Tensor& indices, const torch::Tensor& lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const int64_t tokens_per_req,
+    const std::optional<torch::Tensor>& c128_k_cache,
+    const std::optional<torch::Tensor>& c128_indices,
+    const std::optional<torch::Tensor>& c128_lengths,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const std::optional<torch::Tensor>& swa_k_cache,
+    const std::optional<torch::Tensor>& swa_indices,
+    const std::optional<torch::Tensor>& swa_lengths, const bool shared_topk,
+    const bool shared_swa);
+
+torch::Tensor PrefillPairMla(
+    const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+    const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
+    const torch::Tensor& c128_k_cache, const torch::Tensor& c128_indices,
+    const torch::Tensor& c128_lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
+    const bool use_pdl, const int64_t swa_shift,
+    const std::optional<torch::Tensor>& q_positions,
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
+
+std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
+    const torch::Tensor& q, const torch::Tensor& swa_k_cache,
+    const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
+    const torch::Tensor& c128_k_cache, const torch::Tensor& c128_indices,
+    const torch::Tensor& c128_lengths,
+    const std::optional<torch::Tensor>& attn_sink, const double softmax_scale,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
+    const torch::Tensor& mix, const torch::Tensor& postmix_freqs,
+    const torch::Tensor& postmix_positions, const int64_t groups,
+    const bool group_major, const bool use_pdl, const int64_t swa_shift,
+    const std::optional<torch::Tensor>& q_positions,
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
+
+torch::Tensor DecodeWideSparseMla(
+    const torch::Tensor& q, const torch::Tensor& kv_cache,
+    const torch::Tensor& lowrank_cache, const torch::Tensor& indices,
+    const double softmax_scale,
+    const std::optional<torch::Tensor>& topk_lengths,
+    const std::optional<torch::Tensor>& attn_sink,
+    const std::optional<torch::Tensor>& q_rope,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const std::optional<bool>& evict_first, const bool l2_swizzle,
+    const int64_t max_ctas);
+
+torch::Tensor PrefillWideSparseMla(
+    const torch::Tensor& q, const torch::Tensor& k_c,
+    const torch::Tensor& k_lowrank, const torch::Tensor& k_rope,
+    const torch::Tensor& indices, const double softmax_scale,
+    const std::optional<torch::Tensor>& topk_lengths,
+    const std::optional<torch::Tensor>& attn_sink,
+    const std::optional<torch::Tensor>& q_rope,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const int64_t max_ctas);
+
+torch::Tensor GatherUnpackLowrank128(
+    const torch::Tensor& lowrank_buf,
+    const std::optional<torch::Tensor>& row_map);
 
 std::vector<torch::Tensor> PrefillPermuteToMaskedGemm(
     const torch::Tensor& x, const torch::Tensor& scale,
@@ -210,7 +273,13 @@ void MlaOutputProj(const torch::Tensor& wo_a_weight,
                    const torch::Tensor& wo_b_sf, torch::Tensor& out,
                    const torch::Tensor& workspace);
 
-#endif
+torch::Tensor GatedOutputProj(
+    const torch::Tensor& xq, const torch::Tensor& xsf,
+    const torch::Tensor& wo_a_weight, const torch::Tensor& wo_a_sf,
+    const torch::Tensor& gate, const torch::Tensor& wo_b_weight,
+    const torch::Tensor& wo_b_sf, torch::Tensor& out,
+    const torch::Tensor& olora_fp8, const torch::Tensor& olora_sf,
+    const torch::Tensor& flags, const bool use_pdl, const bool clear_flags);
 
 void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& expert_up_weights,
@@ -245,7 +314,6 @@ int64_t GetWorkspaceSize(int64_t max_tokens);
 
 pybind11::dict GetKernelTimer(const int lane);
 
-#if 0
 std::vector<torch::Tensor> SigmoidGateMulGroupQuant(const torch::Tensor& o,
                                                     const torch::Tensor& gate,
                                                     const bool use_pdl);
@@ -270,18 +338,22 @@ torch::Tensor MhcPostHcMean(const torch::Tensor& x,
                             const torch::Tensor& residual,
                             const torch::Tensor& post,
                             const torch::Tensor& comb, const bool use_pdl);
-#endif
+
+std::vector<torch::Tensor> FusedHcHead(const torch::Tensor& x,
+                                       const torch::Tensor& hc_fn,
+                                       const torch::Tensor& hc_scale,
+                                       const torch::Tensor& hc_base,
+                                       double norm_eps, double hc_eps,
+                                       bool return_mean, bool use_pdl);
 
 }  // namespace halops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-#if 0
     m.def("write_cache_kv_encoder", &halops::WriteCacheKVEncoder);
     m.def("write_cache_kv_decoder", &halops::WriteCacheKVDecoder);
     m.def("get_qk_token", &halops::GetQKToken);
     m.def("encoder_attention", &halops::EncoderAttention);
     m.def("decoder_attention", &halops::DecoderAttention);
-#endif
 
     py::enum_<halops::EpilogueOp>(m, "EpilogueOp")
         .value("Identity", halops::EpilogueOp::Identity)
@@ -290,7 +362,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .value("Sigmoid", halops::EpilogueOp::Sigmoid)
         .value("SituQuant", halops::EpilogueOp::SituQuant)
         .value("SigmoidGateMulQuant", halops::EpilogueOp::SigmoidGateMulQuant);
-#if 0
     m.def("dense_gemm", &halops::DenseGemm, py::arg("input"), py::arg("weight"),
           py::arg("sfa"), py::arg("sfb"), py::arg("output"), py::arg("bias"),
           py::arg("alpha"), py::arg("sm_count"), py::arg("mode"),
@@ -311,13 +382,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("input2"), py::arg("weight2"), py::arg("sfa2"),
           py::arg("sfb2"), py::arg("output2"), py::arg("sm_count"),
           py::arg("use_pdl") = true, py::arg("use_sigmoid") = false);
-#endif
-
     m.def("group_wise_quant", &halops::GroupWiseQuant, py::arg("input"),
           py::arg("mode"), py::arg("use_swizzle") = true,
           py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
           py::arg("output_sf") = py::none());
-#if 0
     m.def("rms_norm_quant", &halops::RmsNormQuant, py::arg("input"),
           py::arg("weight"), py::arg("eps"), py::arg("use_swizzle") = true,
           py::arg("use_pdl") = true);
@@ -330,11 +398,63 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mla_attention", &halops::MlaAttention);
     m.def("combine_with_rope_quant", &halops::CombineWithRopeQuant);
     m.def("mla_output_proj", &halops::MlaOutputProj);
+    m.def("gated_output_proj", &halops::GatedOutputProj, py::arg("xq"),
+          py::arg("xsf"), py::arg("wo_a_weight"), py::arg("wo_a_sf"),
+          py::arg("gate"), py::arg("wo_b_weight"), py::arg("wo_b_sf"),
+          py::arg("out"), py::arg("olora_fp8"), py::arg("olora_sf"),
+          py::arg("flags"), py::arg("use_pdl") = true,
+          py::arg("clear_flags") = false);
     m.def("vha_postmix_quant", &halops::VhaPostmixQuant, py::arg("o"),
           py::arg("mix"), py::arg("freqs"), py::arg("positions"),
           py::arg("groups"), py::arg("group_major") = true,
           py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
-          py::arg("output_sf") = py::none());
+          py::arg("output_sf") = py::none(), py::arg("pad_group_rows") = false,
+          py::arg("clear_flags") = py::none());
+    m.def("prefill_pair_mla", &halops::PrefillPairMla, py::arg("q"),
+          py::arg("swa_k_cache"), py::arg("swa_indices"),
+          py::arg("swa_lengths"), py::arg("c128_k_cache"),
+          py::arg("c128_indices"), py::arg("c128_lengths"),
+          py::arg("attn_sink"), py::arg("softmax_scale"), py::arg("cu_seqlens"),
+          py::arg("cu_pairs"), py::arg("use_pdl") = true,
+          py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
+          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
+    m.def("prefill_pair_mla_postmix_quant", &halops::PrefillPairMlaPostmixQuant,
+          py::arg("q"), py::arg("swa_k_cache"), py::arg("swa_indices"),
+          py::arg("swa_lengths"), py::arg("c128_k_cache"),
+          py::arg("c128_indices"), py::arg("c128_lengths"),
+          py::arg("attn_sink"), py::arg("softmax_scale"), py::arg("cu_seqlens"),
+          py::arg("cu_pairs"), py::arg("mix"), py::arg("postmix_freqs"),
+          py::arg("postmix_positions"), py::arg("groups") = 8,
+          py::arg("group_major") = true, py::arg("use_pdl") = true,
+          py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
+          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
+    m.def("decode_pair_mla", &halops::DecodePairMla, py::arg("q"),
+          py::arg("k_cache"), py::arg("indices"), py::arg("lengths"),
+          py::arg("attn_sink"), py::arg("softmax_scale"),
+          py::arg("tokens_per_req"), py::arg("c128_k_cache") = py::none(),
+          py::arg("c128_indices") = py::none(),
+          py::arg("c128_lengths") = py::none(), py::arg("out") = py::none(),
+          py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("swa_k_cache") = py::none(),
+          py::arg("swa_indices") = py::none(),
+          py::arg("swa_lengths") = py::none(), py::arg("shared_topk") = false,
+          py::arg("shared_swa") = false);
+    m.def("decode_wide_sparse_mla", &halops::DecodeWideSparseMla, py::arg("q"),
+          py::arg("kv_cache"), py::arg("lowrank_cache"), py::arg("indices"),
+          py::arg("softmax_scale"), py::arg("topk_lengths") = py::none(),
+          py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
+          py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("evict_first") = py::none(), py::arg("l2_swizzle") = true,
+          py::arg("max_ctas") = 0);
+    m.def("prefill_wide_sparse_mla", &halops::PrefillWideSparseMla,
+          py::arg("q"), py::arg("k_c"), py::arg("k_lowrank"), py::arg("k_rope"),
+          py::arg("indices"), py::arg("softmax_scale"),
+          py::arg("topk_lengths") = py::none(),
+          py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
+          py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("max_ctas") = 0);
+    m.def("gather_unpack_lowrank_128", &halops::GatherUnpackLowrank128,
+          py::arg("lowrank_buf"), py::arg("row_map") = py::none());
 
     m.def("megallmhc", &halops::MegaLlMhc, py::arg("x"), py::arg("residual"),
           py::arg("post"), py::arg("comb"), py::arg("fn"), py::arg("hc_scale"),
@@ -344,7 +464,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("norm_eps"), py::arg("mhc_align_fleet") = false,
           py::arg("shared") = py::none(), py::arg("use_pdl") = true,
           py::arg("use_swizzle") = false, py::arg("token_tiles") = 4);
-#endif
 
     m.def("mega_ll_moe", &halops::MegaLLMoE);
     m.def("moe_get_kernel_timer", &halops::GetKernelTimer, py::arg("lane") = 0);
@@ -353,10 +472,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("moe_get_workspace_size", &halops::GetWorkspaceSize,
           py::arg("max_tokens") = 0);
 
-#if 0
     m.def("sigmoid_gate_mul_group_quant", &halops::SigmoidGateMulGroupQuant);
     m.def("fused_all_reduce_mhc", &halops::FusedAllReduceMhc);
     m.def("mhc_sinkhorn", &halops::MhcSinkhorn);
     m.def("mhc_post_hc_mean", &halops::MhcPostHcMean);
-#endif
+    m.def("fused_hc_head", &halops::FusedHcHead, py::arg("x"), py::arg("hc_fn"),
+          py::arg("hc_scale"), py::arg("hc_base"), py::arg("norm_eps") = 1e-6,
+          py::arg("hc_eps") = 1e-6, py::arg("return_mean") = false,
+          py::arg("use_pdl") = true);
 }

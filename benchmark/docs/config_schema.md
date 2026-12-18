@@ -38,7 +38,7 @@
 
 | 字段 | 必选 | 默认 | 说明 |
 |---|---|---|---|
-| `gpu_type` | 否 | `b200` | 选择 roofline 和带宽峰值参数，可选 `a100`/`h100`/`h100_pcie`/`h200`/`b200`；未知值回退 `b200`，不自动检测实际 GPU |
+| `gpu_type` | 否 | `sm100` | 选择 roofline 和带宽峰值参数，可选 `sm80`/`sm90`/`sm100`；未知值回退 `sm100`，不自动检测实际 GPU |
 | `input_scale` | 否 | `2.0`/`1.0` | 随机输入的缩放系数（decode 默认 `2.0`，prefill 默认 `1.0`） |
 
 ## 场景字段
@@ -103,8 +103,19 @@
 
 普通参数：
 
-- `mode`（默认 `w8a8-mxfp8`）：支持 `w8a8-mxfp8` 和 `w4a4-nvfp4`（kernel 与 `group_wise_quant` 也支持 `w4a4-mxfp4`，但 benchmark 暂未生成对应的量化输入）。
+- `mode`（默认 `w8a8-mxfp8`）：支持 `w8a8-mxfp8`、`w4a4-nvfp4` 与原生 BF16 `bf16`（kernel 与 `group_wise_quant` 也支持 `w4a4-mxfp4`，但 benchmark 暂未生成对应的量化输入）。`bf16` 模式下不生成量化输入，`sfa`/`sfb` 为 `None`，且要求 `K` 为 `64` 的倍数。
 - `sm_count`（默认 `-1`）：`-1` 表示不限制 SM 数量。
+
+### `batch_gemm`
+
+遍历维度参数：
+
+- `shapes`（必选）：`[B, M, N, K]` 列表，每项生成一个 case；第 `b` 个 batch 计算 `input[b] @ weight[b]^T`。
+
+普通参数：
+
+- `mode`（默认 `bf16`）：当前仅支持原生 BF16 `bf16`，要求 `K` 为 `64` 的倍数。
+- `sm_count`（默认 `-1`）。
 
 ### `group_masked` 和 `group_contiguous`
 
@@ -114,7 +125,7 @@
 
 普通参数：
 
-- `mode`（默认 `w8a8-mxfp8`）：支持 `w8a8-mxfp8` 和 `w4a4-nvfp4`（grouped kernel 与 `group_wise_quant` 也支持 `w4a4-mxfp4`，但 benchmark 暂未生成对应的量化输入）。
+- `mode`（默认 `w8a8-mxfp8`）：支持 `w8a8-mxfp8`、`w4a4-nvfp4` 与原生 BF16 `bf16`（grouped kernel 与 `group_wise_quant` 也支持 `w4a4-mxfp4`，但 benchmark 暂未生成对应的量化输入）。`bf16` 模式要求 `K` 为 `64` 的倍数。
 - `sm_count`（默认 `-1`）。
 
 所有现有 GEMM 场景均要求 `K` 为 `32` 的倍数。
@@ -135,3 +146,5 @@
 - `backends`：`halops`。
 
 固定形状为 `hidden_size=4096`、`intermediate_size=512`、`latent_size=2048`、`num_experts=512`，配置其他形状会报错。
+
+原生 BF16 模式要求 `K` 为 `64` 的倍数。

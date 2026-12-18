@@ -265,7 +265,7 @@ def mega_ll_moe(
     shared_use_swizzle: bool = True,
     latent_use_swizzle: bool = False,
 ) -> None:
-    """MoE forward pass on Blackwell SM100, support latent.
+    """MoE forward pass on SM100, support latent.
 
     Runs the router, the latent down-projection, the routed experts' fused
     up/down projections and the shared expert for 1..16 tokens. The shipped
