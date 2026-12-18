@@ -93,6 +93,7 @@ struct TileSpec {
     bool short_k_224 =
         false;  // Persistent 224-wide pairs with power-of-two M tiles.
     int stagger_waves = 0;  // One store barrier per transition between waves.
+    bool mixed_n = false;  // Three 224-column waves and a 192-column tail.
     bool long_k_224 = false;  // Two M rows per group, B issued before A.
     bool direct_grid = false;  // One output tile per cluster.
     bool evict_b_first = false;  // Lower L2 retention priority on B loads.
@@ -252,6 +253,11 @@ struct StaggeredShortK224Tile : ShortK224Tile<Tile> {
 };
 
 template <class Tile>
+struct MixedShortKTile : StaggeredShortK224Tile<Tile> {
+    static constexpr bool KMixedN = true;
+};
+
+template <class Tile>
 struct EightWaveShortK224Tile : ShortK224Tile<Tile> {
     static constexpr unsigned KStoreTransitions = 7;
 };
@@ -268,10 +274,13 @@ template <MmaKind Kind, KernelMode Mode, TileSpec S,
 using ScheduledTile = cute::conditional_t<
     S.stagger_waves == 8, EightWaveShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
     cute::conditional_t<
-        S.stagger_waves == 4, StaggeredShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
-        cute::conditional_t<S.short_k_224,
-                            ShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
-                            GroupTile<Kind, Mode, S, Op>>>>;
+        S.mixed_n, MixedShortKTile<BaseTile<Kind, Mode, S, Op>>,
+        cute::conditional_t<
+            S.stagger_waves == 4,
+            StaggeredShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+            cute::conditional_t<S.short_k_224,
+                                ShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+                                GroupTile<Kind, Mode, S, Op>>>>>;
 
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
@@ -865,7 +874,13 @@ constexpr auto kBF16GroupedTmaEvictD = [] {
     return t;
 }();
 
-inline constexpr std::array<TileSpec, 58> kBF16Tiles = {
+constexpr auto kBF16MixedN = [] {
+    auto t = kBF16Staggered224;
+    t.mixed_n = true;
+    return t;
+}();
+
+inline constexpr std::array<TileSpec, 59> kBF16Tiles = {
     kBF16_256x256_pair,    kBF16_256x256_pair_p7,
     kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
     kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
@@ -891,7 +906,7 @@ inline constexpr std::array<TileSpec, 58> kBF16Tiles = {
     kDirect128x96EvictB, kDirect128x64EvictB, kDirect256x176,
     kBF16_256x176_pair, kBF16ShortK224, kBF16Staggered224,
     kBF16EightWave224, kDirectLongK224, kBF16TmaEvictD,
-    kBF16GroupedTmaEvictD,
+    kBF16GroupedTmaEvictD, kBF16MixedN,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {

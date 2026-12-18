@@ -92,8 +92,13 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
             cute::prefetch_tma_descriptor(
                 mainloop_params.tma_load_A.get_tma_descriptor());
         }
-        cute::prefetch_tma_descriptor(
-            mainloop_params.tma_load_B.get_tma_descriptor());
+        if constexpr (KernelTraits::KMixedN) {
+            cute::prefetch_tma_descriptor(&mainloop_params.sfb_run_desc);
+            cute::prefetch_tma_descriptor(&mainloop_params.act_row_desc);
+        } else {
+            cute::prefetch_tma_descriptor(
+                mainloop_params.tma_load_B.get_tma_descriptor());
+        }
         if constexpr (!KernelTraits::KIsBF16) {
             cute::prefetch_tma_descriptor(
                 mainloop_params.tma_load_SFA.get_tma_descriptor());
@@ -354,6 +359,11 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
         if constexpr (KernelTraits::KDualM) {
             TORCH_CHECK(params.m % KernelTraits::KScheduledM == 0,
                         "Dual-M GEMM requires whole M tiles");
+        }
+        if constexpr (KernelTraits::KMixedN) {
+            TORCH_CHECK(params.m == 2048 && params.n == 8192 &&
+                        params.k == 1024 && runtime_sm_count == 152,
+                        "Mixed BF16 tail requires 2048x8192x1024 on 76 pairs");
         }
         if constexpr (KernelTraits::KShortK224) {
             TORCH_CHECK(params.m % 256 == 0 && (params.m & (params.m - 1)) == 0,

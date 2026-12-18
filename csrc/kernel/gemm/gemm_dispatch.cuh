@@ -75,6 +75,10 @@ constexpr bool FitsShortK224(int m, int n, int k) {
            n <= 32768 && n % 256 == 0;
 }
 
+constexpr bool FitsMixedN(int m, int n, int k, int sm_count) {
+    return m == 2048 && n == 8192 && k == 1024 && sm_count == 152;
+}
+
 constexpr bool FitsStaggered224(int m, int n, int k) {
     return k == 1024 && ((m == 1024 && n == 16384) ||
                          (m == 2048 && n == 8192));
@@ -100,6 +104,10 @@ constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
                              KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
     if (kind == MmaKind::BF16) {
         const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
+        if (t.mixed_n && (mode != KernelMode::Dense ||
+                          !FitsMixedN(s.m, s.n, s.k, s.sm_count))) {
+            return false;
+        }
         return (!t.evict_d_first ||
                 (t.group_m == 16 ? FitsGroupedTmaEvictD(s.m, s.n, s.k)
                                  : FitsTmaEvictD(s.m, s.n, s.k))) &&
@@ -691,6 +699,7 @@ enum DenseTile : int {
     kPair256x176 = Bf16TileId(kBF16_256x176_pair),
     kShortK224 = Bf16TileId(kBF16ShortK224),
     kStaggered224 = Bf16TileId(kBF16Staggered224),
+    kMixedN = Bf16TileId(kBF16MixedN),
     kEightWave224 = Bf16TileId(kBF16EightWave224),
     kLongK224 = Bf16TileId(kDirectLongK224),
     kM64x128 = Bf16TileId(kBF16_64x128),
@@ -1190,6 +1199,7 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
         // 192-column tiles, require every pair to have equal work.
         const int tiles = (m / 256) * CeilDiv(n, kBF16_256x224_pair.block_n);
         const int waves = CeilDiv(tiles, pairs);
+        if (FitsMixedN(m, n, k, target)) return kMixedN;
         // 592 tiles on 76 pairs. The last 16 pairs finish after seven waves.
         if (waves == 8 && FitsEightWave224(m, n, k)) return kEightWave224;
         if (waves <= 4 && 100 * tiles >= 96 * waves * pairs) {
@@ -1249,7 +1259,7 @@ static_assert(SelectBalancedPair(4096, 1536, 4096, 148) == -1);
 static_assert(SelectBalancedPair(2048, 32768, 1024, 152) == kPair256x192);
 static_assert(SelectBalancedPair(2048, 32512, 1024, 152) == -1);
 static_assert(SelectBalancedPair(2048, 16384, 1024, 152) == kEightWave224);
-static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kStaggered224);
+static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kMixedN);
 static_assert(SelectBalancedPair(1024, 16384, 1024, 152) == kStaggered224);
 static_assert(SelectBalancedPair(2048, 8192, 1024, 148) == -1);
 static_assert(SelectBalancedPair(768, 16384, 1024, 152) == kPair256x224);
@@ -1272,7 +1282,7 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
         }
         const int balanced = SelectBalancedPair(m, n, k, target);
         if (balanced == kShortK224 || balanced == kStaggered224 ||
-            balanced == kEightWave224) {
+            balanced == kEightWave224 || balanced == kMixedN) {
             // Preserve the diagnostic N-fast override on the original tile.
             static const bool m_fast = [] {
                 const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");

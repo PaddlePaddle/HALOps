@@ -70,6 +70,7 @@ struct GemmKernelConfig {
     static constexpr bool KBF16TmaStore = false;
     static constexpr bool KEvictDFirst = false;
     static constexpr bool KShortK224 = false;
+    static constexpr bool KMixedN = false;
     static constexpr unsigned KStoreTransitions = 0;
     static constexpr bool KDirectGrid = false;
     static constexpr bool KLongK224 = false;

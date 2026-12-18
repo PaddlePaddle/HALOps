@@ -329,10 +329,15 @@ struct CollectiveMainloop {
             }
         }();
 
-        TMALoad_B tma_load_B = cute::make_tma_atom_B_sm100(
-            GmemTiledLoad{}, tensor_b,
-            cute::take<0, 3>(SmemLayoutB{}),
-            TileShape{}, TiledMma{}, cluster_layout_vmnk);
+        TMALoad_B tma_load_B = [&]() {
+            if constexpr (KernelTraits::KMixedN) {
+                return TMALoad_B{};
+            } else {
+                return cute::make_tma_atom_B_sm100(
+                    GmemTiledLoad{}, tensor_b, cute::take<0, 3>(SmemLayoutB{}),
+                    TileShape{}, TiledMma{}, cluster_layout_vmnk);
+            }
+        }();
 
         // BF16: SF pointers are null, so return default-constructed atoms.
         if constexpr (KIsBF16) {
@@ -345,6 +350,21 @@ struct CollectiveMainloop {
                                  {KernelTraits::KBlockK, KRowsA},
                                  CU_TENSOR_MAP_SWIZZLE_128B, "BF16 dual-M A");
             }
+            // Reuse the two unused BF16 descriptors (sfb_run_desc,
+            // act_row_desc) for the full and narrow B boxes respectively.
+            cute::TmaDescriptor full_b{}, tail_b{};
+            if constexpr (KernelTraits::KMixedN) {
+                const auto encode_b = [&](cute::TmaDescriptor& desc, unsigned rows) {
+                    EncodeTmaDesc<2>(
+                        &desc, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, args.ptr_b,
+                        {cuuint64_t(k), cuuint64_t(cute::size<0>(args.layout_B))},
+                        {cuuint64_t(k) * sizeof(TypeB)},
+                        {KernelTraits::KBlockK, rows},
+                        CU_TENSOR_MAP_SWIZZLE_128B, "BF16 mixed B");
+                };
+                encode_b(full_b, 112);
+                encode_b(tail_b, 96);
+            }
             return {args.layout_A,
                     args.layout_B,
                     args.layout_SFA,
@@ -353,9 +373,9 @@ struct CollectiveMainloop {
                     tma_load_B,
                     TMALoad_SFA{},
                     TMALoad_SFB{},
-                    cute::TmaDescriptor{},
+                    full_b,
                     a_run_desc,
-                    cute::TmaDescriptor{},
+                    tail_b,
                     args.m,
                     k,
                     args.num_experts};
@@ -730,7 +750,22 @@ struct CollectiveMainloop {
             const uint32_t k_hi = scheduler.k_end();
 #pragma unroll (KernelTraits::KDirectGrid ? 2 : 0)
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
-                ab_pipeline.producer_acquire(mainloop_pipe_producer_state);
+                if constexpr (KernelTraits::KMixedN) {
+                    // PipelineTmaAsync::producer_acquire assumes a fixed byte
+                    // count. Keep its phase and leader rules, but account for
+                    // both CTAs' actual TMA boxes on this wave.
+                    const auto& state = mainloop_pipe_producer_state;
+                    auto& pipe = shared_storage.mainloop;
+                    pipe.empty_barrier_[state.index()].wait(state.phase());
+                    if (blockIdx.x == 0 && (threadIdx.x & 31) == 0) {
+                        const uint32_t cols = scheduler.mixed_tail() ? 192 : 224;
+                        pipe.full_barrier_[state.index()].arrive_and_expect_tx(
+                            TmaTransactionBytesA + cols * KernelTraits::KBlockK *
+                                                       sizeof(TypeB));
+                    }
+                } else {
+                    ab_pipeline.producer_acquire(mainloop_pipe_producer_state);
+                }
                 BarrierType* tma_barrier = ab_pipeline.producer_get_barrier(
                     mainloop_pipe_producer_state);
                 prologue_stage_idx = mainloop_pipe_producer_state.index();
@@ -766,7 +801,23 @@ struct CollectiveMainloop {
                     };
                     constexpr bool load_b_first =
                         KernelTraits::KStaggerStores || KernelTraits::KLongK224;
-                    if constexpr (load_b_first) {
+                    if constexpr (KernelTraits::KMixedN) {
+                        // Keep the full shared-memory stage stride. Only
+                        // the last wave uses 96 rows per CTA instead of 112.
+                        static_assert(kBStageRows == 112);
+                        const bool tail = scheduler.mixed_tail();
+                        cute::SM100_TMA_2SM_LOAD_2D::copy(
+                            tail ? &mainloop_params.act_row_desc
+                                 : &mainloop_params.sfb_run_desc,
+                            reinterpret_cast<uint64_t*>(tma_barrier),
+                            static_cast<uint64_t>(
+                                cute::TMA::CacheHintSm100::EVICT_FIRST),
+                            shared_storage.B.begin() + prologue_stage_idx *
+                                kBStageRows * KernelTraits::KBlockK,
+                            k_tile_id * KernelTraits::KBlockK,
+                            scheduler.column_begin() +
+                                blockIdx.x * (tail ? 96 : 112));
+                    } else if constexpr (load_b_first) {
                         issue_b();
                     }
                     bool a_issued = false;
@@ -1039,6 +1090,11 @@ struct CollectiveMainloop {
                 }
             }();
 
+            if constexpr (KernelTraits::KMixedN) {
+                // Only the N field changes. The K-major descriptors and
+                // the two full-size TMEM accumulator slots stay in place.
+                tiled_mma.idesc_.n_dim_ = (scheduler.mixed_tail() ? 192 : 224) >> 3;
+            }
             tiled_mma.accumulate_ = cute::UMMA::ScaleOut::Zero;
 
             const uint32_t k_lo = scheduler.k_begin();

@@ -422,8 +422,8 @@ class CollectiveEpilogue {
     static constexpr int KAccColsPerOut = KernelTraits::KAccColsPerOut;
     static constexpr int KEpilogueWgs = KernelTraits::KEpilogueWarpGroupCount;
 
-    // A 224-column pair assigns 112 contiguous columns to each warp group.
-    // Read all three TMEM segments before releasing the accumulator. A later
+    // Each warp group owns 112 columns, or 96 on a mixed-width tail.
+    // Read all live TMEM segments before releasing the accumulator. A later
     // MMA can then reuse the stage while this warp converts and stores BF16.
     CUTLASS_DEVICE static void store_short_k_224(
         uint32_t acc, AccumulatorPipeline& pipeline,
@@ -435,8 +435,11 @@ class CollectiveEpilogue {
             acc, reinterpret_cast<uint32_t(&)[64]>(words[0]));
         copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b32x>(
             acc + 64, reinterpret_cast<uint32_t(&)[32]>(words[64]));
-        copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
-            acc + 96, reinterpret_cast<uint32_t(&)[16]>(words[96]));
+        const bool narrow = KernelTraits::KMixedN && tile == 3;
+        if (!narrow) {
+            copy_to_regs<cute::SM100_TMEM_LOAD_32dp32b16x>(
+                acc + 96, reinterpret_cast<uint32_t(&)[16]>(words[96]));
+        }
         cutlass::arch::fence_view_async_tmem_load();
         pipeline.consumer_release(state);
         ++state;
@@ -451,7 +454,7 @@ class CollectiveEpilogue {
 
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j < 112; j += 16) {
-            if (col + j + 16 <= n) {
+            if ((!narrow || j < 96) && col + j + 16 <= n) {
                 uint32_t v[8];
                 CUTLASS_PRAGMA_UNROLL
                 for (int q = 0; q < 8; ++q) {
@@ -1131,10 +1134,18 @@ class CollectiveEpilogue {
                     // The host guarantees complete M tiles and aligned N.
                     auto* dst = epilogue_params.ptr_d + row * d_ld;
                     if constexpr (KernelTraits::KStaggerStores) {
+                        int store_col = col0;
+                        uint32_t store_acc = acc;
+                        if constexpr (KernelTraits::KMixedN) {
+                            const int wg_col =
+                                wg * (scheduler.mixed_tail() ? 96 : kCols);
+                            store_col = scheduler.column_begin() + wg_col;
+                            store_acc = acc - wg * kCols + wg_col;
+                        }
                         scheduler.advance();
                         store_short_k_224(
-                            acc, acc_pipeline, acc_pipe_consumer_state, dst,
-                            col0, epilogue_params.n, shared_storage.store_ready,
+                            store_acc, acc_pipeline, acc_pipe_consumer_state, dst,
+                            store_col, epilogue_params.n, shared_storage.store_ready,
                             store_tile++, scheduler.is_valid());
                     } else {
                         store_short_k_224(acc, acc_pipeline,

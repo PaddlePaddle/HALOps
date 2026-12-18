@@ -562,11 +562,25 @@ struct TileScheduler {
         current_tile_id_ = blockIdx.y;
         advance_step_ = gridDim.y;
         cta_v_ = blockIdx.x;
-        tile_end_ = total_tiles_;
+        // Every pair now participates in the last wave, including the
+        // eight pairs which would stop after three ordinary 224 tiles.
+        tile_end_ = KernelTraits::KMixedN ? 4 * advance_step_ : total_tiles_;
         k_begin_ = 0;
         k_end_ = k_tiles_;
         partial_slot_ = -1;
         find_next_valid_tile();
+    }
+
+    CUTLASS_DEVICE bool mixed_tail() const {
+        return KernelTraits::KMixedN && current_tile_id_ >= 3 * 76;
+    }
+
+    // The first 228 tiles cover 29 N tiles for M rows 0..3 and 28
+    // for rows 4..7. Every eight pairs revisit a row. Each preceding
+    // tail tile on that row shifts its successor left by 224 - 192.
+    CUTLASS_DEVICE uint32_t column_begin() const {
+        return n_idx_ * KernelTraits::KBlockN -
+               (mixed_tail() ? 32u * (blockIdx.y >> 3) : 0u);
     }
 
     CUTLASS_DEVICE int cta_v() const { return cta_v_; }
@@ -742,8 +756,9 @@ struct TileScheduler {
         if constexpr (KernelTraits::KShortK224) {
             // M-fast traversal with 1, 2, 4 or 8 rows and no K splits.
             is_valid_ = current_tile_id_ < tile_end_;
-            m_idx_ = current_tile_id_ & (expert_ctm_ - 1);
-            n_idx_ = current_tile_id_ >> (__ffs(expert_ctm_) - 1);
+            const unsigned rows = KernelTraits::KMixedN ? 8 : expert_ctm_;
+            m_idx_ = current_tile_id_ & (rows - 1);
+            n_idx_ = current_tile_id_ >> (__ffs(rows) - 1);
             expert_idx_ = 0;
             return;
         }
