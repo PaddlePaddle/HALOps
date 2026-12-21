@@ -22,7 +22,6 @@
 #include <cute/arch/copy_sm90_desc.hpp>
 #include <cute/tensor.hpp>
 
-#include "common/kernel_timer.hpp"
 #include "kernel/moe/moe_configs.cuh"
 #include "kernel/moe/moe_traits.cuh"
 #include "kernel/moe/ptx_utils.cuh"
@@ -553,8 +552,10 @@ struct LatentDownSmem {
 
     // MXFP8: this CTA's 128-row SfAtom scale slab.
     static constexpr std::uint32_t kSfaSlabBytes =
-        GemmTraits::MmaCore::kUseBlockscaled ? 128u * (GemmTraits::kGemmK / 32u)
-                                             : 0u;
+        GemmTraits::MmaCore::kUseBlockscaled
+            ? GemmTraits::MmaCore::ScaleTraits::kSfaSmemBytes *
+                  (GemmTraits::kNumTilesK / GemmTraits::kNumSplits)
+            : 0u;
     alignas(16) std::uint8_t sfa_slab[kSfaSlabBytes ? kSfaSlabBytes : 1u];
 
     // BF16 staging follows the quantized output's chunk boundaries.
@@ -660,6 +661,7 @@ struct MoESharedStorage {
         RoutedExpertsSmem<typename Traits::RoutedUpGemm,
                           typename Traits::RoutedDownGemm>
             routed_experts;
+        alignas(128) std::uint8_t tail[Traits::TailGeometry::kSmemBytes];
     };
 
     uint32_t tmem_ptr;
@@ -680,12 +682,6 @@ struct MoESharedStorage {
     uint16_t down_grid_task[kMaxDownTasks + 1];
     uint32_t down_tasks_claimed;
     uint32_t down_task_stores;
-
-#if defined(HALOPS_KERNEL_TIMER_ENABLED)
-    halops::KernelTimerStorage timer;
-    static_assert(Dims::KernelConfig::kBlockSize / 32u <= halops::kTimerWarps,
-                  "block has more warps than timer cursors");
-#endif
 };
 
 // Dynamic shared memory required by fused_moe_kernel<Dims>.

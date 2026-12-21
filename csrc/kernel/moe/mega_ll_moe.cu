@@ -25,7 +25,6 @@
 #include <type_traits>
 
 #include "common/cuda_utils.h"
-#include "common/kernel_timer_host.hpp"
 #include "kernel/moe/moe_kernel.cuh"
 
 namespace halops {
@@ -99,8 +98,8 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
 }
 
 template <typename MoEDims>
-void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
-                       const torch::Tensor& tail_fc2_scale) {
+void CheckLatentUpShape(const torch::Tensor& latent_up_weight,
+                        const torch::Tensor& latent_up_weight_scale) {
     constexpr std::int64_t kBlock =
         moe::TailGeometryT<MoEDims>::WeightQuant::kBlockSize;
     constexpr std::int64_t kScaleRows = moe::TailGeometryT<MoEDims>::kMxfp8
@@ -108,11 +107,12 @@ void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
                                             : MoEDims::kHiddenSize / kBlock;
     constexpr std::int64_t kScaleCols = moe::TailGeometryT<MoEDims>::kScaleCols;
     TORCH_CHECK(
-        tail_fc2_weight.sizes() ==
+        latent_up_weight.sizes() ==
                 at::IntArrayRef({MoEDims::kHiddenSize, MoEDims::kLatentSize}) &&
-            tail_fc2_scale.sizes() == at::IntArrayRef({kScaleRows, kScaleCols}),
-        "fc2_weight must be [H, L] and fc2_scale must be [", kScaleRows, ", ",
-        kScaleCols, "].");
+            latent_up_weight_scale.sizes() ==
+                at::IntArrayRef({kScaleRows, kScaleCols}),
+        "latent_up_weight must be [H, L] and latent_up_weight_scale must be [",
+        kScaleRows, ", ", kScaleCols, "].");
 }
 
 // All CTAs must remain resident for the kernel lifetime.
@@ -185,8 +185,8 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
              const torch::Tensor& shared_down_weight_scale,
              const torch::Tensor& latent_down_weight,
              const torch::Tensor& latent_down_weight_scale,
-             const torch::Tensor& tail_fc2_weight,
-             const torch::Tensor& tail_fc2_scale,
+             const torch::Tensor& latent_up_weight,
+             const torch::Tensor& latent_up_weight_scale,
              const torch::Tensor& tail_norm_weight,
              const std::optional<torch::Tensor>& correction_bias,
              const std::optional<torch::Tensor>& per_expert_scale,
@@ -215,7 +215,7 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
         CheckLatentDownShape<MoEDims>(latent_down_weight);
     }
     CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
-    CheckTailFc2Shape<MoEDims>(tail_fc2_weight, tail_fc2_scale);
+    CheckLatentUpShape<MoEDims>(latent_up_weight, latent_up_weight_scale);
     CheckRoutingVectors<MoEDims>(correction_bias, per_expert_scale);
 
     using Traits = moe::MoEKernelTraits<MoEDims>;
@@ -298,11 +298,12 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     args.tail_mc_base = reinterpret_cast<std::uint8_t*>(
         static_cast<std::uintptr_t>(tail_mc_base));
     args.tail_epochs = static_cast<std::uint32_t*>(tail_epochs.data_ptr());
-    args.tail_fc2_w8 = static_cast<const typename TailGeometry::ElementWeight*>(
-        tail_fc2_weight.const_data_ptr());
-    args.tail_fc2_scale =
+    args.latent_up_weight =
+        static_cast<const typename TailGeometry::ElementWeight*>(
+            latent_up_weight.const_data_ptr());
+    args.latent_up_weight_scale =
         static_cast<const typename TailGeometry::ElementScale*>(
-            tail_fc2_scale.const_data_ptr());
+            latent_up_weight_scale.const_data_ptr());
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(
         tail_norm_weight.const_data_ptr());
     args.tail_out = static_cast<DataType::ElementOut*>(tail_out.data_ptr());
@@ -312,13 +313,10 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     const uint32_t grid_size =
         CalculateGridSize<MoEDims>(device, stream, grid_cap);
 
-    halops::KernelTimerLaunch timer_launch(static_cast<int>(grid_size), stream);
-    args.timer_events = timer_launch.events();
     const cudaError_t launch_status =
         moe::LaunchMoEKernel<MoEDims>(args, grid_size, stream, use_pdl);
     TORCH_CHECK(launch_status == cudaSuccess,
                 "kernel launch failed: ", cudaGetErrorString(launch_status));
-    timer_launch.collect();
 }
 
 }  // namespace moe
@@ -365,8 +363,8 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
                const torch::Tensor& latent_down_weight_scale,
-               const torch::Tensor& tail_fc2_weight,
-               const torch::Tensor& tail_fc2_scale,
+               const torch::Tensor& latent_up_weight,
+               const torch::Tensor& latent_up_weight_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -416,7 +414,7 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
             expert_down_weights, expert_down_weights_scale, shared_up_weight,
             shared_up_weight_scale, shared_down_weight,
             shared_down_weight_scale, latent_down_weight,
-            latent_down_weight_scale, tail_fc2_weight, tail_fc2_scale,
+            latent_down_weight_scale, latent_up_weight, latent_up_weight_scale,
             tail_norm_weight, correction_bias, per_expert_scale, tail_epochs,
             tail_uc_bases, workspace, tail_out, top_k, scoring_type,
             activation_type, tp_rank, tail_mc_base, tail_grid_cap, renormalize,

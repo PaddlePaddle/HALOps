@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
+from itertools import product
 
 import torch
+import torch.distributed as dist
 
+from core.distributed import bench_distributed_gpu_time, run_distributed_bench
 from core.metrics import BenchmarkMetrics, compute_moe_metrics
 from core.output import (
     MoeRowResult,
@@ -30,9 +32,17 @@ from core.output import (
     print_table_header,
     print_table_row,
 )
-from core.refcheck import run_refcheck
-from core.runner import run_bench_for_backend, run_refcheck_cross_backends
-from core.timing import TimingResult, bench_gpu_time, profile_kernel_timeline
+from core.refcheck import (
+    RefcheckResult,
+    check_replicated_output,
+    run_refcheck,
+)
+from core.runner import (
+    expand_batch_sizes,
+    run_bench_for_backend,
+    run_refcheck_cross_backends,
+)
+from core.timing import TimingResult, bench_gpu_time
 from kernel.moe.backends.golden import (
     _dequant_weight,
     _route,
@@ -58,10 +68,11 @@ class MoeInput:
 
 
 @dataclass
-class MoeTiming:
+class MoeBenchmarkResult:
     timing: TimingResult
     bytes_io: int
     active_experts: int | None = None
+    check: RefcheckResult | None = None
 
 
 def _validate_config(cfg: dict) -> dict:
@@ -93,8 +104,8 @@ def _validate_config(cfg: dict) -> dict:
         raise ValueError(
             f"routing must combine 'bias' and 'perexpert', got {options['routing']!r}"
         )
-    if options["tp_size"] != 1:
-        raise ValueError("this benchmark runs on one GPU; set tp_size=1")
+    if options["tp_size"] not in (1, 4):
+        raise ValueError("MegaLLMoE requires tp_size=1 or 4")
     if (
         not isinstance(options["batch_size"], int)
         or not 1 <= options["batch_size"] <= 16
@@ -132,6 +143,12 @@ def _build_inputs(cfg: dict) -> MoeInput:
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(options["seed"])
+    # All ranks share tokens, routing, latent projections and norm weights.
+    experts = generator
+    if options["tp_size"] > 1:
+        experts = torch.Generator(device=device).manual_seed(
+            options["seed"] + 100 + dist.get_rank()
+        )
 
     def normal(shape, scale=1.0, gen=None):
         return torch.randn(
@@ -145,12 +162,12 @@ def _build_inputs(cfg: dict) -> MoeInput:
     x = normal((options["batch_size"], h))
     weights = {
         "router_weight": normal((2 * e, h), h**-0.5),
-        "expert_up_weights": normal((e, 2 * n, z), z**-0.5),
-        "expert_down_weights": normal((e, z, n), n**-0.5),
-        "shared_up_weight": normal((2 * n, h), h**-0.5),
-        "shared_down_weight": normal((h, n), n**-0.5),
+        "expert_up_weights": normal((e, 2 * n, z), z**-0.5, experts),
+        "expert_down_weights": normal((e, z, n), n**-0.5, experts),
+        "shared_up_weight": normal((2 * n, h), h**-0.5, experts),
+        "shared_down_weight": normal((h, n), n**-0.5, experts),
         "latent_down_weight": normal((z, h), h**-0.5),
-        "tail_fc2_weight": normal((h, z), z**-0.5),
+        "latent_up_weight": normal((h, z), z**-0.5),
         "tail_norm_weight": normal((z,), 0.1).add_(1.0),
     }
     # Router steering stays neutral: a zero bias keeps the selection (and the
@@ -189,8 +206,7 @@ def _quantize_weights(weights: dict, options: dict) -> dict:
         if name in ("router_weight", "tail_norm_weight"):
             quantized[name] = weight
             continue
-        if name == "tail_fc2_weight":
-            # The tail's fc2 follows the latent recipe, scale layout included.
+        if name == "latent_up_weight":
             if quant_mode == "w8a8-blockwise":
                 quant, scale = _quant_fp8_blockwise(weight, power_of_two=True)
             else:
@@ -225,9 +241,7 @@ def _quantize_weights(weights: dict, options: dict) -> dict:
             quant = quant.reshape(*weight.shape[:-1], quant.shape[-1])
             scale = scale.reshape(*weight.shape[:-1], weight.shape[-1] // 32)
         quantized[name] = quant
-        quantized[
-            "tail_fc2_scale" if name == "tail_fc2_weight" else name + "_scale"
-        ] = scale
+        quantized[name + "_scale"] = scale
     return quantized
 
 
@@ -247,6 +261,9 @@ def adapt_halops(raw: MoeInput) -> dict:
         quantized["shared_up_weight"],
         quantized["shared_up_weight_scale"],
     )
+    tp_size = raw.options["tp_size"]
+    group_name = dist.group.WORLD.group_name if tp_size > 1 else None
+    rank = dist.get_rank() if tp_size > 1 else 0
     return {
         **raw.options,
         **quantized,
@@ -255,7 +272,7 @@ def adapt_halops(raw: MoeInput) -> dict:
         "out": torch.empty_like(raw.input),
         "num_router_gates": 2,
         "workspace": get_workspace_for_moe(
-            raw.input.size(0), None, 0, raw.options["tp_size"]
+            raw.input.size(0), group_name, rank, tp_size
         ),
     }
 
@@ -286,12 +303,8 @@ def adapt_golden(raw: MoeInput) -> dict:
         if name in ("router_weight", "tail_norm_weight"):
             weights[name] = weight
         else:
-            scale_name = (
-                "tail_fc2_scale" if name == "tail_fc2_weight" else name + "_scale"
-            )
-            if name == "tail_fc2_weight":
-                sfatom = raw.options["latent_use_swizzle"]
-            elif name == "latent_down_weight":
+            scale_name = name + "_scale"
+            if name in ("latent_down_weight", "latent_up_weight"):
                 sfatom = raw.options["latent_use_swizzle"]
             elif name in ("shared_up_weight", "expert_up_weights"):
                 # The up scale tables are packed with the interleaved rows.
@@ -348,9 +361,7 @@ def _bytes_io(inputs: dict, num_experts: int, name: str, unique_experts: int) ->
     """Per-GPU bytes touched: the weights it reads plus the input and output."""
     bytes_io = inputs["input"].numel() * inputs["input"].element_size() * 2
     for key, value in inputs.items():
-        if not isinstance(value, torch.Tensor) or not (
-            "weight" in key or key == "tail_fc2_scale"
-        ):
+        if not isinstance(value, torch.Tensor) or "weight" not in key:
             continue
         if name == "golden" and key == "router_weight":
             continue
@@ -364,97 +375,48 @@ def _bytes_io(inputs: dict, num_experts: int, name: str, unique_experts: int) ->
 @torch.no_grad()
 def _bench_entry(
     cfg, name, dry_run_iters, repeat_iters, cold_l2_cache, use_cuda_graph, timing_method
-):
+) -> MoeBenchmarkResult | None:
     """Subprocess entry: build inputs, adapt, bench a single backend."""
     options = _validate_config(cfg)
     raw = _build_inputs({**cfg, **options})
     adapt_fn, run_fn = _get_backends([name])[name]
     inputs = adapt_fn(raw)
-    active_experts = _active_experts(raw)
-    bytes_io = _bytes_io(inputs, options["num_experts"], name, active_experts)
-    del raw
-    return MoeTiming(
-        bench_gpu_time(
-            run_fn,
-            (inputs,),
-            dry_run_iters=dry_run_iters,
-            repeat_iters=repeat_iters,
-            cold_l2_cache=cold_l2_cache,
-            use_cuda_graph=use_cuda_graph,
-            method=timing_method,
-        ),
-        bytes_io,
-        active_experts,
-    )
-
-
-@torch.no_grad()
-def _profile(options: dict) -> dict:
-    """One launch of a config under the kernel timer."""
-    raw = _build_inputs(options)
-    inputs = adapt_halops(raw)
-    active_experts = _active_experts(raw)
-    del raw
-    profile_kernel_timeline(
-        run_mega_ll_moe,
+    tp = options["tp_size"] > 1
+    if not tp:
+        active_experts = _active_experts(raw)
+        del raw
+    measure = bench_distributed_gpu_time if tp else bench_gpu_time
+    timing = measure(
+        run_fn,
         (inputs,),
-        options["profile_output"],
-        warmup_iters=max(0, options.get("dry_run_iters", 5)),
-        warp_roles={
-            0: "calc tmem",
-            1: "calc",
-            2: "calc",
-            3: "calc",
-            4: "calc",
-            5: "calc",
-            6: "calc",
-            7: "calc",
-            8: "mma",
-            9: "tma weight",
-            10: "tma other",
-            11: "idle",
-        },
-        cold_l2_cache=options.get("cold_l2_cache", True),
-        launch_metadata={
-            "config": options.get("profile_config", ""),
-            "cold_l2_cache": options.get("cold_l2_cache", True),
-            "tokens": options["batch_size"],
-            "top_k": options["top_k"],
-            "experts": options["num_experts"],
-            "active_experts": active_experts,
-            "intermediate": options["intermediate_size"],
-            "hidden": options["hidden_size"],
-            "latent": options["latent_size"],
-            "quant_mode": options["quant_mode"],
-            "activation": options["activation"],
-        },
+        dry_run_iters=dry_run_iters,
+        repeat_iters=repeat_iters,
+        cold_l2_cache=cold_l2_cache,
+        use_cuda_graph=use_cuda_graph,
+        method=timing_method,
+        calls_per_graph=options.get("calls_per_graph", 1),
     )
-    return {"active_experts": active_experts}
-
-
-@torch.no_grad()
-def _run_profile(cfg: dict) -> None:
-    """Profile one launch of a config."""
-    if cfg.get("use_cuda_graph", False):
-        raise ValueError("MoE kernel timer profiling does not support CUDA graph")
-
-    options = _validate_config(
-        {
-            **cfg,
-            "batch_size": max(cfg.get("batch_sizes", [cfg.get("batch_size", 1)])),
-            "top_k": cfg.get("top_k_list", [cfg.get("top_k", 8)])[0],
-            "profile_output": str(Path(cfg["profile_output"]).expanduser().resolve()),
-        }
-    )
-    _profile(options)
+    check = None
+    if tp:
+        check = check_replicated_output(
+            name,
+            "golden",
+            inputs["out"],
+            reference_fn=lambda: run_mega_ll_moe_golden(adapt_golden(raw)),
+            refcheck=options.get("refcheck", True),
+            eager_fn=(lambda: run_fn(inputs)) if use_cuda_graph else None,
+            atol=options.get("refcheck_atol", 0.15),
+            rtol=options.get("refcheck_rtol", 0.15),
+        )
+        if dist.get_rank() != 0:
+            return None
+        active_experts = _active_experts(raw)
+    bytes_io = _bytes_io(inputs, options["num_experts"], name, active_experts)
+    return MoeBenchmarkResult(timing, bytes_io, active_experts, check)
 
 
 def run_scenario(cfg: dict) -> None:
-    """Benchmark the full fused operator on one GPU."""
-    if cfg.get("profile", False):
-        _run_profile(cfg)
-        return
-
+    """Benchmark the full fused operator on one GPU or a local TP group."""
     backend_names = list(dict.fromkeys(cfg.get("backends", ["halops"])))
     _get_backends(backend_names)
     if not backend_names:
@@ -462,19 +424,29 @@ def run_scenario(cfg: dict) -> None:
     backend_names.sort(key=lambda name: name != "halops")
     if cfg.get("refcheck_reference", "golden") != "golden":
         raise ValueError("MoE refcheck_reference must be golden (BF16)")
-    if (
-        cfg.get("use_cuda_graph", False)
-        and cfg.get("timing_method", "profiler") != "cupti"
-    ):
-        raise ValueError("use_cuda_graph requires --timing-method=cupti")
+    tp4 = cfg.get("tp_size", 1) == 4
+    method = cfg.get("timing_method", "event" if tp4 else "profiler")
+    if tp4 and backend_names != ["halops"]:
+        raise ValueError("TP4 benchmarks the halops backend with golden as reference")
     if cfg.get("dry_run_iters", 10) < 1 or cfg.get("repeat_iters", 50) < 1:
         raise ValueError("dry_run_iters and repeat_iters must be positive")
+    cases = [
+        _validate_config({**batch_cfg, "top_k": k, "quant_mode": mode})
+        for mode, batch_cfg, k in product(
+            cfg.get("quant_modes", [cfg.get("quant_mode", "w8a8-blockwise")]),
+            expand_batch_sizes(cfg),
+            cfg.get("top_k_list", [cfg.get("top_k", 8)]),
+        )
+    ]
+    if not cases:
+        raise ValueError("MoE case lists must not be empty")
+    tp_results = run_distributed_bench(_bench_entry, "halops", cases) if tp4 else None
     failed = []
-    for top_k in cfg.get("top_k_list", [cfg.get("top_k", 8)]):
-        local = _validate_config({**cfg, "top_k": top_k})
+    for case_index, local in enumerate(cases):
+        top_k = local["top_k"]
         do_refcheck = local.get("refcheck", True)
         results = {}
-        if do_refcheck and "halops" in backend_names:
+        if do_refcheck and "halops" in backend_names and not tp4:
             results = run_refcheck_cross_backends(
                 _refcheck_entry,
                 local,
@@ -487,18 +459,21 @@ def run_scenario(cfg: dict) -> None:
             )
         baseline_us = 0.0
         for index, name in enumerate(backend_names):
-            status, timing = run_bench_for_backend(
-                _bench_entry,
-                name,
-                local,
-                local.get("dry_run_iters", 10),
-                local.get("repeat_iters", 50),
-                local.get("cold_l2_cache", True),
-                local.get("use_cuda_graph", False),
-                local.get("timing_method", "profiler"),
-                use_subprocess=local.get("use_subprocess", True),
-                timeout=local.get("timeout", 300),
-            )
+            if tp_results is not None:
+                status, timing = "OK", tp_results[case_index]
+            else:
+                status, timing = run_bench_for_backend(
+                    _bench_entry,
+                    name,
+                    local,
+                    local.get("dry_run_iters", 10),
+                    local.get("repeat_iters", 50),
+                    local.get("cold_l2_cache", True),
+                    local.get("use_cuda_graph", False),
+                    method,
+                    use_subprocess=local.get("use_subprocess", True),
+                    timeout=local.get("timeout", 300),
+                )
             metrics = BenchmarkMetrics()
             if status == "OK":
                 metrics = compute_moe_metrics(
@@ -513,7 +488,7 @@ def run_scenario(cfg: dict) -> None:
                 )
                 if name == "halops":
                     baseline_us = metrics.median_us
-            check = results.get(name)
+            check = timing.check if timing and timing.check else results.get(name)
             if status != "OK":
                 failed.append(
                     f"tokens={local['batch_size']}, top_k={top_k}, {name}: {status}"

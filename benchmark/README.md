@@ -19,10 +19,14 @@ python benchmark.py --config=gemm/dense_w8a8.yaml --backend=halops --gpu=0
 
 # Full latent MoE: quantized HALOps accuracy and latency
 python benchmark.py --config=moe/mega_ll_moe_w8a8_blockwise.yaml --gpu=0
+
+# TP4 latent MoE, one local process per GPU
+python benchmark.py --config=moe/mega_ll_moe_w8a8_blockwise_tp4.yaml --gpu=0,1,2,3
 ```
 
 - `--config` takes a path relative to `configs/` (recommended), a file name unique across `configs/<op>/`, or an absolute path. Bundled configs live in `configs/attention/`, `configs/gemm/` and `configs/moe/`.
-- Common options: `--gpu` (default `0`, sets `CUDA_VISIBLE_DEVICES`), `--timing-method` (`profiler` or `cupti`, default `profiler`), `--dry-run-iters` (default `10`), `--repeat-iters` (default `50`), `--refcheck-reference`. See `python benchmark.py --help`.
+- `--timing-method` accepts `event`, `profiler` and `cupti`. TP4 MoE defaults to `event`, other configs to `profiler`. All use 50 samples by default.
+- `--cuda-graph` enables CUDA Graph replay. Omit it to keep the YAML setting.
 - Outputs share one timestamp `{ts}`: `results/{ts}_{config}.csv`, `reports/{ts}_{scenario}_{case_tag}.md`, `logs/{ts}_{op}_{config}.log`.
 - Speedup is `other_backend_median_us / halops_median_us`; above `1.00x` means HALOps is faster.
 
@@ -98,7 +102,8 @@ YAML 负责 workload、backend 和 cache/CUDA Graph 策略；命令行始终覆�
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--gpu` | `0` | 写入 `CUDA_VISIBLE_DEVICES`；支持设备列表字符串 |
-| `--timing-method` | `profiler` | `profiler` 或 `cupti`；当前 CLI 不暴露内部 `event` 方法 |
+| `--timing-method` | TP4 MoE 用 `event`，其余用 `profiler` | 可选 `event`、`profiler`、`cupti` |
+| `--cuda-graph` | 使用 YAML 设置 | 开启 CUDA Graph 重放 |
 | `--dry-run-iters` | `10` | 测量前的 warmup 次数 |
 | `--repeat-iters` | `50` | 正式测量次数 |
 | `--backend` | 无 | 只测一个 YAML backend |
@@ -111,7 +116,19 @@ YAML 负责 workload、backend 和 cache/CUDA Graph 策略；命令行始终覆�
 python benchmark.py --help
 ```
 
-`profiler` 方法先用 CUDA Event 收集 host-perceived latency，再以 `torch.profiler` 汇总每次调用内的 CUDA kernel duration，CSV 的 `median_us` 与 TFLOPS 使用后者。`cupti` 使用 CUPTI activity 时间戳，并支持 CUDA Graph。若 YAML 开启 CUDA Graph 但选择 `profiler`，工具会发出警告并忽略 Graph 设置。
+`event` 用 CUDA Event 测量 GPU 流上的时间间隔。`profiler` 先用 CUDA Event 计时，再用 `torch.profiler` 汇总 CUDA kernel 耗时，CSV 的 `median_us` 与 TFLOPS 使用后者。`cupti` 使用 CUPTI activity 时间戳。`mega_ll_moe` 的三种计时方式都支持 CUDA Graph。
+
+### MegaLLMoE 四卡计时
+
+```bash
+python benchmark.py --config moe/mega_ll_moe_w8a8_blockwise_tp4.yaml --gpu=0,1,2,3
+```
+
+入口自动启动四个 rank，需要四张支持 NVLS multicast 的 GPU。三种量化模式各有一份 `_tp4.yaml`，与对应的 TP1 配置只有 `tp_size` 不同。两者都测 BS1、5、8、9、16，`top_k=10`，默认关闭 CUDA Graph，每次采样前清空 L2。加上 `--cuda-graph` 可开启重放，默认每张图捕获一次完整融合内核调用。
+
+TP4 默认用 CUDA Event 计时，四卡同步后预热 10 次，正式测量 50 次。Event 计时在同一条 CUDA 流上连续提交所有样本，最后同步一次，减少各卡等待 CPU 提交下一次调用的时间。冷 L2 时，每次清缓存都排在该次起始 Event 之前。内核内通信计入耗时。
+
+计时结束后，四卡通过 `reduce(MAX)` 将每次采样的最大耗时汇总到 rank 0，父进程据此计算中位数和标准差。各卡在本地检查输出是否有限，并在开启 Graph 和精度校验时对照普通调用。开启精度校验后，每个 rank 执行自己的 golden 并与本地输出比较，rank 0 汇总校验结果。TP 场景使用 `check_replicated_output()` 额外确认各卡的完整输出一致；EP 场景使用 `check_distributed_output()`，允许各卡输出不同。
 
 ### 正确性与数据口径
 
@@ -119,7 +136,7 @@ python benchmark.py --help
 - `refcheck_atol`、`refcheck_rtol` 可在 YAML 中配置，默认均为 `1e-2`。
 - 报告的 backend summary 只纳入 `status=OK` 且 mismatch 不超过 10% 的样本；`[!]` 表示正确性校验未通过。原始 CSV 仍保留失败或 mismatch 的行。
 - 加速比为 `other_backend_median_us / halops_median_us`，大于 `1.00x` 表示 HALOps 更快。
-- `cold_l2_cache=true` 时当前实现每轮写入 64 MiB flush buffer；这不保证完整驱逐所有 SM100 GPU 的 L2。
+- `cold_l2_cache=true` 时每个样本前写入 256 MiB 缓冲区。使用 Graph 时每次重放前清一次，同一张图内的调用之间不清缓存。
 - Benchmark kernel latency 不包括输入构造、量化、backend plan/JIT 和 Python 端到端开销，除非对应场景把这些操作显式放进被测函数。
 
 ### 输出

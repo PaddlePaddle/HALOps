@@ -14,7 +14,6 @@
 
 #include <torch/extension.h>
 
-#include "common/kernel_timer_host.hpp"
 #include "kernel/gemm/epilogue_op.h"
 
 namespace halops {
@@ -292,8 +291,8 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
                const torch::Tensor& latent_down_weight_scale,
-               const torch::Tensor& tail_fc2_weight,
-               const torch::Tensor& tail_fc2_scale,
+               const torch::Tensor& latent_up_weight,
+               const torch::Tensor& latent_up_weight_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -311,8 +310,6 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
 int64_t MoETailRegionBytes(bool wide, int64_t tp_size);
 
 int64_t GetWorkspaceSize(int64_t max_tokens);
-
-pybind11::dict GetKernelTimer(const int lane);
 
 std::vector<torch::Tensor> SigmoidGateMulGroupQuant(const torch::Tensor& o,
                                                     const torch::Tensor& gate,
@@ -466,7 +463,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("use_swizzle") = false, py::arg("token_tiles") = 4);
 
     m.def("mega_ll_moe", &halops::MegaLLMoE);
-    m.def("moe_get_kernel_timer", &halops::GetKernelTimer, py::arg("lane") = 0);
     m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes, py::arg("wide"),
           py::arg("tp_size") = 1);
     m.def("moe_get_workspace_size", &halops::GetWorkspaceSize,
