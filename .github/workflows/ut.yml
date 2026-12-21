@@ -22,14 +22,11 @@ jobs:
     # x86 CPU self-hosted runner (PDC no longer keeps GPU machines).
     runs-on: [self-hosted, halops-unittest]
     timeout-minutes: 150
-    env:
-      # Loop GPU job accesses github.com through the gap proxy.
-      https_proxy: http://svc-inference-cice:ymQxLS5P5pST@gap.proxy.baidu-int.com:8892
-      http_proxy: http://svc-inference-cice:ymQxLS5P5pST@gap.proxy.baidu-int.com:8892
-      no_proxy: localhost,127.0.0.1,.baidu.com,.baidu-int.com,.bcebos.com,10.0.0.0/8,11.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
-      # NO secrets here. Loop creds live in a root-only config read by the
-      # setuid-root helper (ci/loop_dispatch.sh invokes it). This lets fork PRs
-      # run CI without ever exposing credentials to the untrusted runner user.
+    # NO proxy/creds here. The gap proxy (with its user:password) lives in the
+    # runner's LOCAL .env (not in any repo) and is auto-injected into every job;
+    # Loop AK/SK live in a root-only config read by the setuid-root helper
+    # (ci/loop_dispatch.sh invokes it). Fork PRs run CI without the repo ever
+    # containing credentials in plaintext.
     steps:
       - uses: actions/checkout@v4
         with:
