@@ -108,6 +108,17 @@ dense_gemm(a, b, None, None, output, mode="bf16")
 print(output.shape, output.dtype)
 ```
 
+做解码推理时，可以在 CUDA Graph 捕获前将 BF16 权重打包一次。保留原权重以供大批量回退使用，权重更新后需重新打包。
+
+```python
+from halops import nf12_pack
+
+packed = nf12_pack(b)
+dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)
+```
+
+N 和 K 须为 8 的正整数倍。传入 `nf12_weight` 后，M < 256 时使用 NF12 内核，M ≥ 256 时使用原始 BF16 权重调用 `torch.matmul`。内核在线还原 BF16 权重，以 FP32 累加并输出 BF16。可通过 `packed.bits_per_weight` 查看计入填充和异常值后的平均存储位数，通过 `halops.nf12_unpack(packed)` 还原权重。保留原始权重时，打包副本会额外占用显存。
+
 ## 路线图
 
 - **全面的 GEMM 支持矩阵**：覆盖 W4A8 等类型的 GEMM，打造全量化类型的 GEMM 支持矩阵，满足不同推理性能与效果需求下的选择。

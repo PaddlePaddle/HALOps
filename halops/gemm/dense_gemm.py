@@ -19,6 +19,7 @@ from typing import Optional
 import torch
 
 import halops.halops_kernel as halops_kernel
+from halops.gemm.nf12_gemm import Nf12Weight, nf12_gemm
 from halops.halops_kernel import EpilogueOp
 
 __all__ = ["dense_gemm", "interleave_gate_up"]
@@ -56,6 +57,8 @@ def dense_gemm(
     output_sf: Optional[torch.Tensor] = None,
     situ_beta: float = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
+    *,
+    nf12_weight: Optional[Nf12Weight] = None,
 ) -> None:
     """Dense GEMM on SM100 tensor cores.
 
@@ -104,6 +107,10 @@ def dense_gemm(
         situ_beta: SiTU gate softcap.
         situ_linear_beta: SiTU up softcap, or None for none.
 
+        nf12_weight: Optional prepacked copy of weight from nf12_pack, for
+            mode="bf16" with identity epilogue only. Uses NF12 for M < 256
+            and torch.matmul on the original weight otherwise.
+
     Returns:
         None. The result is written in-place to output.
 
@@ -118,6 +125,17 @@ def dense_gemm(
         >>> out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
         >>> dense_gemm(x, w, sfa, sfb, out, mode="w8a8-mxfp8")
     """
+    if nf12_weight is not None:
+        if (
+            mode != "bf16"
+            or epilogue != EpilogueOp.Identity
+            or any(t is not None for t in (sfa, sfb, bias, alpha, output_sf))
+        ):
+            raise ValueError(
+                "nf12_weight requires plain BF16 GEMM without bias or scales"
+            )
+        nf12_gemm(input, weight, nf12_weight, output, sm_count, use_pdl)
+        return
     halops_kernel.dense_gemm(
         input,
         weight,
