@@ -9,43 +9,34 @@ on:
 permissions:
   contents: read
 
-# The runner owns a single GPU slot, so a newer run on the same ref replaces
-# the older one instead of queueing behind it.
+# A newer run on the same ref replaces the older one instead of queueing.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# The job no longer builds/tests locally: the x86 self-hosted runner only
+# dispatches a GPU job to the Loop platform and mirrors its exit code. The
+# actual build (CUDA extension) + pytest run inside the Loop GPU container.
 jobs:
   gpu-test:
+    # x86 CPU self-hosted runner (PDC no longer keeps GPU machines).
     runs-on: [self-hosted, halops-unittest]
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
-      CUDA_VISIBLE_DEVICES: "3"
-      CUDA_HOME: /usr/local/cuda
-      LD_LIBRARY_PATH: /home/opt/nvidia_lib:/usr/local/nccl:/usr/local/lib:/usr/local/openmpi-4.1.5/lib:/usr/lib/x86_64-linux-gnu:/usr/lib:/usr/lib64
+      # Loop GPU job accesses github.com through the gap proxy.
+      https_proxy: http://svc-inference-cice:ymQxLS5P5pST@gap.proxy.baidu-int.com:8892
+      http_proxy: http://svc-inference-cice:ymQxLS5P5pST@gap.proxy.baidu-int.com:8892
+      no_proxy: localhost,127.0.0.1,.baidu.com,.baidu-int.com,.bcebos.com,10.0.0.0/8,11.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+      # NO secrets here. Loop creds live in a root-only config read by the
+      # setuid-root helper (ci/loop_dispatch.sh invokes it). This lets fork PRs
+      # run CI without ever exposing credentials to the untrusted runner user.
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      # A fresh venv per run keeps dependencies in step with requirements.txt
-      # and leaves the host Python, shared with other runners, untouched.
-      - name: Set up venv
-        run: |
-          python -m venv --clear "$RUNNER_TEMP/venv"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt
-
-      - name: Environment
-        run: |
-          nvidia-smi
-          python -c "import sys, torch; print(sys.executable); print(torch.__version__, torch.version.cuda)"
-
-      - name: Build
-        run: bash build.sh
-
-      - name: Test
-        timeout-minutes: 30
-        run: python -m pytest -v tests/
+      # Submit a Loop custom GPU job that checks out this commit, builds the
+      # CUDA extension and runs pytest; poll to a terminal state, echo the GPU
+      # log, and mirror its result as this step's exit code.
+      - name: Dispatch GPU unit test to Loop
+        run: bash ci/loop_dispatch.sh
