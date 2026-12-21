@@ -27,6 +27,15 @@ jobs:
     # Loop AK/SK live in a root-only config read by the setuid-root helper
     # (ci/loop_dispatch.sh invokes it). Fork PRs run CI without the repo ever
     # containing credentials in plaintext.
+    #
+    # For a fork PR the head branch/SHA live in the FORK, not in this base repo,
+    # so forward the head repo clone URL + head ref/SHA to the dispatcher (these
+    # are public fork coordinates, NOT credentials). On push/dispatch the
+    # pull_request context is empty and the dispatcher falls back to this repo.
+    env:
+      HALOPS_REPO_URI: ${{ github.event.pull_request.head.repo.clone_url }}
+      HALOPS_BRANCH: ${{ github.event.pull_request.head.ref }}
+      HALOPS_COMMIT: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
