@@ -148,11 +148,11 @@ int64_t check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
     TORCH_CHECK(c128_cu_rows.has_value() == (c128_total_rows >= 0),
                 "c128_cu_rows and non-negative c128_total_rows go together");
     if (c128_cu_rows.has_value()) {
-        TORCH_CHECK(
-            c128_cu_rows->scalar_type() == torch::kInt &&
-                c128_cu_rows->is_contiguous() && c128_cu_rows->dim() == 1 &&
-                c128_cu_rows->numel() == cu_seqlens.numel(),
-            "c128_cu_rows must be contiguous int32 [R + 1]");
+        TORCH_CHECK(c128_cu_rows->scalar_type() == torch::kInt &&
+                        c128_cu_rows->is_contiguous() &&
+                        c128_cu_rows->dim() == 1 &&
+                        c128_cu_rows->numel() == cu_seqlens.numel(),
+                    "c128_cu_rows must be contiguous int32 [R + 1]");
         TORCH_CHECK(c128_total_rows % T::kTile == 0 &&
                         c128_total_rows < (int64_t(1) << 31),
                     "c128_total_rows must be a non-negative multiple of ",

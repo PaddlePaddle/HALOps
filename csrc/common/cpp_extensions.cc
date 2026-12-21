@@ -411,16 +411,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
           py::arg("output_sf") = py::none(), py::arg("pad_group_rows") = false,
           py::arg("clear_flags") = py::none());
-    m.def("prefill_pair_mla", &halops::PrefillPairMla, py::arg("q"),
-          py::arg("swa_k_cache"), py::arg("swa_indices"),
-          py::arg("swa_lengths"), py::arg("c128_k_cache"),
-          py::arg("c128_indices"), py::arg("c128_lengths"),
-          py::arg("attn_sink"), py::arg("softmax_scale"), py::arg("cu_seqlens"),
-          py::arg("cu_pairs"), py::arg("use_pdl") = true,
-          py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
-          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
-          py::arg("c128_cu_rows") = py::none(),
-          py::arg("c128_total_rows") = -1);
+    m.def(
+        "prefill_pair_mla", &halops::PrefillPairMla, py::arg("q"),
+        py::arg("swa_k_cache"), py::arg("swa_indices"), py::arg("swa_lengths"),
+        py::arg("c128_k_cache"), py::arg("c128_indices"),
+        py::arg("c128_lengths"), py::arg("attn_sink"), py::arg("softmax_scale"),
+        py::arg("cu_seqlens"), py::arg("cu_pairs"), py::arg("use_pdl") = true,
+        py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
+        py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
+        py::arg("c128_cu_rows") = py::none(), py::arg("c128_total_rows") = -1);
     m.def("prefill_pair_mla_postmix_quant", &halops::PrefillPairMlaPostmixQuant,
           py::arg("q"), py::arg("swa_k_cache"), py::arg("swa_indices"),
           py::arg("swa_lengths"), py::arg("c128_k_cache"),
