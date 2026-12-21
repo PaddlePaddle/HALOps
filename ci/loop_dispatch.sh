@@ -2,14 +2,8 @@
 # CPU-side dispatcher for the HALOps GPU unit test (runs on the x86 self-hosted
 # GitHub runner, as the NON-ROOT runner user).
 #
-# NO GitHub secrets are used. Loop credentials live in a root-only config file
-# that only the setuid-root helper (/opt/mnt/halops-ci/halops_loop) can read.
-# This script merely INVOKES the helper (submit/get/stop); it never sees the
-# AK/SK. The helper hardcodes project/image/card/launchCommand, so fork PR code
-# that runs this script can trigger a job but cannot redirect it or steal creds.
-#
 # PUBLIC-repo variant (PaddlePaddle/HALOps): the target repo is cloned in the
-# container over HTTPS with NO credential (public repo, no PAT needed).
+# container over HTTPS.
 #
 # Exit: 0=pass 1=fail(SUCCEEDED/FAILED/STOPPED/timeout) 2=config/env error
 set -uo pipefail
@@ -18,17 +12,15 @@ unset http_proxy https_proxy
 log() { echo "[$(date '+%H:%M:%S')] $*"; }
 die() { echo "[FATAL] $*" >&2; exit 2; }
 
-# setuid-root helper, reached through the world-traversable bind mount (the
-# runner user cannot traverse /root). Override with HALOPS_LOOP_BIN if needed.
 HELPER="${HALOPS_LOOP_BIN:-/opt/mnt/halops-ci/halops_loop}"
 [ -x "${HELPER}" ] || die "找不到可执行的 helper: ${HELPER}"
 
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-9000}"
 POLL_INTERVAL="${POLL_INTERVAL:-30}"
 
-# The real GitHub repo to clone INSIDE the GPU container. For a fork PR the head
+# The GitHub repo to clone INSIDE the GPU container. For a fork PR the head
 # lives in the fork, so prefer the fork's clone URL + head SHA when set; fall
-# back to the public HALOps repo. No PAT — the repo is public.
+# back to the public HALOps repo.
 TARGET_REPO="${HALOPS_REPO_URI:-${GITHUB_HEADRepositoryCloneURL:-${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-PaddlePaddle/HALOps}.git}}"
 TARGET_BRANCH="${HALOPS_BRANCH:-${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-main}}}"
 TARGET_COMMIT="${HALOPS_COMMIT:-${GITHUB_SHA:-HEAD}}"
@@ -93,10 +85,10 @@ dump_gpu_log() {
     echo "==================== GPU 日志结束 ===================="
 }
 
-log "helper(签名/提交, setuid root): ${HELPER}"
-log "真实目标(GitHub, 容器内 clone): ${TARGET_REPO}@${TARGET_COMMIT} (branch ${TARGET_BRANCH})"
+log "helper: ${HELPER}"
+log "target(GitHub, cloned in container): ${TARGET_REPO}@${TARGET_COMMIT} (branch ${TARGET_BRANCH})"
 
-# ---- Submit (helper builds payload + signs; creds never leave the helper) ----
+# ---- Submit ----
 if ! call_helper submit "${TARGET_REPO}" "${TARGET_BRANCH}" "${TARGET_COMMIT}"; then
     echo "[FAIL] 提交请求失败: ${API_BODY}" >&2; exit 1
 fi
