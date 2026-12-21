@@ -739,6 +739,29 @@ INVALID_ARGS = [
         IDX_MSG,
         id="lengths-32-tokens",
     ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 128], dtype=torch.int32, device="cuda")
+        ),
+        "c128_cu_rows and non-negative c128_total_rows go together",
+        id="c128-cu-rows-only",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 128], dtype=torch.int64, device="cuda"),
+            c128_total_rows=128,
+        ),
+        "c128_cu_rows must be contiguous int32",
+        id="c128-cu-rows-int64",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 100], dtype=torch.int32, device="cuda"),
+            c128_total_rows=100,
+        ),
+        "c128_total_rows must be a non-negative multiple of 64",
+        id="c128-total-rows-unaligned",
+    ),
 ]
 
 
@@ -833,3 +856,110 @@ def test_dynamic_predq_nan_poisoned_allocator():
     assert torch.isfinite(o2).all()
     assert not o2[0::2].any()
     check(o2, b2, rows=list(range(1, req.tokens, 2)))
+
+
+def _ragged_c128_kwargs(
+    lens: list[int], c_len: torch.Tensor
+) -> tuple[torch.Tensor, int]:
+    """Build tile-aligned cumulative c128 row offsets [R + 1] and total rows."""
+    cu = [0]
+    off = 0
+    for n in lens:
+        if n == 0:
+            rows = 0
+        else:
+            last_len = int(c_len[off + n - 1].item())
+            rows = ((last_len + 63) // 64) * 64
+        cu.append(cu[-1] + rows)
+        off += n
+    return torch.tensor(cu, dtype=torch.int32, device="cuda"), cu[-1]
+
+
+@pytest.mark.quick
+def test_ragged_c128_bitexact():
+    """Ragged c128_cu_rows produces bitwise-identical outputs to uniform packing
+    across varlen, CP with 0-token segments, >512 MiB mixed batch, postmix_quant,
+    all-zero c128, and CUDA Graph capture."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    # 1. Varlen mixed lengths (bit-exact vs uniform).
+    batch = make_batch(VARLEN_REQS)
+    lens = [r.tokens for r in VARLEN_REQS]
+    kw = varlen_kwargs(lens)
+    cu_rows, total_rows = _ragged_c128_kwargs(lens, batch.c_len)
+    ref_o = run(batch, **kw)
+    rag_o = run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    assert torch.equal(rag_o, ref_o)
+
+    # 2. CP4 with 0-token local segments and >512 MiB uniform shape (bit-exact).
+    reqs = [Req(1, 691357), Req(1, 691357)] + [Req(1, 512) for _ in range(105)]
+    cp = 4
+    pad = -sum(r.tokens for r in reqs) % cp
+    reqs_padded = reqs + ([Req(pad, pad)] if pad else [])
+    local, cp_lens = cp_local(make_batch(reqs_padded), cp, 0)
+    local = local._replace(c_idx=local.c_idx[..., :5401].contiguous())
+    kw_cp = varlen_kwargs(cp_lens, swa_shift=cp)
+    cu_cp, tot_cp = _ragged_c128_kwargs(cp_lens, local.c_len)
+    assert tot_cp < 64 * 1024  # << 587,520 uniform rows
+    assert torch.equal(
+        run(local, **kw_cp, c128_cu_rows=cu_cp, c128_total_rows=tot_cp),
+        run(local, **kw_cp),
+    )
+
+    # 3. Fused postmix_quant bit-exact vs uniform.
+    t = local.q.shape[0]
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    xq_u, xsf_u = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        **kw_cp,
+    )
+    xq_r, xsf_r = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        c128_cu_rows=cu_cp,
+        c128_total_rows=tot_cp,
+        **kw_cp,
+    )
+    assert torch.equal(xq_r, xq_u) and torch.equal(xsf_r, xsf_u)
+
+    # 4. All-zero c128_total_rows == 0 (SWA-only tokens).
+    b0 = make_batch([Req(16, 256), Req(8, 256)])
+    b0 = b0._replace(c_len=torch.zeros_like(b0.c_len))
+    kw0 = varlen_kwargs([16, 8])
+    cu0 = torch.tensor([0, 0, 0], dtype=torch.int32, device="cuda")
+    assert torch.equal(
+        run(b0, **kw0, c128_cu_rows=cu0, c128_total_rows=0), run(b0, **kw0)
+    )
+
+    # 5. CUDA Graph capture with ragged c128_cu_rows replays bit-exact.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o_g = run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    batch.q.copy_(torch.randn_like(batch.q))
+    graph.replay()
+    assert torch.equal(
+        o_g, run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    )

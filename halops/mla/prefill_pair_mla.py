@@ -40,6 +40,8 @@ def prefill_pair_mla(
     q_positions: Optional[torch.Tensor] = None,
     q_freqs: Optional[torch.Tensor] = None,
     q_norm_eps: float = 1e-6,
+    c128_cu_rows: Optional[torch.Tensor] = None,
+    c128_total_rows: int = -1,
 ) -> torch.Tensor:
     """Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.
 
@@ -104,6 +106,12 @@ def prefill_pair_mla(
         q_freqs: [P, 32] complex64 or [P, 64] float32 RoPE table,
             ``P > max(q_positions)``.
         q_norm_eps: Epsilon of the fused RMS norm.
+        c128_cu_rows: Optional ``[R + 1]`` int32 cumulative 64-row-aligned c128
+            workspace offsets per request for ragged predq packing (starts at 0,
+            ends at ``c128_total_rows``).  Must be paired with non-negative
+            ``c128_total_rows``; omit both for uniform per-request allocation.
+        c128_total_rows: Total c128 workspace rows (equal to ``c128_cu_rows[-1]``,
+            a multiple of 64) passed on host to avoid a D2H sync.
 
     Returns:
         A new contiguous bfloat16 tensor shaped like ``q``.
@@ -136,6 +144,8 @@ def prefill_pair_mla(
         q_positions,
         q_freqs,
         q_norm_eps,
+        c128_cu_rows,
+        c128_total_rows,
     )
 
 
@@ -161,6 +171,8 @@ def prefill_pair_mla_postmix_quant(
     q_positions: Optional[torch.Tensor] = None,
     q_freqs: Optional[torch.Tensor] = None,
     q_norm_eps: float = 1e-6,
+    c128_cu_rows: Optional[torch.Tensor] = None,
+    c128_total_rows: int = -1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused ``prefill_pair_mla`` + inverse RoPE + VHA postmix + MXFP8 quant.
 
@@ -189,5 +201,7 @@ def prefill_pair_mla_postmix_quant(
         q_positions,
         q_freqs,
         q_norm_eps,
+        c128_cu_rows,
+        c128_total_rows,
     )
     return xq, xsf

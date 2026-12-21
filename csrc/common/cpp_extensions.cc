@@ -170,7 +170,9 @@ torch::Tensor PrefillPairMla(
     const torch::Tensor& cu_seqlens, const torch::Tensor& cu_pairs,
     const bool use_pdl, const int64_t swa_shift,
     const std::optional<torch::Tensor>& q_positions,
-    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
+    const std::optional<torch::Tensor>& c128_cu_rows,
+    const int64_t c128_total_rows);
 
 std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
     const torch::Tensor& q, const torch::Tensor& swa_k_cache,
@@ -183,7 +185,9 @@ std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
     const torch::Tensor& postmix_positions, const int64_t groups,
     const bool group_major, const bool use_pdl, const int64_t swa_shift,
     const std::optional<torch::Tensor>& q_positions,
-    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps);
+    const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
+    const std::optional<torch::Tensor>& c128_cu_rows,
+    const int64_t c128_total_rows);
 
 torch::Tensor DecodeWideSparseMla(
     const torch::Tensor& q, const torch::Tensor& kv_cache,
@@ -414,7 +418,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("attn_sink"), py::arg("softmax_scale"), py::arg("cu_seqlens"),
           py::arg("cu_pairs"), py::arg("use_pdl") = true,
           py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
-          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
+          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
+          py::arg("c128_cu_rows") = py::none(),
+          py::arg("c128_total_rows") = -1);
     m.def("prefill_pair_mla_postmix_quant", &halops::PrefillPairMlaPostmixQuant,
           py::arg("q"), py::arg("swa_k_cache"), py::arg("swa_indices"),
           py::arg("swa_lengths"), py::arg("c128_k_cache"),
@@ -424,7 +430,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("postmix_positions"), py::arg("groups") = 8,
           py::arg("group_major") = true, py::arg("use_pdl") = true,
           py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
-          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6);
+          py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
+          py::arg("c128_cu_rows") = py::none(),
+          py::arg("c128_total_rows") = -1);
     m.def("decode_pair_mla", &halops::DecodePairMla, py::arg("q"),
           py::arg("k_cache"), py::arg("indices"), py::arg("lengths"),
           py::arg("attn_sink"), py::arg("softmax_scale"),
