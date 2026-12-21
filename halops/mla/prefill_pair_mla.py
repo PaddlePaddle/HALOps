@@ -56,8 +56,8 @@ def prefill_pair_mla(
       and dense C4 but not for top-k lists (sparse C4); only HCA is tested.
 
     Both quantized KV pools (FP8/FP4) are dequantized here, not in Python: one
-    predq pass fills a bf16 workspace with each request's compressed reference
-    copy (capped at 512 MiB) and a compact chronological SWA span for TMA.
+    predq pass fills a dynamically allocated bf16 workspace with each request's
+    compressed reference copy and a compact chronological SWA span for TMA.
 
     Under CP round-robin pass the local request boundaries and
     ``swa_shift = cp``; padding rows go in one extra trailing request.
@@ -67,10 +67,10 @@ def prefill_pair_mla(
     448..511).  It is more accurate than, but not bit-exact with,
     ``fused_q_norm_rope`` followed by this kernel.
 
-    The first call on a device allocates a persistent workspace, grown to the
-    largest call: run the largest call before capturing a CUDA graph, and do
-    not run calls concurrently on one device.  Superseded scratch stays alive,
-    so a graph captured earlier stays valid.
+    The first call on a device allocates a small fixed-size persistent scratch
+    for split-pair merges (do not run calls concurrently on one device); the
+    bf16 predq KV workspace is allocated dynamically per call through PyTorch's
+    caching allocator and released when the call returns.
 
     Args:
         q: [T, 64, 512] or [T, 1, 64, 512] bfloat16, contiguous; with

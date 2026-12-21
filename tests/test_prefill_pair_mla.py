@@ -749,3 +749,87 @@ def test_invalid_args(prefill_args: dict, mutate, match: str):
     mutate(prefill_args)
     with pytest.raises(RuntimeError, match=match):
         prefill_pair_mla(**prefill_args)
+
+
+def test_dynamic_predq_over_512mb():
+    """Dynamic predq workspace handles >512 MiB rectangular shapes and releases
+    the scratch after returning."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    # 107 requests (2 long + 105 short) + 1 CP4 trailing padding segment = 108 segs.
+    # Wc = 5401 -> align64 = 5440 -> 108 * 5440 = 587,520 rows (~573.75 MiB > 512 MiB).
+    reqs = [Req(1, 691357), Req(1, 691357)] + [Req(1, 512) for _ in range(105)]
+    cp, rank = 4, 0
+    pad = -sum(r.tokens for r in reqs) % cp
+    reqs_padded = reqs + ([Req(pad, pad)] if pad else [])
+    local, lens = cp_local(make_batch(reqs_padded), cp, rank)
+    # Trim make_batch's 64-aligned width to unaligned 5401 to exercise tile rounding.
+    local = local._replace(c_idx=local.c_idx[..., :5401].contiguous())
+    assert len(lens) == 108
+    assert local.c_idx.shape[-1] == 5401
+
+    kwargs = varlen_kwargs(lens, swa_shift=cp)
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_allocated()
+    o = run(local, **kwargs)
+    torch.cuda.synchronize()
+    alloc_after = torch.cuda.memory_allocated()
+    # Output tensor is tiny (~2 MiB); the 574 MiB predq scratch must not linger.
+    delta_mib = (alloc_after - alloc_before) / (1 << 20)
+    assert alloc_after - alloc_before < (
+        64 << 20
+    ), f"predq scratch was not released: delta={delta_mib:.1f} MiB"
+    check(o, local, rows=[0, 1, 2, local.q.shape[0] - 2])
+
+    # Fused postmix_quant path must also accept >512 MiB dynamic predq workspace.
+    t = local.q.shape[0]
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        **kwargs,
+    )
+    assert torch.isfinite(xq.float()).all()
+    assert xsf.numel() > 0
+
+
+@pytest.mark.quick
+def test_dynamic_predq_nan_poisoned_allocator():
+    """Uninitialized empty kv_rows filled with NaNs from the caching allocator
+    must never leak into attention outputs (partial tiles, odd lengths, empty keys)."""
+    # Poison the caching allocator with NaN-filled bf16 blocks.
+    poison = torch.full(
+        (128 * 1024, DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    del poison
+
+    batch = make_batch(VARLEN_REQS)
+    check(run(batch, **case_kwargs(STREAMING)), batch)
+
+    # Also test a mix of 0-key and partial-tile rows under NaN-poisoned storage.
+    poison = torch.full(
+        (128 * 1024, DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    del poison
+    req = Req(64, 5000)
+    b2 = make_batch([req])
+    swa_len, c_len = b2.swa_len.clone(), b2.c_len.clone()
+    swa_len[0::2] = 0
+    c_len[0::2] = 0
+    b2 = b2._replace(swa_len=swa_len, c_len=c_len)
+    o2 = run(b2, **varlen_kwargs([req.tokens])).view(-1, HEADS, DIM)
+    assert torch.isfinite(o2).all()
+    assert not o2[0::2].any()
+    check(o2, b2, rows=list(range(1, req.tokens, 2)))
