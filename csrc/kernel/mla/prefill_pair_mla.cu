@@ -190,25 +190,19 @@ struct PredqScratch {
 };
 
 int64_t bucket_kv_rows(int64_t rows) {
-    // Powers of two from 4 MiB..128 MiB, then 64 MiB steps above 128 MiB
-    // (1 KiB/row for dim=512 bf16) to avoid caching-allocator fragmentation
+    // Align dynamic kv_rows allocations up to 64 MiB steps (65536 rows at
+    // 1 KiB/row for dim=512 bf16) to avoid caching-allocator fragmentation
     // under continuously varying batch shapes.
-    constexpr int64_t kMinRows = 4096;    // 4 MiB
-    constexpr int64_t kPow2Max = 131072;  // 128 MiB
     constexpr int64_t kStepRows = 65536;  // 64 MiB
     constexpr int64_t kMaxRows = (int64_t(1) << 31) - 1;
-    if (rows <= kMinRows) return kMinRows;
-    if (rows <= kPow2Max) {
-        int64_t cap = kMinRows;
-        while (cap < rows) cap <<= 1;
-        return cap;
-    }
+    if (rows <= kStepRows) return kStepRows;
     if (rows > kMaxRows - kStepRows) return kMaxRows;
     return ((rows + kStepRows - 1) / kStepRows) * kStepRows;
 }
 
 int64_t bucket_tokens(int64_t tokens) {
-    constexpr int64_t kMinTokens = 4096;
+    // Start at 64K tokens (512 KiB for {2, cap} int32 bases) and double.
+    constexpr int64_t kMinTokens = 65536;
     int64_t cap = kMinTokens;
     while (cap < tokens && cap < (int64_t(1) << 30)) cap <<= 1;
     return std::max(cap, tokens);
