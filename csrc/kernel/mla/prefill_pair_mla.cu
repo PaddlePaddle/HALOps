@@ -182,10 +182,37 @@ struct Workspace {
 };
 
 // Per-call predq workspace allocated dynamically through PyTorch's caching
-// allocator (released back to the stream/graph pool once the call returns).
+// allocator with coarse-grained bucketing (released back to the stream/graph
+// pool once the call returns).
 struct PredqScratch {
-    torch::Tensor kv_rows, c128_base, swa_base;
+    torch::Tensor kv_rows, bases;
+    int64_t token_stride = 0;
 };
+
+int64_t bucket_kv_rows(int64_t rows) {
+    // Powers of two from 4 MiB..128 MiB, then 64 MiB steps above 128 MiB
+    // (1 KiB/row for dim=512 bf16) to avoid caching-allocator fragmentation
+    // under continuously varying batch shapes.
+    constexpr int64_t kMinRows = 4096;    // 4 MiB
+    constexpr int64_t kPow2Max = 131072;  // 128 MiB
+    constexpr int64_t kStepRows = 65536;  // 64 MiB
+    constexpr int64_t kMaxRows = (int64_t(1) << 31) - 1;
+    if (rows <= kMinRows) return kMinRows;
+    if (rows <= kPow2Max) {
+        int64_t cap = kMinRows;
+        while (cap < rows) cap <<= 1;
+        return cap;
+    }
+    if (rows > kMaxRows - kStepRows) return kMaxRows;
+    return ((rows + kStepRows - 1) / kStepRows) * kStepRows;
+}
+
+int64_t bucket_tokens(int64_t tokens) {
+    constexpr int64_t kMinTokens = 4096;
+    int64_t cap = kMinTokens;
+    while (cap < tokens && cap < (int64_t(1) << 30)) cap <<= 1;
+    return std::max(cap, tokens);
+}
 
 template <class T>
 Workspace& workspace(const torch::Tensor& q, int clusters) {
@@ -214,11 +241,14 @@ PredqScratch allocate_predq_scratch(const torch::Tensor& q, int64_t c128_rows,
     const int64_t rows = c128_rows + swa_rows + T::kTile;
     TORCH_CHECK(rows < (int64_t(1) << 31),
                 "native workspace rows exceed int32");
+    const int64_t alloc_rows = bucket_kv_rows(rows);
+    const int64_t tok_cap = bucket_tokens(tokens);
     const auto i32 = q.options().dtype(torch::kInt);
     // Unused tail/guard rows are zeroed in smem by relay_wg::zero_invalid_rows,
-    // so uninitialized empty storage avoids a per-call HBM memset.
-    return {torch::empty({rows, T::kDim}, q.options()),
-            torch::empty({tokens}, i32), torch::empty({tokens}, i32)};
+    // so uninitialized empty storage avoids a per-call HBM memset.  Combine
+    // c128_base and swa_base into one bucketed buffer to halve allocator calls.
+    return {torch::empty({alloc_rows, T::kDim}, q.options()),
+            torch::empty({2, tok_cap}, i32), tok_cap};
 }
 
 }  // namespace
@@ -245,13 +275,13 @@ void predequant_kv(PredqParams& p, PairMlaMaps& maps,
                    int64_t rows, int64_t swa_rows, cudaStream_t stream,
                    bool use_pdl) {
     p.c128_bf = reinterpret_cast<__nv_bfloat16*>(scratch.kv_rows.data_ptr());
-    p.c128_base = scratch.c128_base.data_ptr<int>();
+    p.c128_base = scratch.bases.data_ptr<int>();
     p.c128_cu_rows =
         c128_cu_rows.has_value() ? c128_cu_rows->data_ptr<int>() : nullptr;
     p.c128_total_rows = int(rows);
     p.c128_rows = (p.ld[0] + T::kTile - 1) / T::kTile * T::kTile;
     p.swa_bf = p.c128_bf + rows * T::kDim;
-    p.swa_base = scratch.swa_base.data_ptr<int>();
+    p.swa_base = p.c128_base + scratch.token_stride;
     p.swa_rows = int(swa_rows);
     EncodeTmaDesc<2>(&maps.bf16, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.c128_bf,
                      {uint64_t(T::kDim), uint64_t(rows + swa_rows + T::kTile)},
