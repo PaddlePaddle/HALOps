@@ -76,14 +76,10 @@ torch::Tensor DecodeWideSparseMla(
     LowrankMode lowrank_mode = LowrankMode::kBf16;
     if (fp8_z) {
         TORCH_CHECK(z_row_elems >= WideMlaDims::kFp8LowrankBytes &&
-                        z_ptr_addr % 4 == 0 && z_stride_bytes % 4 == 0,
+                        z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
                     "FP8 lowrank_cache must have >= 132 bytes per row with "
-                    "4-byte aligned base pointer and row stride");
-        if (z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0) {
-            lowrank_mode = LowrankMode::kFp8InlineTma;
-        } else {
-            lowrank_mode = LowrankMode::kFp8InlineLegacy;
-        }
+                    "16-byte aligned base pointer and row stride");
+        lowrank_mode = LowrankMode::kFp8;
     } else {
         TORCH_CHECK(lowrank_cache.scalar_type() == torch::kBFloat16 &&
                         z_row_elems == WideMlaDims::kDimLowrank &&
@@ -170,14 +166,6 @@ torch::Tensor DecodeWideSparseMla(
         "decode_wide_sparse_mla.q_cz", "decode_wide_sparse_mla.q_rope");
 
     params.kv_fp8_ptr = kv_cache.data_ptr<uint8_t>();
-    params.z_buf_ptr = (lowrank_mode == LowrankMode::kBf16)
-                           ? reinterpret_cast<const bf16*>(z_2d.data_ptr())
-                           : nullptr;
-    params.z_fp8_ptr = (lowrank_mode != LowrankMode::kBf16)
-                           ? reinterpret_cast<const uint8_t*>(z_2d.data_ptr())
-                           : nullptr;
-    params.z_stride_bytes =
-        (lowrank_mode != LowrankMode::kBf16) ? z_stride_bytes : 0;
 
     params.tmap_k_raw = CreateTmaDesc<2, uint32_t>(
         "decode_wide_sparse_mla.k_raw",
@@ -200,15 +188,15 @@ torch::Tensor DecodeWideSparseMla(
     if (lowrank_mode == LowrankMode::kBf16) {
         params.tmap_z = CreateTmaDesc<2, __nv_bfloat16>(
             "decode_wide_sparse_mla.z",
-            reinterpret_cast<const __nv_bfloat16*>(params.z_buf_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(z_2d.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kDimLowrank),
              static_cast<uint64_t>(num_pool)},
             {static_cast<uint64_t>(z_2d.stride(0) * sizeof(bf16))}, {64u, 1u},
             /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-    } else if (lowrank_mode == LowrankMode::kFp8InlineTma) {
+    } else {
         params.tmap_z = CreateTmaDesc<2, uint32_t>(
             "decode_wide_sparse_mla.z_raw",
-            reinterpret_cast<const uint32_t*>(params.z_fp8_ptr),
+            reinterpret_cast<const uint32_t*>(z_2d.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kFp8LowrankBytes / 4),
              static_cast<uint64_t>(num_pool)},
             {static_cast<uint64_t>(z_stride_bytes)},
@@ -228,16 +216,10 @@ torch::Tensor DecodeWideSparseMla(
                 params, num_ctas, dev, stream, use_pdl);
         }
     };
-    switch (lowrank_mode) {
-        case LowrankMode::kBf16:
-            dispatch_mode.template operator()<LowrankMode::kBf16>();
-            break;
-        case LowrankMode::kFp8InlineLegacy:
-            dispatch_mode.template operator()<LowrankMode::kFp8InlineLegacy>();
-            break;
-        case LowrankMode::kFp8InlineTma:
-            dispatch_mode.template operator()<LowrankMode::kFp8InlineTma>();
-            break;
+    if (lowrank_mode == LowrankMode::kBf16) {
+        dispatch_mode.template operator()<LowrankMode::kBf16>();
+    } else {
+        dispatch_mode.template operator()<LowrankMode::kFp8>();
     }
 
     if (has_split) {

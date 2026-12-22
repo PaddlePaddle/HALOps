@@ -71,8 +71,7 @@ struct WideMlaDims {
 
 enum class LowrankMode : int {
     kBf16 = 0,
-    kFp8InlineLegacy = 1,
-    kFp8InlineTma = 2,
+    kFp8 = 1,
 };
 
 // Shared TMEM column map across decode and prefill (total 512 columns).

@@ -46,9 +46,9 @@ def decode_wide_sparse_mla(
     """Wide sparse MLA decode / speculative verify attention (h_q=64, d_qk=704, d_v=640).
 
     Directly consumes a 656-byte FP8 KV cache (512 e4m3 nope + 4 fp32 group scales +
-    64 bf16 rope) together with a BF16 (128 bf16) or FP8-packed (128 e4m3 + 1 fp32
-    scale; 16-byte aligned e.g. 144 B/row enables TMA Gather4) low-rank auxiliary
-    cache without materializing a wide BF16 copy.
+    64 bf16 rope) together with a BF16 (128 bf16) or 16-byte aligned FP8-packed
+    (128 e4m3 + 1 fp32 scale, e.g. 144 B/row) low-rank auxiliary cache without
+    materializing a wide BF16 copy.
 
     Negative or out-of-range indices are skipped; a query with no valid keys yields 0.
 
@@ -60,9 +60,9 @@ def decode_wide_sparse_mla(
             (e.g., ``[N_kv, 656]`` or ``[pages, page_size, 1, 656]``).
         lowrank_cache: Auxiliary low-rank cache with matching ``N_kv`` rows:
             either ``bfloat16`` with last dim ``128`` (16-byte aligned row stride),
-            or ``uint8`` / ``float8_e4m3fn`` with last dim ``>= 132`` bytes
-            (128 e4m3 elements followed by 1 fp32 scale; 16-byte aligned rows such as
-            ``144`` bytes/row use the TMA Gather4 path).
+            or ``uint8`` / ``float8_e4m3fn`` with last dim ``>= 132`` bytes and
+            16-byte aligned base pointer and row stride (128 e4m3 elements followed
+            by 1 fp32 scale, e.g. ``144`` bytes/row).
         indices: Contiguous int32 ``[T, K]`` KV slot indices.
         softmax_scale: Finite positive scale applied to ``Q K^T`` logits (not sink).
         topk_lengths: Optional contiguous int32 ``[T]`` valid key counts per token.

@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
     constexpr int kRawCSmemStride = WideMlaDims::kRawCSmemStride;
     constexpr int kRawZSmemStride = WideMlaDims::kRawZSmemStride;
     constexpr int kHeads = WideMlaDims::kHeads;
-    constexpr bool kIsTmaFp8Z = (kMode == LowrankMode::kFp8InlineTma);
+    constexpr bool kIsFp8Z = (kMode == LowrankMode::kFp8);
     constexpr int64_t kKvHint =
         kEvictFirstKv
             ? static_cast<int64_t>(cute::TMA::CacheHintSm90::EVICT_FIRST)
@@ -126,9 +126,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
         if (cute::elect_one_sync()) {
             cute::prefetch_tma_descriptor(&params.tmap_k_raw);
             cute::prefetch_tma_descriptor(&params.tmap_k_rope);
-            if constexpr (kMode != LowrankMode::kFp8InlineLegacy) {
-                cute::prefetch_tma_descriptor(&params.tmap_z);
-            }
+            cute::prefetch_tma_descriptor(&params.tmap_z);
             cute::prefetch_tma_descriptor(&params.tmap_o);
             if (params.o_accum_ptr != nullptr) {
                 cute::prefetch_tma_descriptor(&params.tmap_o_accum);
@@ -141,20 +139,17 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
             smem.bar_q_utccp.init(1);
             for (int s = 0; s < kNumIndexBufs; ++s) {
                 smem.bar_coord_ready[s].init(KernelBase::WarpSize);
-                smem.bar_coord_free[s].init((kIsTmaFp8Z ? 1 : 2) +
+                smem.bar_coord_free[s].init((kIsFp8Z ? 1 : 2) +
                                             KernelBase::ThreadsPerWarpGroup);
             }
             for (int s = 0; s < kNumBufs; ++s) {
                 smem.bar_raw_ready[s].init(1);
-                if constexpr (kIsTmaFp8Z) {
+                if constexpr (kIsFp8Z) {
                     smem.bar_z_raw_ready[s].init(1);
                 }
                 smem.bar_deq_ready[s].init(KernelBase::ThreadsPerWarpGroup);
-                smem.bar_zr_ready[s].init(
-                    kIsTmaFp8Z ? (KernelBase::WarpSize + 1)
-                               : ((kMode == LowrankMode::kFp8InlineLegacy)
-                                      ? KernelBase::WarpSize
-                                      : 2));
+                smem.bar_zr_ready[s].init(kIsFp8Z ? (KernelBase::WarpSize + 1)
+                                                  : 2);
                 smem.bar_rope_free[s].init(1);
                 smem.bar_qk_done[s].init(1);
                 smem.bar_sv_done[s].init(1);
@@ -293,7 +288,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                     if (r.count >= kNumBufs) {
                         smem.bar_sv_done[st].wait(!bp);
                     }
-                    if constexpr (kIsTmaFp8Z) {
+                    if constexpr (kIsFp8Z) {
                         // Issue compact tmap_z (4.2 KB) before tmap_k_raw
                         // (16.9 KB) so Warp 6 starts k_z dequantization
                         // immediately while k_raw transfers for WG2.
@@ -404,9 +399,9 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                             }
                         });
                 }
-            } else if constexpr (kIsTmaFp8Z) {
+            } else {
                 // All 32 lanes of Warp 6 pipeline all 8 raw k_z loads up front
-                // (fitting within kAuxRegs=104 with 0 spill) and dequantize k_z
+                // (fitting within kAuxRegs=80 with 0 spill) and dequantize k_z
                 // in-place in parallel with WG2 so QK_z overlaps WG2.
                 const int group_idx = lane_idx >> 2;
                 const int idx_in_group = lane_idx & 3;
@@ -477,248 +472,80 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                             r.step();
                         }
                     });
-            } else {
-                const int tile = lane_idx >> 4;
-                const int idx_in_tile = (lane_idx >> 1) & 7;
-                const int sub8 = (lane_idx & 1) * 8;
-                const uint32_t lane_tile_off = tile * (kBlockTopk * 128) + sub8;
-                const uint8_t* z_base = params.z_fp8_ptr;
-                const int64_t z_stride = params.z_stride_bytes;
-
-                RingState<kNumBufs> r;
-                RingState<kNumIndexBufs> r_idx;
-                for_each_tok<true>(
-                    params, cta_id, g_start, g_end, [&](const TokJob& job) {
-                        smem.bar_q_utccp.wait(job.tok_phase);
-                        const int num_b = job.end_b - job.start_b;
-                        CUTE_NO_UNROLL
-                        for (int b = 0; b < num_b; ++b) {
-                            const int st = r.idx();
-                            const bool bp = r.phase();
-                            const int ist = r_idx.idx();
-                            const bool ibp = r_idx.phase();
-                            smem.bar_coord_ready[ist].wait(ibp);
-                            const int my_c = smem.tma_coord[ist][lane_idx];
-                            const float my_sc =
-                                (my_c >= 0)
-                                    ? __ldg(reinterpret_cast<const float*>(
-                                          z_base +
-                                          static_cast<int64_t>(my_c) *
-                                              z_stride +
-                                          kDimR))
-                                    : 0.0f;
-                            const __nv_bfloat16 my_sc_bf =
-                                __float2bfloat16_rn(my_sc);
-                            const uint16_t my_sc_u16 =
-                                *reinterpret_cast<const uint16_t*>(&my_sc_bf);
-
-                            if (r.count >= kNumBufs) {
-                                smem.bar_sv_done[st].wait(!bp);
-                                smem.bar_rope_free[st].wait(!bp);
-                            }
-                            if (cute::elect_one_sync()) {
-                                bf16* kr_dst = smem.k_rope_pad[st];
-                                int4 cur_r4 = *reinterpret_cast<const int4*>(
-                                    &smem.tma_coord[ist][0]);
-                                int4 nxt_r4{};
-                                CUTE_UNROLL
-                                for (int row = 0; row < kBlockTopk;
-                                     row += Sm100::Gather4Rows) {
-                                    if (row + Sm100::Gather4Rows < kBlockTopk) {
-                                        nxt_r4 = *reinterpret_cast<const int4*>(
-                                            &smem.tma_coord
-                                                 [ist]
-                                                 [row + Sm100::Gather4Rows]);
-                                    }
-                                    tma_gather4(&params.tmap_k_rope,
-                                                smem.bar_zr_ready[st],
-                                                kr_dst + row * 64, 0, cur_r4,
-                                                kKvHint);
-                                    cur_r4 = nxt_r4;
-                                }
-                            }
-                            __syncwarp();
-                            if (cute::elect_one_sync()) {
-                                smem.bar_coord_free[ist].arrive();
-                            }
-
-                            const uint32_t kz_base =
-                                cute::cast_smem_ptr_to_uint(
-                                    smem.u.kv.v[st].k_z) +
-                                lane_tile_off;
-                            CUTE_UNROLL
-                            for (int r0 = 0; r0 < kBlockTopk; r0 += 4) {
-                                const int c0 =
-                                    __shfl_sync(0xffffffffu, my_c, r0 + 0);
-                                const int c1 =
-                                    __shfl_sync(0xffffffffu, my_c, r0 + 1);
-                                const int c2 =
-                                    __shfl_sync(0xffffffffu, my_c, r0 + 2);
-                                const int c3 =
-                                    __shfl_sync(0xffffffffu, my_c, r0 + 3);
-                                const uint32_t raw0 =
-                                    (c0 >= 0)
-                                        ? __ldg(
-                                              reinterpret_cast<const uint32_t*>(
-                                                  z_base +
-                                                  static_cast<int64_t>(c0) *
-                                                      z_stride) +
-                                              lane_idx)
-                                        : 0u;
-                                const uint32_t raw1 =
-                                    (c1 >= 0)
-                                        ? __ldg(
-                                              reinterpret_cast<const uint32_t*>(
-                                                  z_base +
-                                                  static_cast<int64_t>(c1) *
-                                                      z_stride) +
-                                              lane_idx)
-                                        : 0u;
-                                const uint32_t raw2 =
-                                    (c2 >= 0)
-                                        ? __ldg(
-                                              reinterpret_cast<const uint32_t*>(
-                                                  z_base +
-                                                  static_cast<int64_t>(c2) *
-                                                      z_stride) +
-                                              lane_idx)
-                                        : 0u;
-                                const uint32_t raw3 =
-                                    (c3 >= 0)
-                                        ? __ldg(
-                                              reinterpret_cast<const uint32_t*>(
-                                                  z_base +
-                                                  static_cast<int64_t>(c3) *
-                                                      z_stride) +
-                                              lane_idx)
-                                        : 0u;
-
-                                const uint16_t s0 =
-                                    __shfl_sync(0xffffffffu, my_sc_u16, r0 + 0);
-                                const uint16_t s1 =
-                                    __shfl_sync(0xffffffffu, my_sc_u16, r0 + 1);
-                                const uint16_t s2 =
-                                    __shfl_sync(0xffffffffu, my_sc_u16, r0 + 2);
-                                const uint16_t s3 =
-                                    __shfl_sync(0xffffffffu, my_sc_u16, r0 + 3);
-
-                                auto deq_store = [&](int rr, uint32_t raw4,
-                                                     uint16_t sc_u16) {
-                                    const nv_bfloat16 sc_bf =
-                                        *reinterpret_cast<const nv_bfloat16*>(
-                                            &sc_u16);
-                                    const auto* f8 = reinterpret_cast<
-                                        const __nv_fp8x2_e4m3*>(&raw4);
-                                    nv_bfloat162 out2[2];
-                                    out2[0] = fp8x2_to_bf16x2_with_scale(f8[0],
-                                                                         sc_bf);
-                                    out2[1] = fp8x2_to_bf16x2_with_scale(f8[1],
-                                                                         sc_bf);
-                                    const uint32_t dst_addr =
-                                        kz_base + rr * 128 +
-                                        ((idx_in_tile ^ (rr & 7)) * 16);
-                                    asm volatile(
-                                        "st.weak.shared::cta.b64 [%0], %1;\n"
-                                        :
-                                        : "r"(dst_addr),
-                                          "l"(*reinterpret_cast<
-                                              const uint64_t*>(out2)));
-                                };
-                                deq_store(r0 + 0, raw0, s0);
-                                deq_store(r0 + 1, raw1, s1);
-                                deq_store(r0 + 2, raw2, s2);
-                                deq_store(r0 + 3, raw3, s3);
-                            }
-                            cutlass::arch::fence_view_async_shared();
-                            if (lane_idx == 0) {
-                                smem.bar_zr_ready[st].arrive_and_expect_tx(
-                                    kBlockTopk * kDimRope * sizeof(bf16));
-                            } else {
-                                smem.bar_zr_ready[st].arrive();
-                            }
-                            r.step();
-                            r_idx.step();
-                        }
-                    });
             }
 
         } else if (w == 7) {
             RingState<kNumIndexBufs> r_idx;
             RingState<kNumBufs> r_rope;
-            for_each_tok<true>(
-                params, cta_id, g_start, g_end, [&](const TokJob& job) {
-                    const int* g_idx_row =
-                        params.indices_ptr +
-                        static_cast<int64_t>(job.tok) * params.K;
-                    const int num_b = job.end_b - job.start_b;
+            for_each_tok<
+                true>(params, cta_id, g_start, g_end, [&](const TokJob& job) {
+                const int* g_idx_row = params.indices_ptr +
+                                       static_cast<int64_t>(job.tok) * params.K;
+                const int num_b = job.end_b - job.start_b;
 
-                    auto load_idx1 = [&](int blk) -> int {
-                        const int col = blk * kBlockTopk + lane_idx;
-                        return (col < params.K) ? __ldg(g_idx_row + col) : -1;
-                    };
+                auto load_idx1 = [&](int blk) -> int {
+                    const int col = blk * kBlockTopk + lane_idx;
+                    return (col < params.K) ? __ldg(g_idx_row + col) : -1;
+                };
 
-                    int cur_idx = load_idx1(job.start_b);
-                    CUTE_NO_UNROLL
-                    for (int b = 0; b < num_b; ++b) {
-                        const int blk = job.start_b + b;
-                        const int ist = r_idx.idx();
-                        const bool ibp = r_idx.phase();
+                int cur_idx = load_idx1(job.start_b);
+                CUTE_NO_UNROLL
+                for (int b = 0; b < num_b; ++b) {
+                    const int blk = job.start_b + b;
+                    const int ist = r_idx.idx();
+                    const bool ibp = r_idx.phase();
 
-                        const int next_idx =
-                            (b + 1 < num_b) ? load_idx1(blk + 1) : -1;
+                    const int next_idx =
+                        (b + 1 < num_b) ? load_idx1(blk + 1) : -1;
 
-                        const int abs_pos = blk * kBlockTopk + lane_idx;
-                        const bool ok = (abs_pos < job.topk_len) &&
-                                        (cur_idx >= 0) &&
-                                        (cur_idx < params.num_kv_rows);
-                        const int c0 = ok ? cur_idx : -1;
-                        const uint32_t vmask = __ballot_sync(0xffffffffu, ok);
+                    const int abs_pos = blk * kBlockTopk + lane_idx;
+                    const bool ok = (abs_pos < job.topk_len) &&
+                                    (cur_idx >= 0) &&
+                                    (cur_idx < params.num_kv_rows);
+                    const int c0 = ok ? cur_idx : -1;
+                    const uint32_t vmask = __ballot_sync(0xffffffffu, ok);
 
-                        if (r_idx.count >= kNumIndexBufs) {
-                            smem.bar_coord_free[ist].wait(!ibp);
-                        }
-                        smem.tma_coord[ist][lane_idx] = c0;
-                        if (lane_idx == 0) smem.valid_mask[ist] = vmask;
-                        __syncwarp();
-                        smem.bar_coord_ready[ist].arrive();
-
-                        if constexpr (kMode != LowrankMode::kFp8InlineLegacy) {
-                            const int rst = r_rope.idx();
-                            const bool rbp = r_rope.phase();
-                            if (cute::elect_one_sync()) {
-                                if (r_rope.count >= kNumBufs) {
-                                    smem.bar_rope_free[rst].wait(!rbp);
-                                }
-                                bf16* kr_dst = smem.k_rope_pad[rst];
-                                int4 cur_r4 = *reinterpret_cast<const int4*>(
-                                    &smem.tma_coord[ist][0]);
-                                int4 nxt_r4{};
-                                CUTE_UNROLL
-                                for (int row = 0; row < kBlockTopk;
-                                     row += Sm100::Gather4Rows) {
-                                    if (row + Sm100::Gather4Rows < kBlockTopk) {
-                                        nxt_r4 = *reinterpret_cast<const int4*>(
-                                            &smem.tma_coord
-                                                 [ist]
-                                                 [row + Sm100::Gather4Rows]);
-                                    }
-                                    tma_gather4(&params.tmap_k_rope,
-                                                smem.bar_zr_ready[rst],
-                                                kr_dst + row * kDimRope, 0,
-                                                cur_r4, kKvHint);
-                                    cur_r4 = nxt_r4;
-                                }
-                                smem.bar_zr_ready[rst].arrive_and_expect_tx(
-                                    kBlockTopk * kDimRope * sizeof(bf16));
-                            }
-                            __syncwarp();
-                            r_rope.step();
-                        }
-
-                        cur_idx = next_idx;
-                        r_idx.step();
+                    if (r_idx.count >= kNumIndexBufs) {
+                        smem.bar_coord_free[ist].wait(!ibp);
                     }
-                });
+                    smem.tma_coord[ist][lane_idx] = c0;
+                    if (lane_idx == 0) smem.valid_mask[ist] = vmask;
+                    __syncwarp();
+                    smem.bar_coord_ready[ist].arrive();
+
+                    const int rst = r_rope.idx();
+                    const bool rbp = r_rope.phase();
+                    if (cute::elect_one_sync()) {
+                        if (r_rope.count >= kNumBufs) {
+                            smem.bar_rope_free[rst].wait(!rbp);
+                        }
+                        bf16* kr_dst = smem.k_rope_pad[rst];
+                        int4 cur_r4 = *reinterpret_cast<const int4*>(
+                            &smem.tma_coord[ist][0]);
+                        int4 nxt_r4{};
+                        CUTE_UNROLL
+                        for (int row = 0; row < kBlockTopk;
+                             row += Sm100::Gather4Rows) {
+                            if (row + Sm100::Gather4Rows < kBlockTopk) {
+                                nxt_r4 = *reinterpret_cast<const int4*>(
+                                    &smem.tma_coord[ist]
+                                                   [row + Sm100::Gather4Rows]);
+                            }
+                            tma_gather4(
+                                &params.tmap_k_rope, smem.bar_zr_ready[rst],
+                                kr_dst + row * kDimRope, 0, cur_r4, kKvHint);
+                            cur_r4 = nxt_r4;
+                        }
+                        smem.bar_zr_ready[rst].arrive_and_expect_tx(
+                            kBlockTopk * kDimRope * sizeof(bf16));
+                    }
+                    __syncwarp();
+                    r_rope.step();
+
+                    cur_idx = next_idx;
+                    r_idx.step();
+                }
+            });
         }
 
     } else {
@@ -778,7 +605,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                     const uint32_t kc_dst0 = kc_base + sts_off_0;
                     const uint32_t kc_dst1 = kc_base + sts_off_1;
 
-                    if constexpr (kIsTmaFp8Z) {
+                    if constexpr (kIsFp8Z) {
                         // Keep SMEM write banks free for Warp 6's urgent k_z
                         // dequantization before the WG2 barrier; pre-convert 4
                         // tiles in registers (pure ALU, 0 IMAD.MOV), then
@@ -822,7 +649,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                                 kc_dst1 + col * (kBlockTopk * 128));
                         }
                     } else {
-                        // In BF16 / 132B modes Warp 6 does not contend on SMEM
+                        // In BF16 mode Warp 6 does not contend on SMEM
                         // during WG2 dequant, so streaming non-overlapping
                         // columns 5..7 [20480, 32768) before the barrier
                         // overlaps STS with LDS.

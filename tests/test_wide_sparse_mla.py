@@ -32,7 +32,7 @@ D_ROPE = 64
 D_V = D_NOPE + D_LOWRANK  # 640
 D_QK = D_V + D_ROPE  # 704
 FP8_KV_ROW_BYTES = 656
-FP8_LOWRANK_ROW_BYTES = 132
+FP8_LOWRANK_ROW_BYTES = 144
 SCALE = 1.0 / math.sqrt(D_QK)
 
 WIDE_BF16_ATOL = 2e-2
@@ -65,14 +65,16 @@ def _make_fp8_kv_cache(n_pool: int):
     return kv_u8, nope_deq, rope_bf16
 
 
-def _make_fp8_lowrank_cache(n_pool: int, dtype=torch.uint8):
-    """Build 132-byte FP8 lowrank cache (128 e4m3 + 1 fp32 scale) and reference."""
+def _make_fp8_lowrank_cache(
+    n_pool: int, dtype=torch.uint8, row_bytes: int = FP8_LOWRANK_ROW_BYTES
+):
+    """Build FP8 lowrank cache (128 e4m3 + 1 fp32 scale + optional padding) and ref."""
     z_f32 = torch.randn(n_pool, D_LOWRANK, dtype=torch.float32) * 0.5
     amax = z_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
     scale = (amax / 448.0).to(torch.float32)
     q_fp8 = (z_f32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
 
-    buf = torch.empty(n_pool, FP8_LOWRANK_ROW_BYTES, dtype=torch.uint8)
+    buf = torch.zeros(n_pool, row_bytes, dtype=torch.uint8)
     buf[:, :128] = q_fp8.view(torch.uint8)
     buf[:, 128:132] = scale.contiguous().view(torch.uint8)
     if dtype == torch.float8_e4m3fn:
@@ -394,14 +396,18 @@ def test_prefill_wide_sparse_mla_options_and_edges():
     torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
 
 
-@pytest.mark.parametrize("src_mode", ["fp8_u8", "fp8_e4m3", "bf16"])
+@pytest.mark.parametrize("src_mode", ["fp8_u8_132", "fp8_u8_144", "fp8_e4m3", "bf16"])
 @pytest.mark.parametrize("use_row_map", [False, True])
 def test_gather_unpack_lowrank_128(src_mode, use_row_map):
     n_src = 256
-    if src_mode == "fp8_u8":
-        src, ref_all = _make_fp8_lowrank_cache(n_src, dtype=torch.uint8)
+    if src_mode == "fp8_u8_132":
+        src, ref_all = _make_fp8_lowrank_cache(n_src, dtype=torch.uint8, row_bytes=132)
+    elif src_mode == "fp8_u8_144":
+        src, ref_all = _make_fp8_lowrank_cache(n_src, dtype=torch.uint8, row_bytes=144)
     elif src_mode == "fp8_e4m3":
-        src, ref_all = _make_fp8_lowrank_cache(n_src, dtype=torch.float8_e4m3fn)
+        src, ref_all = _make_fp8_lowrank_cache(
+            n_src, dtype=torch.float8_e4m3fn, row_bytes=144
+        )
     else:
         src = torch.randn(n_src, D_LOWRANK, dtype=torch.bfloat16) * 0.5
         ref_all = src
@@ -435,7 +441,7 @@ def test_gather_unpack_lowrank_128(src_mode, use_row_map):
         ("bad_kv_width", "kv_cache must be contiguous uint8 with last dim 656"),
         ("bad_z_rows", "lowrank_cache row count must match kv_cache row count"),
         ("bad_z_fp8_bytes", "FP8 lowrank_cache must have >= 132 bytes"),
-        ("bad_z_fp8_align", "4-byte aligned"),
+        ("bad_z_fp8_align", "16-byte aligned"),
         ("bad_indices_dtype", "indices must be contiguous int32"),
         ("bad_sink_shape", "attn_sink must be contiguous float32"),
     ],
@@ -461,7 +467,7 @@ def test_decode_wide_sparse_mla_invalid_inputs(case, match):
     elif case == "bad_z_fp8_bytes":
         z = torch.zeros(64, 128, dtype=torch.uint8)
     elif case == "bad_z_fp8_align":
-        z = torch.zeros(64, 133, dtype=torch.uint8)
+        z = torch.zeros(64, 132, dtype=torch.uint8)
     elif case == "bad_indices_dtype":
         idx = idx.long()
     elif case == "bad_sink_shape":
@@ -536,29 +542,6 @@ def test_decode_cuda_graph_and_multistream():
     torch.testing.assert_close(out, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
 
 
-def _make_fp8_lowrank_144b(n_pool: int, dtype=torch.uint8):
-    z_f32 = torch.randn(n_pool, D_LOWRANK, dtype=torch.float32) * 0.5
-    amax = z_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-    scale = (amax / 448.0).to(torch.float32).contiguous()
-    q_fp8 = (z_f32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-
-    buf_132 = torch.empty(n_pool, FP8_LOWRANK_ROW_BYTES, dtype=torch.uint8)
-    buf_132[:, :128] = q_fp8.view(torch.uint8)
-    buf_132[:, 128:132] = scale.view(torch.uint8)
-
-    buf_144 = torch.zeros(n_pool, 144, dtype=torch.uint8)
-    buf_144[:, :128] = q_fp8.view(torch.uint8)
-    buf_144[:, 128:132] = scale.view(torch.uint8)
-
-    if dtype == torch.float8_e4m3fn:
-        buf_132 = buf_132.view(torch.float8_e4m3fn)
-        buf_144 = buf_144.view(torch.float8_e4m3fn)
-
-    z_ref = (q_fp8.float() * scale.to(torch.bfloat16).float()).to(torch.bfloat16)
-    return buf_132, buf_144, z_ref
-
-
-@pytest.mark.parametrize("z_dtype", [torch.uint8, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "t_len,k_width,n_pool,use_sink,var_len",
     [
@@ -570,12 +553,11 @@ def _make_fp8_lowrank_144b(n_pool: int, dtype=torch.uint8):
         (320, 64, 1024, True, True),
     ],
 )
-def test_decode_wide_sparse_mla_fp8_tma_144b(
-    z_dtype, t_len, k_width, n_pool, use_sink, var_len
-):
+def test_decode_wide_sparse_mla_fp8_tma_144b(t_len, k_width, n_pool, use_sink, var_len):
     q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
     kv_u8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(n_pool)
-    z_132, z_144, z_ref = _make_fp8_lowrank_144b(n_pool, z_dtype)
+    z_u8, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
+    z_e4m3 = z_u8.view(torch.float8_e4m3fn)
     indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
     topk_len = (
         torch.randint(1, k_width + 1, (t_len,), dtype=torch.int32) if var_len else None
@@ -585,21 +567,21 @@ def test_decode_wide_sparse_mla_fp8_tma_144b(
     ref = _reference_wide_sparse_mla(
         q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
     )
-    out_132 = decode_wide_sparse_mla(
-        q, kv_u8, z_132, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
+    out_u8 = decode_wide_sparse_mla(
+        q, kv_u8, z_u8, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
     )
-    out_144 = decode_wide_sparse_mla(
-        q, kv_u8, z_144, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
+    out_e4m3 = decode_wide_sparse_mla(
+        q, kv_u8, z_e4m3, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
     )
 
-    torch.testing.assert_close(out_144, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
-    torch.testing.assert_close(out_144, out_132, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out_u8, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+    torch.testing.assert_close(out_e4m3, out_u8, atol=0.0, rtol=0.0)
 
 
 def test_decode_wide_sparse_mla_fp8_tma_144b_edges():
     n_pool = 256
     kv_u8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(n_pool)
-    _, z_144, z_ref = _make_fp8_lowrank_144b(n_pool, torch.uint8)
+    z_144, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
 
     q_full = torch.randn(4, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
     q_cz = q_full[..., :D_V].contiguous()
@@ -608,11 +590,15 @@ def test_decode_wide_sparse_mla_fp8_tma_144b_edges():
     indices[2, :] = -1
     ref = _reference_wide_sparse_mla(q_full, k_c_ref, z_ref, k_rope_ref, indices, SCALE)
 
-    out_144 = decode_wide_sparse_mla(
+    out_paged = decode_wide_sparse_mla(
         q_cz, kv_u8, z_144.view(16, 16, 1, 144), indices, SCALE, q_rope=q_rp
     )
-    torch.testing.assert_close(out_144, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
-    assert torch.all(out_144[2] == 0)
+    out_strided = decode_wide_sparse_mla(
+        q_cz, kv_u8, z_144[:, :132], indices, SCALE, q_rope=q_rp
+    )
+    torch.testing.assert_close(out_paged, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+    torch.testing.assert_close(out_strided, out_paged, atol=0.0, rtol=0.0)
+    assert torch.all(out_paged[2] == 0)
 
     row_map = torch.tensor([-1, 0, 17, n_pool, 255], dtype=torch.int32)
     unp_144 = gather_unpack_lowrank_128(z_144, row_map)
