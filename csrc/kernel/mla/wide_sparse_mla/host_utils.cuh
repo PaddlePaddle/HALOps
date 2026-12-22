@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 
 #include "common/cuda_utils.h"
@@ -36,22 +37,58 @@
 namespace halops::mla::wide_sparse {
 
 struct WideSplitWorkspace {
-    torch::Tensor o_accum;
-    torch::Tensor lse_accum;
+    torch::Tensor holder;
+    bf16* o_accum_ptr = nullptr;
+    float* lse_accum_ptr = nullptr;
     int64_t slots = 0;
 };
 
 inline WideSplitWorkspace allocate_split_workspace(const torch::Tensor& q,
-                                                   int64_t slots) {
+                                                   int64_t slots,
+                                                   cudaStream_t stream) {
     WideSplitWorkspace ws{};
-    if (slots > 0) {
-        ws.o_accum =
-            torch::empty({slots, WideMlaDims::kHeads, WideMlaDims::kDimV},
-                         q.options().dtype(torch::kBFloat16));
-        ws.lse_accum = torch::empty({slots, WideMlaDims::kHeads},
-                                    q.options().dtype(torch::kFloat32));
+    if (slots <= 0) return ws;
+
+    constexpr int64_t kOBytesPerSlot =
+        WideMlaDims::kHeads * WideMlaDims::kDimV * sizeof(bf16);
+    constexpr int64_t kLseBytesPerSlot = WideMlaDims::kHeads * sizeof(float);
+    constexpr int64_t kBytesPerSlot = kOBytesPerSlot + kLseBytesPerSlot;
+
+    const int dev = q.get_device();
+    if (stream == nullptr && dev >= 0 && dev < 16) {
+        struct DefaultBuf {
+            void* ptr = nullptr;
+            int64_t cap_slots = 0;
+        };
+        static std::mutex mu;
+        static DefaultBuf cache[16];
+        const std::lock_guard<std::mutex> lock(mu);
+        if (cache[dev].cap_slots < slots) {
+            const int64_t new_cap = std::max<int64_t>(slots, 512);
+            if (cache[dev].ptr != nullptr) {
+                HALOPS_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+                HALOPS_CUDA_CHECK(cudaFree(cache[dev].ptr));
+                cache[dev].ptr = nullptr;
+                cache[dev].cap_slots = 0;
+            }
+            HALOPS_CUDA_CHECK(
+                cudaMalloc(&cache[dev].ptr, new_cap * kBytesPerSlot));
+            cache[dev].cap_slots = new_cap;
+        }
+        uint8_t* base = static_cast<uint8_t*>(cache[dev].ptr);
+        ws.o_accum_ptr = reinterpret_cast<bf16*>(base);
+        ws.lse_accum_ptr =
+            reinterpret_cast<float*>(base + slots * kOBytesPerSlot);
         ws.slots = slots;
+        return ws;
     }
+
+    ws.holder =
+        torch::empty({slots * kBytesPerSlot}, q.options().dtype(torch::kByte));
+    uint8_t* base = ws.holder.data_ptr<uint8_t>();
+    ws.o_accum_ptr = reinterpret_cast<bf16*>(base);
+    ws.lse_accum_ptr = reinterpret_cast<float*>(base + slots * kOBytesPerSlot);
+    ws.slots = slots;
     return ws;
 }
 
@@ -167,10 +204,8 @@ inline void populate_common_params_and_qo_tma(
     params.sink_ptr =
         attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
     params.out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
-    params.o_accum_ptr =
-        ws.slots > 0 ? reinterpret_cast<bf16*>(ws.o_accum.data_ptr()) : nullptr;
-    params.lse_accum_ptr =
-        ws.slots > 0 ? ws.lse_accum.data_ptr<float>() : nullptr;
+    params.o_accum_ptr = ws.slots > 0 ? ws.o_accum_ptr : nullptr;
+    params.lse_accum_ptr = ws.slots > 0 ? ws.lse_accum_ptr : nullptr;
     params.T = static_cast<int>(T);
     params.K = static_cast<int>(K);
     params.num_kv_rows = static_cast<int>(num_kv_rows);

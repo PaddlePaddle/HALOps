@@ -86,6 +86,10 @@ CUTE_DEVICE void rescale_o_all(float scale_factor) {
     }
 }
 
+CUTE_DEVICE void tma_store_wait_read_0() {
+    asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+}
+
 // WG0 (Warps 0..3): Softmax + O Rescale + TMA Epilogue shared by P and D.
 template <int kNumBufs, bool kUseSwizzle, int kNumIndexBufs = kNumBufs,
           class Params, class Smem>
@@ -93,6 +97,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                                          int cta_id, int g_start, int g_end,
                                          int local_tid, int lane_idx) {
     const int l_warp = cutlass::canonical_warp_idx_sync();
+    const uint32_t pair_bar = NamedBarIds::kWg0Warp02 + (l_warp & 1);
     const float scale_log2 = params.sm_scale * CUDART_L2E_F;
     const float2 vscale = {scale_log2, scale_log2};
     const float attn_sink =
@@ -100,15 +105,20 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             ? -CUDART_INF_F
             : (__ldg(params.sink_ptr + (local_tid & 63)) * CUDART_L2E_F);
 
-    bf16* sS_base = smem.sS + lane_idx * 8 + (l_warp & 1) * 32 * 8 +
-                    (l_warp >> 1) * 64 * 16;
+    bf16* sS_base0 = &smem.sS[0][0] + lane_idx * 8 + (l_warp & 1) * 32 * 8 +
+                     (l_warp >> 1) * 64 * 16;
 
     RingState<kNumBufs> r;
     RingState<kNumIndexBufs> r_idx;
+    RingState<2> r_s;
+    int tok_iter = 0;
 
     for_each_tok<kUseSwizzle>(
         params, cta_id, g_start, g_end, [&](const TokJob& job) {
-            cute::tma_store_wait<0>();
+            if (tok_iter > 0) {
+                tma_store_wait_read_0();
+            }
+            ++tok_iter;
             smem.bar_last_store_done.arrive();
 
             float mi = WideMlaDims::kMaxInitVal;
@@ -148,8 +158,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 float cur_max = fmaxf(max0, max1) * scale_log2;
 
                 smem.rowwise_max_buf[local_tid] = cur_max;
-                NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
-                                          NamedBarIds::kWg0Sync);
+                NamedBar::arrive_and_wait(64, pair_bar);
                 cur_max = fmaxf(cur_max, smem.rowwise_max_buf[local_tid ^ 64]);
                 real_mi = fmaxf(real_mi, cur_max);
 
@@ -177,36 +186,42 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 }
                 li = fmaf(li, alpha, sum2.x + sum2.y);
 
-                if (b > 0) {
-                    smem.bar_sv_done[r.prev_idx()].wait(r.prev_phase());
-                    tcgen05_after_thread_sync();
+                const int sst = r_s.idx();
+                const bool sbp = r_s.phase();
+                if (r_s.count >= 2) {
+                    smem.bar_s_free[sst].wait(!sbp);
                 }
 
-                *reinterpret_cast<__int128_t*>(sS_base + 0) =
+                bf16* sS_cur = sS_base0 + sst * (WideMlaDims::kHeads *
+                                                 WideMlaDims::kBlockTopk);
+                *reinterpret_cast<__int128_t*>(sS_cur + 0) =
                     *reinterpret_cast<const __int128_t*>(s_bf16 + 0);
-                *reinterpret_cast<__int128_t*>(sS_base + 64 * 8) =
+                *reinterpret_cast<__int128_t*>(sS_cur + 64 * 8) =
                     *reinterpret_cast<const __int128_t*>(s_bf16 + 4);
 
                 if (b > 0 && should_scale_o) {
+                    smem.bar_sv_done[r.prev_idx()].wait(r.prev_phase());
+                    tcgen05_after_thread_sync();
                     rescale_o_all(alpha);
                     tcgen05_before_thread_sync();
                 }
 
                 cutlass::arch::fence_view_async_shared();
-                smem.bar_so_ready.arrive();
+                smem.bar_so_ready[sst].arrive();
 
                 r.step();
                 r_idx.step();
+                r_s.step();
             }
 
             if (real_mi == -CUDART_INF_F) {
                 li = 0.0f;
                 mi = -CUDART_INF_F;
             }
-            smem.rowwise_max_buf[local_tid] = li;
+            smem.rowwise_li_buf[local_tid] = li;
             NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
                                       NamedBarIds::kWg0Sync);
-            li += smem.rowwise_max_buf[local_tid ^ 64];
+            li += smem.rowwise_li_buf[local_tid ^ 64];
 
             if (!job.is_no_split && local_tid < WideMlaDims::kHeads) {
                 const float lse =
@@ -256,6 +271,9 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             for (int ch = 0; ch < 5; ++ch) {
                 tmem_ld_32dp32bNx<64>(ch * 64, o);
                 cutlass::arch::fence_view_async_tmem_load();
+                if (ch == 4) {
+                    tcgen05_before_thread_sync();
+                }
                 if (ch < 4) {
                     const uint32_t col_byte_off = static_cast<uint32_t>(
                         ((ch >= 2 ? 256 : 0) + (ch & 1) * 64) *

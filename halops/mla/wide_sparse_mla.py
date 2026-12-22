@@ -71,7 +71,7 @@ def decode_wide_sparse_mla(
         out: Optional contiguous bfloat16 ``[T, 64, 640]`` output buffer.
         use_pdl: Enable Programmatic Dependent Launch (on by default).
         evict_first: Optional L2 cache hint override for KV TMA gathers. Defaults to
-            ``True`` when ``T <= 128`` and ``False`` otherwise.
+            ``False`` (``EVICT_NORMAL``).
         l2_swizzle: Enable wave-round-robin token swizzle for multi-token batches
             (improves L2 reuse across speculative verify tokens).
         max_ctas: Optional CTA cap (``0`` uses the built-in exact-split heuristic).

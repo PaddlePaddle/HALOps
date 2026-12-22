@@ -98,22 +98,25 @@ using TiledMMA_PV_Z = decltype(cute::make_tiled_mma(
                                     cute::UMMA::Major::K,
                                     cute::UMMA::Major::MN>{}));
 
-// Shared Q/O/KV union reused by decode and prefill.
+struct alignas(1024) WideKvStage {
+    alignas(1024) bf16 k_c[WideMlaDims::kBlockTopk * WideMlaDims::kDimC];
+    alignas(1024) bf16 k_z[WideMlaDims::kBlockTopk * WideMlaDims::kDimLowrank];
+};
+
+// Q/O occupy stages [2..3] so stages [0..1] overlap KV gather/dequant with Q/O.
 template <int kNumBufs>
 union WideQoKvUnion {
+    static_assert(kNumBufs == 4, "WideQoKvUnion requires 4 KV stages");
     struct {
+        alignas(1024) WideKvStage pad[2];
         alignas(1024) bf16 q_cz[WideMlaDims::kHeads * WideMlaDims::kDimV];
     } q_init;
     struct {
+        alignas(1024) WideKvStage pad[2];
         alignas(1024) bf16 o_buf[WideMlaDims::kHeads * WideMlaDims::kDimV];
     } o_epi;
     struct {
-        struct {
-            alignas(
-                1024) bf16 k_c[WideMlaDims::kBlockTopk * WideMlaDims::kDimC];
-            alignas(1024)
-                bf16 k_z[WideMlaDims::kBlockTopk * WideMlaDims::kDimLowrank];
-        } v[kNumBufs];
+        WideKvStage v[kNumBufs];
     } kv;
 };
 
@@ -128,12 +131,10 @@ struct alignas(1024) DecodeSharedStorage {
 
     alignas(1024) bf16 sQ_rope[WideMlaDims::kHeads * WideMlaDims::kDimRope];
     alignas(128) float p_exchange_buf[4][32 * (WideMlaDims::kBlockTopk / 2)];
-    alignas(128) bf16 sS[WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
+    alignas(128) bf16 sS[2][WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
 
     alignas(16) float rowwise_max_buf[KernelBase::ThreadsPerWarpGroup];
-    alignas(16) __nv_bfloat16 scales[kNumIndexBufs][WideMlaDims::kBlockTopk]
-                                    [WideMlaDims::kFp8ScaleGroups];
-    alignas(16) __nv_bfloat16 z_scales[kNumIndexBufs][WideMlaDims::kBlockTopk];
+    alignas(16) float rowwise_li_buf[KernelBase::ThreadsPerWarpGroup];
     alignas(16) int tma_coord[kNumIndexBufs][WideMlaDims::kBlockTopk];
     alignas(16) uint32_t valid_mask[kNumIndexBufs];
     uint32_t tmem_start_addr;
@@ -144,8 +145,6 @@ struct alignas(1024) DecodeSharedStorage {
 
     TransacBar bar_coord_ready[kNumIndexBufs];
     TransacBar bar_coord_free[kNumIndexBufs];
-    TransacBar bar_scale_ready[kNumIndexBufs];
-    TransacBar bar_scale_free[kNumIndexBufs];
 
     TransacBar bar_raw_ready[kNumBufs];
     TransacBar bar_deq_ready[kNumBufs];
@@ -154,7 +153,8 @@ struct alignas(1024) DecodeSharedStorage {
 
     TransacBar bar_qk_done[kNumBufs];
     TransacBar bar_p_free;
-    TransacBar bar_so_ready;
+    TransacBar bar_so_ready[2];
+    TransacBar bar_s_free[2];
     TransacBar bar_sv_done[kNumBufs];
 };
 
@@ -170,9 +170,10 @@ struct alignas(1024) PrefillSharedStorage {
                                             WideMlaDims::kDimRope];
     alignas(1024) bf16 sQ_rope[WideMlaDims::kHeads * WideMlaDims::kDimRope];
     alignas(128) float p_exchange_buf[4][32 * (WideMlaDims::kBlockTopk / 2)];
-    alignas(128) bf16 sS[WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
+    alignas(128) bf16 sS[2][WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
 
     alignas(16) float rowwise_max_buf[KernelBase::ThreadsPerWarpGroup];
+    alignas(16) float rowwise_li_buf[KernelBase::ThreadsPerWarpGroup];
     alignas(16) int tma_coord[kNumBufs][WideMlaDims::kBlockTopk];
     alignas(16) uint32_t valid_mask[kNumBufs];
     uint32_t tmem_start_addr;
@@ -190,7 +191,8 @@ struct alignas(1024) PrefillSharedStorage {
 
     TransacBar bar_qk_done[kNumBufs];
     TransacBar bar_p_free;
-    TransacBar bar_so_ready;
+    TransacBar bar_so_ready[2];
+    TransacBar bar_s_free[2];
     TransacBar bar_sv_done[kNumBufs];
 };
 

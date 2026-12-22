@@ -176,8 +176,9 @@ torch::Tensor PrefillWideSparseMla(
         !use_bn64 && ((num_ctas > T) || (total_blocks % num_ctas != 0) ||
                       (static_cast<int>(T) % num_ctas != 0));
 
+    cudaStream_t stream = GetCurrentCUDAStream(q);
     const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
-    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots, stream);
 
     PrefillParams params{};
     populate_common_params_and_qo_tma(
@@ -212,7 +213,6 @@ torch::Tensor PrefillWideSparseMla(
         {static_cast<uint64_t>(k_rope.stride(0)) * sizeof(bf16)}, {64u, 1u},
         /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 
-    cudaStream_t stream = GetCurrentCUDAStream(q);
     if (use_bn64) {
         launch_wide_main_kernel<prefill_bn64_wide_sparse_mla_kernel,
                                 sizeof(PrefillBn64SharedStorage),

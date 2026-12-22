@@ -108,7 +108,8 @@ template <class Smem, class TensorS, class TensorOC, class TensorOZ>
 CUTE_DEVICE void issue_pv_stage(Smem& smem, int st, bool init_acc,
                                 TiledMMA_PV_C& mma_pv_c,
                                 TiledMMA_PV_Z& mma_pv_z, TensorS& sS_t,
-                                TensorOC& tO_c, TensorOZ& tO_z) {
+                                TensorOC& tO_c, TensorOZ& tO_z,
+                                TransacBar& bar_s_free) {
     auto sV_c = cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_c),
                                   SmemLayoutVTiles<8>{});
     auto sV_z = cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_z),
@@ -116,6 +117,7 @@ CUTE_DEVICE void issue_pv_stage(Smem& smem, int st, bool init_acc,
     umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
     umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
     umma_arrive_noelect(smem.bar_sv_done[st]);
+    umma_arrive_noelect(bar_s_free);
 }
 
 }  // namespace halops::mla::wide_sparse

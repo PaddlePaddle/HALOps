@@ -140,7 +140,10 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                 smem.bar_sv_done[s].init(1);
             }
             smem.bar_p_free.init(KernelBase::ThreadsPerWarpGroup);
-            smem.bar_so_ready.init(KernelBase::ThreadsPerWarpGroup);
+            for (int s = 0; s < 2; ++s) {
+                smem.bar_so_ready[s].init(KernelBase::ThreadsPerWarpGroup);
+                smem.bar_s_free[s].init(1);
+            }
             cutlass::arch::fence_barrier_init();
         }
         cute::TMEM::Allocator1Sm().allocate(TmemCols::kTotal,
@@ -196,8 +199,6 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
             auto sQ_rope = cute::make_tensor(cute::make_smem_ptr(smem.sQ_rope),
                                              SmemLayoutQRope{});
-            auto sS_t =
-                cute::make_tensor(cute::make_smem_ptr(smem.sS), SmemLayoutS{});
 
             cute::UMMA::SmemDescriptor sQ_cz_desc = cute::UMMA::make_umma_desc<
                 cute::UMMA::Major::K>(cute::make_tensor(
@@ -208,6 +209,7 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
             RingState<kNumBufs> r_qk;
             RingState<kNumBufs> r_pv;
+            RingState<2> r_s;
 
             auto issue_qk = [&]() {
                 const int st = r_qk.idx();
@@ -249,12 +251,17 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                             issue_qk();
                         }
 
-                        smem.bar_so_ready.wait(r_pv.count & 1);
+                        const int sst = r_s.idx();
+                        smem.bar_so_ready[sst].wait(r_s.phase());
                         tcgen05_after_thread_sync();
+                        auto sS_t = cute::make_tensor(
+                            cute::make_smem_ptr(smem.sS[sst]), SmemLayoutS{});
 
                         issue_pv_stage(smem, r_pv.idx(), b == 0, mma_pv_c,
-                                       mma_pv_z, sS_t, tO_c, tO_z);
+                                       mma_pv_z, sS_t, tO_c, tO_z,
+                                       smem.bar_s_free[sst]);
                         r_pv.step();
+                        r_s.step();
                     }
                 });
 

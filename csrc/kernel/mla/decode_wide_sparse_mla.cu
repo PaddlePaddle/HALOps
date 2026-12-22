@@ -119,12 +119,30 @@ torch::Tensor DecodeWideSparseMla(
         const int max_sp = (T <= 4) ? 17 : ((T <= 8) ? 14 : 16);
         const int sp = std::max(1, std::min(num_sms / static_cast<int>(T),
                                             std::min(blocks_per_tok, max_sp)));
-        num_ctas_64 = T * sp;
+        const int64_t exact_ctas = T * sp;
+        const int max_blk_exact = (blocks_per_tok + sp - 1) / sp;
+        const int full_ctas =
+            static_cast<int>(std::min<int64_t>(num_sms, total_blocks));
+        const int max_blk_full = (total_blocks + full_ctas - 1) / full_ctas;
+        if (sp >= 2 && sp <= 3 && max_blk_exact - max_blk_full >= 8) {
+            num_ctas_64 = full_ctas;
+        } else {
+            num_ctas_64 = exact_ctas;
+        }
+    } else if (T >= 112 && T <= num_sms) {
+        const int full_ctas =
+            static_cast<int>(std::min<int64_t>(num_sms, total_blocks));
+        const int max_blk_full = (total_blocks + full_ctas - 1) / full_ctas;
+        if (T < num_sms && blocks_per_tok - max_blk_full >= 16) {
+            num_ctas_64 = full_ctas;
+        } else {
+            num_ctas_64 = T;
+        }
     } else {
         const int64_t waves = (T + num_sms - 1) / num_sms;
         const float wave_eff =
             static_cast<float>(T) / static_cast<float>(waves * num_sms);
-        if ((T <= num_sms && T >= 112) || (T >= 1024 && wave_eff >= 0.90f)) {
+        if (T >= 1024 && wave_eff >= 0.90f) {
             num_ctas_64 = T;
         } else {
             num_ctas_64 = std::min<int64_t>(num_sms, total_blocks);
@@ -138,10 +156,11 @@ torch::Tensor DecodeWideSparseMla(
                            (static_cast<int>(T) % num_ctas != 0);
     const int swizzle_P =
         (l2_swizzle && T > num_ctas && num_ctas <= num_sms) ? num_ctas : 0;
-    const bool evict_first = evict_first_opt.value_or(T <= 128);
+    const bool evict_first = evict_first_opt.value_or(false);
 
+    cudaStream_t stream = GetCurrentCUDAStream(q);
     const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
-    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots, stream);
 
     DecodeParams params{};
     populate_common_params_and_qo_tma(
@@ -163,11 +182,11 @@ torch::Tensor DecodeWideSparseMla(
     params.tmap_k_raw = CreateTmaDesc<2, uint32_t>(
         "decode_wide_sparse_mla.k_raw",
         reinterpret_cast<const uint32_t*>(params.kv_fp8_ptr),
-        {static_cast<uint64_t>(WideMlaDims::kDimC / 4),
+        {static_cast<uint64_t>(WideMlaDims::kFp8RopeOffset / 4),
          static_cast<uint64_t>(num_pool)},
         {static_cast<uint64_t>(WideMlaDims::kFp8RowBytes)},
         {static_cast<uint32_t>(WideMlaDims::kRawCSmemStride / 4), 1u},
-        /*use_swizzle=*/false, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+        /*use_swizzle=*/false, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 
     params.tmap_k_rope = CreateTmaDesc<2, __nv_bfloat16>(
         "decode_wide_sparse_mla.k_rope",
@@ -190,14 +209,13 @@ torch::Tensor DecodeWideSparseMla(
         params.tmap_z = CreateTmaDesc<2, uint32_t>(
             "decode_wide_sparse_mla.z_raw",
             reinterpret_cast<const uint32_t*>(params.z_fp8_ptr),
-            {static_cast<uint64_t>(WideMlaDims::kDimLowrank / 4),
+            {static_cast<uint64_t>(WideMlaDims::kFp8LowrankBytes / 4),
              static_cast<uint64_t>(num_pool)},
             {static_cast<uint64_t>(z_stride_bytes)},
             {static_cast<uint32_t>(WideMlaDims::kRawZSmemStride / 4), 1u},
-            /*use_swizzle=*/false, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+            /*use_swizzle=*/false, CU_TENSOR_MAP_L2_PROMOTION_NONE);
     }
 
-    cudaStream_t stream = GetCurrentCUDAStream(q);
     auto dispatch_mode = [&]<LowrankMode kMode>() {
         constexpr size_t kSmemBytes = sizeof(DecodeSharedStorage);
         if (evict_first) {
