@@ -98,7 +98,7 @@ using TiledMMA_PV_Z = decltype(cute::make_tiled_mma(
                                     cute::UMMA::Major::K,
                                     cute::UMMA::Major::MN>{}));
 
-// Shared Q/O/KV union reused by both decode (3 stages) and prefill (4 stages).
+// Shared Q/O/KV union reused by decode and prefill.
 template <int kNumBufs>
 union WideQoKvUnion {
     struct {
@@ -119,36 +119,35 @@ union WideQoKvUnion {
 
 struct alignas(1024) DecodeSharedStorage {
     static constexpr int kNumBufs = DecodeConfig::kNumBufs;
+    static constexpr int kNumIndexBufs = DecodeConfig::kNumIndexBufs;
 
     WideQoKvUnion<kNumBufs> u;
 
     alignas(1024) bf16 k_rope_pad[kNumBufs][WideMlaDims::kBlockTopk * 2 *
                                             WideMlaDims::kDimRope];
-    alignas(1024)
-        uint8_t sRaw[kNumBufs][WideMlaDims::kBlockTopk * WideMlaDims::kDimC];
 
     alignas(1024) bf16 sQ_rope[WideMlaDims::kHeads * WideMlaDims::kDimRope];
     alignas(128) float p_exchange_buf[4][32 * (WideMlaDims::kBlockTopk / 2)];
     alignas(128) bf16 sS[WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
 
     alignas(16) float rowwise_max_buf[KernelBase::ThreadsPerWarpGroup];
-    alignas(16) __nv_bfloat16
-        scales[kNumBufs][WideMlaDims::kBlockTopk][WideMlaDims::kFp8ScaleGroups];
-    alignas(16) int tma_coord[kNumBufs][WideMlaDims::kBlockTopk];
-    alignas(16) uint32_t valid_mask[kNumBufs];
+    alignas(16) __nv_bfloat16 scales[kNumIndexBufs][WideMlaDims::kBlockTopk]
+                                    [WideMlaDims::kFp8ScaleGroups];
+    alignas(16) __nv_bfloat16 z_scales[kNumIndexBufs][WideMlaDims::kBlockTopk];
+    alignas(16) int tma_coord[kNumIndexBufs][WideMlaDims::kBlockTopk];
+    alignas(16) uint32_t valid_mask[kNumIndexBufs];
     uint32_t tmem_start_addr;
 
     TransacBar bar_last_store_done;
     TransacBar bar_q_tma;
     TransacBar bar_q_utccp;
 
-    TransacBar bar_coord_ready[kNumBufs];
-    TransacBar bar_coord_free[kNumBufs];
-    TransacBar bar_scale_ready[kNumBufs];
-    TransacBar bar_scale_free[kNumBufs];
+    TransacBar bar_coord_ready[kNumIndexBufs];
+    TransacBar bar_coord_free[kNumIndexBufs];
+    TransacBar bar_scale_ready[kNumIndexBufs];
+    TransacBar bar_scale_free[kNumIndexBufs];
 
     TransacBar bar_raw_ready[kNumBufs];
-    TransacBar bar_raw_free[kNumBufs];
     TransacBar bar_deq_ready[kNumBufs];
     TransacBar bar_zr_ready[kNumBufs];
     TransacBar bar_rope_free[kNumBufs];

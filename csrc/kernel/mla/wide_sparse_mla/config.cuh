@@ -43,8 +43,10 @@ struct WideMlaDims {
     static constexpr int kFp8RowBytes =
         kFp8RopeOffset + kDimRope * sizeof(bf16);  // 656
 
-    // Packed FP8 low-rank row: 128 e4m3 + 1 fp32 scale.
     static constexpr int kFp8LowrankBytes = kDimLowrank + sizeof(float);  // 132
+
+    static constexpr int kRawCSmemStride = kDimC + 64;        // 576 B
+    static constexpr int kRawZSmemStride = kDimLowrank + 64;  // 192 B
 
     static constexpr int kBlockTopk = 32;
     static constexpr int kMaxSplits = 64;
@@ -54,6 +56,23 @@ struct WideMlaDims {
     static_assert(kHeads == 64, "wide sparse MLA requires 64 query heads");
     static_assert(kDimRope == 64, "wide sparse MLA requires 64 RoPE dims");
     static_assert(kFp8RowBytes == 656, "unexpected inline FP8 KV row size");
+    static_assert(kRawCSmemStride % 128 == 64 &&
+                      (4 * kRawCSmemStride) % 128 == 0 &&
+                      kBlockTopk * kRawCSmemStride <=
+                          kBlockTopk * kDimC * static_cast<int>(sizeof(bf16)),
+                  "kRawCSmemStride must be bank-conflict-free and fit in k_c");
+    static_assert(kRawZSmemStride % 128 == 64 &&
+                      (4 * kRawZSmemStride) % 128 == 0 &&
+                      kBlockTopk * kRawZSmemStride <=
+                          kBlockTopk * kDimLowrank *
+                              static_cast<int>(sizeof(bf16)),
+                  "kRawZSmemStride must be bank-conflict-free and fit in k_z");
+};
+
+enum class LowrankMode : int {
+    kBf16 = 0,
+    kFp8InlineLegacy = 1,
+    kFp8InlineTma = 2,
 };
 
 // Shared TMEM column map across decode and prefill (total 512 columns).
@@ -72,14 +91,16 @@ struct NamedBarIds {
     static constexpr uint32_t kWg0Sync = 1;
     static constexpr uint32_t kWg0Warp02 = 2;
     static constexpr uint32_t kWg0Warp13 = 3;
+    static constexpr uint32_t kWg2Sync = 4;
 };
 
 struct DecodeConfig {
-    static constexpr int kNumBufs = 3;
+    static constexpr int kNumBufs = 4;
+    static constexpr int kNumIndexBufs = 6;
     static constexpr int kNumThreads = 3 * KernelBase::ThreadsPerWarpGroup;
     static constexpr int kSoftmaxRegs = 232;
     static constexpr int kAuxRegs = 80;
-    static constexpr int kDequantRegs = 88;
+    static constexpr int kDequantRegs = 192;
 };
 
 struct PrefillConfig {

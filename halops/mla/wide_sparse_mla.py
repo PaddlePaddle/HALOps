@@ -47,7 +47,8 @@ def decode_wide_sparse_mla(
 
     Directly consumes a 656-byte FP8 KV cache (512 e4m3 nope + 4 fp32 group scales +
     64 bf16 rope) together with a BF16 (128 bf16) or FP8-packed (128 e4m3 + 1 fp32
-    scale = 132 B) low-rank auxiliary cache without materializing a wide BF16 copy.
+    scale; 16-byte aligned e.g. 144 B/row enables TMA Gather4) low-rank auxiliary
+    cache without materializing a wide BF16 copy.
 
     Negative or out-of-range indices are skipped; a query with no valid keys yields 0.
 
@@ -60,7 +61,8 @@ def decode_wide_sparse_mla(
         lowrank_cache: Auxiliary low-rank cache with matching ``N_kv`` rows:
             either ``bfloat16`` with last dim ``128`` (16-byte aligned row stride),
             or ``uint8`` / ``float8_e4m3fn`` with last dim ``>= 132`` bytes
-            (128 e4m3 elements followed by 1 fp32 scale).
+            (128 e4m3 elements followed by 1 fp32 scale; 16-byte aligned rows such as
+            ``144`` bytes/row use the TMA Gather4 path).
         indices: Contiguous int32 ``[T, K]`` KV slot indices.
         softmax_scale: Finite positive scale applied to ``Q K^T`` logits (not sink).
         topk_lengths: Optional contiguous int32 ``[T]`` valid key counts per token.
@@ -159,7 +161,7 @@ def gather_unpack_lowrank_128(
     lowrank_buf: torch.Tensor,
     row_map: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Gather and unpack 128-dim FP8 (132 B/row) or BF16 low-rank rows to BF16.
+    """Gather and unpack 128-dim FP8 (132/144 B/row) or BF16 low-rank rows to BF16.
 
     Args:
         lowrank_buf: Source low-rank buffer on CUDA (``>= 2D``, contiguous last dim):

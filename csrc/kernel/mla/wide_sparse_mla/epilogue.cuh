@@ -87,7 +87,8 @@ CUTE_DEVICE void rescale_o_all(float scale_factor) {
 }
 
 // WG0 (Warps 0..3): Softmax + O Rescale + TMA Epilogue shared by P and D.
-template <int kNumBufs, bool kUseSwizzle, class Params, class Smem>
+template <int kNumBufs, bool kUseSwizzle, int kNumIndexBufs = kNumBufs,
+          class Params, class Smem>
 CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                                          int cta_id, int g_start, int g_end,
                                          int local_tid, int lane_idx) {
@@ -103,6 +104,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                     (l_warp >> 1) * 64 * 16;
 
     RingState<kNumBufs> r;
+    RingState<kNumIndexBufs> r_idx;
 
     for_each_tok<kUseSwizzle>(
         params, cta_id, g_start, g_end, [&](const TokJob& job) {
@@ -118,10 +120,12 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             for (int b = 0; b < num_b; ++b) {
                 const int st = r.idx();
                 const bool bp = r.phase();
+                const int ist = r_idx.idx();
+                const bool ibp = r_idx.phase();
 
-                smem.bar_coord_ready[st].wait(bp);
-                const uint32_t vmask32 = smem.valid_mask[st];
-                smem.bar_coord_free[st].arrive();
+                smem.bar_coord_ready[ist].wait(ibp);
+                const uint32_t vmask32 = smem.valid_mask[ist];
+                smem.bar_coord_free[ist].arrive();
                 const uint16_t vmask16 =
                     (l_warp >= 2) ? static_cast<uint16_t>(vmask32 >> 16)
                                   : static_cast<uint16_t>(vmask32 & 0xffffu);
@@ -192,6 +196,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 smem.bar_so_ready.arrive();
 
                 r.step();
+                r_idx.step();
             }
 
             if (real_mi == -CUDART_INF_F) {
