@@ -249,20 +249,22 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
     const bool leader = (lane % kGroupLanes) == 0u;
 
 #pragma unroll 1
-    for (std::uint32_t i = warp_idx * kBlocksPerWarp;
-         i < NumRows * NumQuantBlocks; i += num_quant_warps * kBlocksPerWarp) {
-        const std::uint32_t row = i / NumQuantBlocks;
+    for (std::uint32_t task = warp_idx * kBlocksPerWarp;
+         task < NumRows * NumQuantBlocks;
+         task += num_quant_warps * kBlocksPerWarp) {
+        const std::uint32_t row = task / NumQuantBlocks;
         const std::uint32_t global_row = tile.row_start + row;
-        const std::uint32_t blk = i % NumQuantBlocks;
+        const std::uint32_t blk = task % NumQuantBlocks;
         const std::uint32_t slot =
             tile.staging_slot_base + blk / BlocksPerStage;
         const std::uint32_t chunk_at = (blk % BlocksPerStage) * kChunksPerBlock;
-        const std::uint32_t k = (tile.block_base + blk) * QuantBlock + col;
+        const std::uint32_t feature =
+            (tile.block_base + blk) * QuantBlock + col;
         const std::uint32_t src_row =
             global_row < tile.actual_num_rows ? row : 0u;
         const DataType::ElementA* values;
         if constexpr (Staged) {
-            const std::uint32_t rel = k - k_base;
+            const std::uint32_t rel = feature - k_base;
             const std::uint32_t chunk = (rel % SwizzleBoxK) / 8u;
             values = data + (rel / SwizzleBoxK) * (NumRows * SwizzleBoxK) +
                      src_row * SwizzleBoxK + (chunk ^ (src_row % 8u)) * 8u +
@@ -271,7 +273,7 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
             values = data +
                      (global_row < tile.actual_num_rows ? global_row : 0u) *
                          NumCols +
-                     k;
+                     feature;
         }
 
         const std::uint32_t kc = chunk_at + col / 16u;
@@ -294,15 +296,17 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
         float4 fragments[ValuesPerLane / 4u];
         float local_max = 0.0f;
 #pragma unroll
-        for (int idx = 0; idx < ValuesPerLane / 4u; ++idx) {
-            const float4 frag = load_quantize_pair(values + 4 * idx);
+        for (std::uint32_t idx = 0u; idx < ValuesPerLane / 4u; ++idx) {
+            const float4 frag = load_quantize_pair(values + 4u * idx);
             fragments[idx] = frag;
-            const float max_pair = fmaxf(fmaxf(fabsf(frag.x), fabsf(frag.y)),
-                                         fmaxf(fabsf(frag.z), fabsf(frag.w)));
-            local_max = fmaxf(local_max, max_pair);
+            const float max_fragment =
+                fmaxf(fmaxf(fabsf(frag.x), fabsf(frag.y)),
+                      fmaxf(fabsf(frag.z), fabsf(frag.w)));
+            local_max = ValuesPerLane == 4u ? max_fragment
+                                            : fmaxf(local_max, max_fragment);
         }
 #pragma unroll
-        for (int offset = 1; offset < kGroupLanes; offset *= 2) {
+        for (std::uint32_t offset = 1u; offset < kGroupLanes; offset *= 2u) {
             local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max,
                                                          offset, kGroupLanes));
         }
@@ -311,7 +315,7 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
 
         Packed packed;
 #pragma unroll
-        for (int idx = 0; idx < ValuesPerLane / 4u; ++idx) {
+        for (std::uint32_t idx = 0u; idx < ValuesPerLane / 4u; ++idx) {
             const auto& frag = fragments[idx];
             const auto lo = __nv_cvt_float2_to_fp8x2(
                 make_float2(frag.x * inv_scale, frag.y * inv_scale),
@@ -319,7 +323,8 @@ __device__ inline void quantize_mxfp8_groupwise_1x32(
             const auto hi = __nv_cvt_float2_to_fp8x2(
                 make_float2(frag.z * inv_scale, frag.w * inv_scale),
                 __NV_SATFINITE, __NV_E4M3);
-            packed.words[idx] = std::uint32_t(lo) | (std::uint32_t(hi) << 16);
+            packed.words[idx] = static_cast<std::uint32_t>(lo) |
+                                (static_cast<std::uint32_t>(hi) << 16u);
         }
         *dst = packed;
         if (leader) {

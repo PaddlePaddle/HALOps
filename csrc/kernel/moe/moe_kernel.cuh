@@ -45,19 +45,6 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     static_assert(sizeof(MoESharedStorage<Dims>) <= 228 * 1024,
                   "MoESharedStorage<Dims> exceeds the 228 KB per-block SHM "
                   "budget.");
-    static_assert(Dims::kNumTokens <= 16,
-                  "fused_moe_kernel only supports kNumTokens<=16.");
-
-    assert(blockDim.x == Dims::KernelConfig::kBlockSize);
-    assert(blockDim.y == 1 && blockDim.z == 1);
-
-    assert(gridDim.x >= Traits::kMinGrid);
-    assert(gridDim.x <= Traits::kMaxGrid);
-    assert(gridDim.y == 1 && gridDim.z == 1);
-
-    assert(mainloop_params.num_tokens <= Dims::kNumTokens);
-    assert(mainloop_params.top_k >= 1 &&
-           mainloop_params.top_k <= Dims::kMaxTopk);
 
     extern __shared__ char smem_buffer[];
     MoESharedStorage<Dims>* __restrict__ smem =
@@ -103,13 +90,7 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     sched.begin_phase(BlockPhase::kDown, smem->routing.active_expert_count);
     collective_mainloop.run_down(mainloop_params, smem, sched);
 
-    // Phase 4: gather and combine each token's top_k combine slots.
-    if constexpr (Traits::TailGeometry::kTpSize > 1) {
-        collective_mainloop.prefetch_tail_weights(mainloop_params);
-        collective_mainloop.combine(mainloop_params, smem, sched.cta_group());
-    }
-
-    // Phase 5: the latent moe tail.
+    // Run TP latent publication and the latent moe tail.
     collective_mainloop.run_tail(mainloop_params, smem, sched.cta_group());
 
     pdl_trigger();

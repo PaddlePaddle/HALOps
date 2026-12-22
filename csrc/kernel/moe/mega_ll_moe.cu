@@ -136,38 +136,39 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
 }
 
 template <typename MoEDims>
-void CheckTailFc2Shape(const torch::Tensor& tail_fc2_weight,
-                       const std::optional<torch::Tensor>& tail_fc2_scale,
-                       const c10::Device& expected_device) {
+void CheckLatentUpShape(
+    const torch::Tensor& latent_up_weight,
+    const std::optional<torch::Tensor>& latent_up_weight_scale,
+    const c10::Device& expected_device) {
     using Geometry = moe::TailGeometryT<MoEDims>;
     constexpr std::int64_t kBlock = Geometry::kScaleBlock;
     constexpr std::int64_t kScaleRows =
         Geometry::kMxfp8 ? MoEDims::kHiddenSize : MoEDims::kHiddenSize / kBlock;
     constexpr std::int64_t kScaleCols = Geometry::kScaleCols;
-    TORCH_CHECK(tail_fc2_weight.dim() == 2 &&
-                    tail_fc2_weight.size(0) == MoEDims::kHiddenSize &&
-                    tail_fc2_weight.size(1) == MoEDims::kLatentSize,
+    TORCH_CHECK(latent_up_weight.dim() == 2 &&
+                    latent_up_weight.size(0) == MoEDims::kHiddenSize &&
+                    latent_up_weight.size(1) == MoEDims::kLatentSize,
                 "latent_up_weight must be [H, L].");
-    TORCH_CHECK(tail_fc2_weight.is_cuda() &&
-                    tail_fc2_weight.device() == expected_device &&
-                    tail_fc2_weight.is_contiguous(),
+    TORCH_CHECK(latent_up_weight.is_cuda() &&
+                    latent_up_weight.device() == expected_device &&
+                    latent_up_weight.is_contiguous(),
                 "latent_up_weight must be contiguous and on the same CUDA "
                 "device as input.");
     if constexpr (Geometry::kNoQuant) {
-        TORCH_CHECK(tail_fc2_weight.scalar_type() == at::kBFloat16,
+        TORCH_CHECK(latent_up_weight.scalar_type() == at::kBFloat16,
                     "latent_up_weight must be bfloat16 for the BF16 "
                     "latent configuration.");
-        TORCH_CHECK(!tail_fc2_scale.has_value(),
+        TORCH_CHECK(!latent_up_weight_scale.has_value(),
                     "latent_up_weight_scale must be None when "
                     "latent_up_weight is bfloat16.");
     } else {
-        TORCH_CHECK(tail_fc2_weight.scalar_type() == at::kFloat8_e4m3fn,
+        TORCH_CHECK(latent_up_weight.scalar_type() == at::kFloat8_e4m3fn,
                     "latent_up_weight must be float8_e4m3fn for the "
                     "quantized latent configuration.");
-        TORCH_CHECK(tail_fc2_scale.has_value(),
+        TORCH_CHECK(latent_up_weight_scale.has_value(),
                     "latent_up_weight_scale is required for quantized "
                     "latent_up_weight.");
-        const auto& scale = *tail_fc2_scale;
+        const auto& scale = *latent_up_weight_scale;
         TORCH_CHECK(scale.dim() == 2 && scale.size(0) == kScaleRows &&
                         scale.size(1) == kScaleCols,
                     "latent_up_weight_scale must be [", kScaleRows, ", ",
@@ -252,8 +253,8 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
              const torch::Tensor& shared_down_weight_scale,
              const torch::Tensor& latent_down_weight,
              const std::optional<torch::Tensor>& latent_down_weight_scale,
-             const torch::Tensor& tail_fc2_weight,
-             const std::optional<torch::Tensor>& tail_fc2_scale,
+             const torch::Tensor& latent_up_weight,
+             const std::optional<torch::Tensor>& latent_up_weight_scale,
              const torch::Tensor& tail_norm_weight,
              const std::optional<torch::Tensor>& correction_bias,
              const std::optional<torch::Tensor>& per_expert_scale,
@@ -283,10 +284,11 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
                                       latent_down_weight_scale, input.device());
     }
     CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
-    CheckTailFc2Shape<MoEDims>(tail_fc2_weight, tail_fc2_scale, input.device());
+    CheckLatentUpShape<MoEDims>(latent_up_weight, latent_up_weight_scale,
+                                input.device());
     if constexpr (MoEDims::kUseLatent) {
         TORCH_CHECK(
-            latent_down_weight.scalar_type() == tail_fc2_weight.scalar_type(),
+            latent_down_weight.scalar_type() == latent_up_weight.scalar_type(),
             "latent_down_weight and latent_up_weight must use the same dtype.");
     }
     CheckRoutingVectors<MoEDims>(correction_bias, per_expert_scale);
@@ -372,12 +374,14 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     args.tail_mc_base = reinterpret_cast<std::uint8_t*>(
         static_cast<std::uintptr_t>(tail_mc_base));
     args.tail_epochs = static_cast<std::uint32_t*>(tail_epochs.data_ptr());
-    args.tail_fc2_w8 = static_cast<const typename TailGeometry::ElementWeight*>(
-        tail_fc2_weight.const_data_ptr());
-    args.tail_fc2_scale =
+    args.latent_up_weight =
+        static_cast<const typename TailGeometry::ElementWeight*>(
+            latent_up_weight.const_data_ptr());
+    args.latent_up_weight_scale =
         static_cast<const typename TailGeometry::ElementScale*>(
-            tail_fc2_scale.has_value() ? tail_fc2_scale->const_data_ptr()
-                                       : nullptr);
+            latent_up_weight_scale.has_value()
+                ? latent_up_weight_scale->const_data_ptr()
+                : nullptr);
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(
         tail_norm_weight.const_data_ptr());
     args.tail_out = static_cast<DataType::ElementOut*>(tail_out.data_ptr());
@@ -454,8 +458,8 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
                const std::optional<torch::Tensor>& latent_down_weight_scale,
-               const torch::Tensor& tail_fc2_weight,
-               const std::optional<torch::Tensor>& tail_fc2_scale,
+               const torch::Tensor& latent_up_weight,
+               const std::optional<torch::Tensor>& latent_up_weight_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -505,7 +509,7 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
             expert_down_weights, expert_down_weights_scale, shared_up_weight,
             shared_up_weight_scale, shared_down_weight,
             shared_down_weight_scale, latent_down_weight,
-            latent_down_weight_scale, tail_fc2_weight, tail_fc2_scale,
+            latent_down_weight_scale, latent_up_weight, latent_up_weight_scale,
             tail_norm_weight, correction_bias, per_expert_scale, tail_epochs,
             tail_uc_bases, workspace, tail_out, top_k, scoring_type,
             activation_type, tp_rank, tail_mc_base, tail_grid_cap, renormalize,
@@ -548,7 +552,7 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
 
     const bool latent_down_bf16 =
         latent_down_weight.scalar_type() == at::kBFloat16;
-    const bool latent_up_bf16 = tail_fc2_weight.scalar_type() == at::kBFloat16;
+    const bool latent_up_bf16 = latent_up_weight.scalar_type() == at::kBFloat16;
     TORCH_CHECK(latent_down_bf16 == latent_up_bf16,
                 "latent_down_weight and latent_up_weight must use the same "
                 "dtype (both fp8 or both bf16).");

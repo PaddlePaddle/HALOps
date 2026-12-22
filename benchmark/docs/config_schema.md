@@ -5,7 +5,7 @@
 ## 加载规则
 
 - `scenario` 必须在对应算子类别的 `SCENARIOS` 中注册。
-- `batch_sizes` 由入口程序逐项展开为 `batch_size`；两者均未配置时使用 `1`。
+- `batch_sizes` 逐项展开为 `batch_size`，两者均未配置时使用 `1`。每份配置只调用一次 scenario；TP4 的 MoE 在场景内展开所有测试点并复用同一个进程组。
 - 自动发现使用递归扫描，但仅接收直接父目录名为已注册算子类别的 `.yaml` 或 `.yml` 文件。
 - 裸文件名仅在 `<configs_dir>/<op>/` 的直接子目录中匹配；带目录的相对路径基于 `--configs-dir` 解析；绝对路径不受 `--configs-dir` 限制。所有显式路径均根据直接父目录名识别算子类别。
 
@@ -31,7 +31,7 @@
 | 字段 | 必选 | 默认 | 说明 |
 |---|---|---|---|
 | `cold_l2_cache` | 否 | `true` | 每次测量前清空 GPU L2 cache |
-| `use_cuda_graph` | 否 | `false` | 仅 `cupti` 计时方式生效 |
+| `use_cuda_graph` | 否 | `false` | 在支持 Graph 的场景中捕获并重放。命令行传入 `--cuda-graph` 时开启，省略时沿用此设置 |
 | `timeout` | 否 | `120` | subprocess 超时时间，单位为秒 |
 
 **环境与输入**
@@ -136,7 +136,9 @@
 
 - `batch_sizes`（默认 `[1]`）：token 数，取值为 `1..16`。
 - `top_k_list`（默认 `[8]`）：选择专家数，取值为 `1..10`。
-- `tp_size`（默认 `1`）：此 benchmark 当前仅支持单卡。
+- `tp_size` 可选 `1`（默认）或 `4`。TP4 使用 `--gpu` 指定的前四张 GPU，要求支持 NVLS multicast。`timeout` 对整个四卡配置生效。
+- `calls_per_graph` 默认为 `1`。使用 `event` 且 `use_cuda_graph=true` 时，每张图捕获这么多次调用，重放时间按调用数均摊。
+- `quant_modes` 可一次指定多个量化模式，与 `batch_sizes` 和 `top_k_list` 组合遍历。省略时读取 `quant_mode`。
 - `quant_mode`：`w8a8-blockwise`（默认）、`w8a8-mxfp8` 或 `w4a8-mxfp4`。
 - `activation`：`silu`（默认）或 `situ`。SiTU 可配置 `situ_beta`（默认 `4.0`）和 `situ_linear_beta`（默认 `25.0`）。
 - `scoring_func`：`sigmoid`（默认）或 `softmax`；`renormalize` 默认 `true`。
@@ -144,6 +146,8 @@
 - `seed`：输入与原始 BF16 权重的随机种子，默认 `0`。
 - `grid_cap`：kernel CTA 上限，默认 `0`。
 - `backends`：`halops`。
+
+TP4 默认使用 `event`，每次采样取四卡耗时的最大值，再计算 `median_us` 和 `std_us`。开启 `refcheck` 时，Graph 重放结果先与相同输入的普通调用逐元素核对。随后将各卡的 routed 和 shared 分片分别求和，用 BF16 golden 检查所有 rank 的输出。
 
 固定形状为 `hidden_size=4096`、`intermediate_size=512`、`latent_size=2048`、`num_experts=512`，配置其他形状会报错。
 

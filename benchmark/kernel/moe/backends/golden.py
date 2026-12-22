@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 
@@ -152,12 +153,17 @@ def tail(inp: dict, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
     routed_float = routed.float()
     rms = torch.rsqrt(routed_float.square().mean(dim=-1, keepdim=True) + inp["eps"])
     normed = (routed_float * rms * inp["tail_norm_weight"].float()).bfloat16()
-    fc2 = normed @ inp["latent_up_weight"].T
-    return (fc2.float() + shared.float()).bfloat16()
+    latent_up = normed @ inp["latent_up_weight"].T
+    return (latent_up.float() + shared.float()).bfloat16()
 
 
 @torch.no_grad()
 def run_mega_ll_moe_golden(inp: dict) -> torch.Tensor:
-    """BF16 projections with FP32 routing, activation and normalization."""
+    """Return the complete golden output on every rank."""
     routed, shared = routed_and_shared(inp)
+    if inp.get("tp_size", 1) > 1:
+        routed, shared = routed.float(), shared.float()
+        dist.all_reduce(routed, op=dist.ReduceOp.SUM)
+        dist.all_reduce(shared, op=dist.ReduceOp.SUM)
+        routed = routed.bfloat16()
     return tail(inp, routed, shared)
