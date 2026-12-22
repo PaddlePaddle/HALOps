@@ -47,8 +47,8 @@ CUTE_DEVICE float smem_ld_f32(uint32_t smem_addr) {
     return v;
 }
 
-CUTE_DEVICE void fp8x4_to_bf16x2x2_mul(uint32_t packed, nv_bfloat162 scale2,
-                                       nv_bfloat162& out0, nv_bfloat162& out1) {
+CUTE_DEVICE void fp8x4_to_bf16x2x2_mul_u32(uint32_t packed, nv_bfloat162 scale2,
+                                           uint32_t& out0, uint32_t& out1) {
     uint32_t b0, b1;
     asm("{\n\t"
         ".reg .b16 h0, h1;\n\t"
@@ -58,20 +58,32 @@ CUTE_DEVICE void fp8x4_to_bf16x2x2_mul(uint32_t packed, nv_bfloat162 scale2,
         "}\n"
         : "=r"(b0), "=r"(b1)
         : "r"(packed));
-    out0 = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
-    out1 = __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
+    const nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
+    const nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
+    out0 = *reinterpret_cast<const uint32_t*>(&p0);
+    out1 = *reinterpret_cast<const uint32_t*>(&p1);
 }
 
-CUTE_DEVICE void dequant_16_fp8(const uint4& raw, nv_bfloat162 scale2,
-                                __int128_t& lo_128, __int128_t& hi_128) {
-    nv_bfloat162 lo[4];
-    nv_bfloat162 hi[4];
-    fp8x4_to_bf16x2x2_mul(raw.x, scale2, lo[0], lo[1]);
-    fp8x4_to_bf16x2x2_mul(raw.y, scale2, lo[2], lo[3]);
-    fp8x4_to_bf16x2x2_mul(raw.z, scale2, hi[0], hi[1]);
-    fp8x4_to_bf16x2x2_mul(raw.w, scale2, hi[2], hi[3]);
-    lo_128 = *reinterpret_cast<const __int128_t*>(lo);
-    hi_128 = *reinterpret_cast<const __int128_t*>(hi);
+CUTE_DEVICE void smem_st_v4_u32(uint32_t smem_addr, uint32_t w0, uint32_t w1,
+                                uint32_t w2, uint32_t w3) {
+    asm volatile("st.weak.shared::cta.v4.b32 [%0], {%1, %2, %3, %4};\n"
+                 :
+                 : "r"(smem_addr), "r"(w0), "r"(w1), "r"(w2), "r"(w3));
+}
+
+CUTE_DEVICE void dequant_and_store_16_fp8(const uint4& raw, nv_bfloat162 scale2,
+                                          uint32_t dst_lo, uint32_t dst_hi) {
+    uint32_t l0, l1, l2, l3;
+    fp8x4_to_bf16x2x2_mul_u32(raw.x, scale2, l0, l1);
+    fp8x4_to_bf16x2x2_mul_u32(raw.y, scale2, l2, l3);
+    smem_st_v4_u32(dst_lo, l0, l1, l2, l3);
+
+    uint32_t h0, h1, h2, h3;
+    fp8x4_to_bf16x2x2_mul_u32(raw.z, scale2, h0, h1);
+    fp8x4_to_bf16x2x2_mul_u32(raw.w, scale2, h2, h3);
+    smem_st_v4_u32(dst_hi, h0, h1, h2, h3);
 }
 
 template <bool kEvictFirstKv, LowrankMode kMode>
@@ -129,16 +141,20 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
             smem.bar_q_utccp.init(1);
             for (int s = 0; s < kNumIndexBufs; ++s) {
                 smem.bar_coord_ready[s].init(KernelBase::WarpSize);
-                smem.bar_coord_free[s].init(1 + 1 +
+                smem.bar_coord_free[s].init((kIsTmaFp8Z ? 1 : 2) +
                                             KernelBase::ThreadsPerWarpGroup);
             }
             for (int s = 0; s < kNumBufs; ++s) {
-                smem.bar_raw_ready[s].init(kIsTmaFp8Z ? 2 : 1);
+                smem.bar_raw_ready[s].init(1);
+                if constexpr (kIsTmaFp8Z) {
+                    smem.bar_z_raw_ready[s].init(1);
+                }
                 smem.bar_deq_ready[s].init(KernelBase::ThreadsPerWarpGroup);
                 smem.bar_zr_ready[s].init(
-                    (kMode == LowrankMode::kFp8InlineLegacy)
-                        ? KernelBase::WarpSize
-                        : ((kMode == LowrankMode::kBf16) ? 2 : 1));
+                    kIsTmaFp8Z ? (KernelBase::WarpSize + 1)
+                               : ((kMode == LowrankMode::kFp8InlineLegacy)
+                                      ? KernelBase::WarpSize
+                                      : 2));
                 smem.bar_rope_free[s].init(1);
                 smem.bar_qk_done[s].init(1);
                 smem.bar_sv_done[s].init(1);
@@ -215,36 +231,15 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                 if (r_qk.count >= 1) {
                     smem.bar_p_free.wait((r_qk.count - 1) & 1);
                 }
-                if constexpr (kIsTmaFp8Z) {
-                    smem.bar_zr_ready[st].wait(bp);
-                    tcgen05_after_thread_sync();
-                    auto sK_rp = cute::make_tensor(
-                        cute::make_smem_ptr(smem.k_rope_pad[st]),
-                        SmemLayoutKRopePad{});
-                    umma_ss(mma_qk_rope, sQ_rope, sK_rp, tP, true);
-                    umma_arrive_noelect(smem.bar_rope_free[st]);
+                issue_qk_rope_and_z(smem, st, bp, mma_qk_rope, mma_qk_cz,
+                                    sQ_rope, tQ_z, tP);
 
-                    smem.bar_deq_ready[st].wait(bp);
-                    tcgen05_after_thread_sync();
-                    auto sK_z = cute::make_tensor(
-                        cute::make_smem_ptr(smem.u.kv.v[st].k_z),
-                        SmemLayoutKTilesDualGemm<1>{});
-                    umma_ts(mma_qk_cz, tQ_z, sK_z, tP, false);
-                    auto sK_c = cute::make_tensor(
-                        cute::make_smem_ptr(smem.u.kv.v[st].k_c),
-                        SmemLayoutKTilesDualGemm<4>{});
-                    umma_ts(mma_qk_cz, tQ_c, sK_c, tP, false);
-                } else {
-                    issue_qk_rope_and_z(smem, st, bp, mma_qk_rope, mma_qk_cz,
-                                        sQ_rope, tQ_z, tP);
-
-                    smem.bar_deq_ready[st].wait(bp);
-                    tcgen05_after_thread_sync();
-                    auto sK_c = cute::make_tensor(
-                        cute::make_smem_ptr(smem.u.kv.v[st].k_c),
-                        SmemLayoutKTilesDualGemm<4>{});
-                    umma_ts(mma_qk_cz, tQ_c, sK_c, tP, false);
-                }
+                smem.bar_deq_ready[st].wait(bp);
+                tcgen05_after_thread_sync();
+                auto sK_c =
+                    cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_c),
+                                      SmemLayoutKTilesDualGemm<4>{});
+                umma_ts(mma_qk_cz, tQ_c, sK_c, tP, false);
 
                 umma_arrive_noelect(smem.bar_qk_done[st]);
                 r_qk.step();
@@ -297,6 +292,32 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                     smem.bar_coord_ready[ist].wait(ibp);
                     if (r.count >= kNumBufs) {
                         smem.bar_sv_done[st].wait(!bp);
+                    }
+                    if constexpr (kIsTmaFp8Z) {
+                        // Issue compact tmap_z (4.2 KB) before tmap_k_raw
+                        // (16.9 KB) so Warp 6 starts k_z dequantization
+                        // immediately while k_raw transfers for WG2.
+                        uint8_t* zr_dst =
+                            reinterpret_cast<uint8_t*>(smem.u.kv.v[st].k_z);
+                        int4 z_cur = *reinterpret_cast<const int4*>(
+                            &smem.tma_coord[ist][0]);
+                        int4 z_nxt{};
+                        CUTE_UNROLL
+                        for (int row = 0; row < kBlockTopk;
+                             row += Sm100::Gather4Rows) {
+                            if (row + Sm100::Gather4Rows < kBlockTopk) {
+                                z_nxt = *reinterpret_cast<const int4*>(
+                                    &smem.tma_coord[ist]
+                                                   [row + Sm100::Gather4Rows]);
+                            }
+                            tma_gather4(&params.tmap_z,
+                                        smem.bar_z_raw_ready[st],
+                                        zr_dst + row * kRawZSmemStride, 0,
+                                        z_cur, kKvHint);
+                            z_cur = z_nxt;
+                        }
+                        smem.bar_z_raw_ready[st].arrive_and_expect_tx(
+                            kBlockTopk * kRawZSmemStride);
                     }
                     uint8_t* raw_dst =
                         reinterpret_cast<uint8_t*>(smem.u.kv.v[st].k_c);
@@ -384,58 +405,78 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                         });
                 }
             } else if constexpr (kIsTmaFp8Z) {
-                if (cute::elect_one_sync()) {
-                    RingState<kNumBufs> r;
-                    RingState<kNumIndexBufs> r_idx;
-                    for_each_tok<true>(
-                        params, cta_id, g_start, g_end, [&](const TokJob& job) {
-                            bool waited_q = false;
-                            const int num_b = job.end_b - job.start_b;
-                            CUTE_NO_UNROLL
-                            for (int b = 0; b < num_b; ++b) {
-                                const int st = r.idx();
-                                const bool bp = r.phase();
-                                const int ist = r_idx.idx();
-                                const bool ibp = r_idx.phase();
-                                if (st >= 2 && !waited_q) {
-                                    smem.bar_q_utccp.wait(job.tok_phase);
-                                    waited_q = true;
-                                }
-                                smem.bar_coord_ready[ist].wait(ibp);
-                                if (r.count >= kNumBufs) {
-                                    smem.bar_sv_done[st].wait(!bp);
-                                }
-                                uint8_t* zr_dst = reinterpret_cast<uint8_t*>(
+                // All 32 lanes of Warp 6 pipeline all 8 raw k_z loads up front
+                // (fitting within kAuxRegs=104 with 0 spill) and dequantize k_z
+                // in-place in parallel with WG2 so QK_z overlaps WG2.
+                const int group_idx = lane_idx >> 2;
+                const int idx_in_group = lane_idx & 3;
+                const uint32_t raw_off0 = static_cast<uint32_t>(
+                    group_idx * kRawZSmemStride + idx_in_group * 16);
+                const uint32_t raw_off1 = raw_off0 + 64;
+                const uint32_t sts0 = static_cast<uint32_t>(
+                    group_idx * 128 +
+                    (((idx_in_group * 2 + 0) ^ group_idx) * 16));
+                const uint32_t sts1 = static_cast<uint32_t>(
+                    group_idx * 128 +
+                    (((idx_in_group * 2 + 1) ^ group_idx) * 16));
+                const uint32_t my_sc_off =
+                    static_cast<uint32_t>(lane_idx * kRawZSmemStride + kDimR);
+
+                RingState<kNumBufs> r;
+                for_each_tok<true>(
+                    params, cta_id, g_start, g_end, [&](const TokJob& job) {
+                        const int num_b = job.end_b - job.start_b;
+                        CUTE_NO_UNROLL
+                        for (int b = 0; b < num_b; ++b) {
+                            const int st = r.idx();
+                            const bool bp = r.phase();
+
+                            smem.bar_z_raw_ready[st].wait(bp);
+                            const uint32_t kz_base =
+                                cute::cast_smem_ptr_to_uint(
                                     smem.u.kv.v[st].k_z);
-                                int4 cur_r4 = *reinterpret_cast<const int4*>(
-                                    &smem.tma_coord[ist][0]);
-                                int4 nxt_r4{};
-                                CUTE_UNROLL
-                                for (int row = 0; row < kBlockTopk;
-                                     row += Sm100::Gather4Rows) {
-                                    if (row + Sm100::Gather4Rows < kBlockTopk) {
-                                        nxt_r4 = *reinterpret_cast<const int4*>(
-                                            &smem.tma_coord
-                                                 [ist]
-                                                 [row + Sm100::Gather4Rows]);
-                                    }
-                                    tma_gather4(&params.tmap_z,
-                                                smem.bar_raw_ready[st],
-                                                zr_dst + row * kRawZSmemStride,
-                                                0, cur_r4, kKvHint);
-                                    cur_r4 = nxt_r4;
-                                }
-                                smem.bar_raw_ready[st].arrive_and_expect_tx(
-                                    kBlockTopk * kRawZSmemStride);
-                                smem.bar_coord_free[ist].arrive();
-                                r.step();
-                                r_idx.step();
+
+                            const float my_sc_f32 =
+                                smem_ld_f32(kz_base + my_sc_off);
+                            uint4 raw0[4];
+                            uint4 raw1[4];
+                            CUTE_UNROLL
+                            for (int p = 0; p < 4; ++p) {
+                                const uint32_t base_p =
+                                    kz_base + p * (8 * kRawZSmemStride);
+                                raw0[p] = smem_ld_128b(base_p + raw_off0);
+                                raw1[p] = smem_ld_128b(base_p + raw_off1);
                             }
-                            if (!waited_q) {
-                                smem.bar_q_utccp.wait(job.tok_phase);
+                            __syncwarp();
+
+                            const nv_bfloat16 my_sc_bf =
+                                __float2bfloat16_rn(my_sc_f32);
+                            const nv_bfloat162 my_sc2 =
+                                __bfloat162bfloat162(my_sc_bf);
+                            const uint32_t my_sc2_u32 =
+                                *reinterpret_cast<const uint32_t*>(&my_sc2);
+
+                            CUTE_UNROLL
+                            for (int p = 0; p < 4; ++p) {
+                                const uint32_t sc_u32 = __shfl_sync(
+                                    0xffffffffu, my_sc2_u32, p * 8 + group_idx);
+                                const nv_bfloat162 sc2 =
+                                    *reinterpret_cast<const nv_bfloat162*>(
+                                        &sc_u32);
+                                const uint32_t dst_p = kz_base + p * (8 * 128);
+                                dequant_and_store_16_fp8(
+                                    raw0[p], sc2, dst_p + sts0, dst_p + sts1);
+                                dequant_and_store_16_fp8(
+                                    raw1[p], sc2,
+                                    dst_p + (kBlockTopk * 128) + sts0,
+                                    dst_p + (kBlockTopk * 128) + sts1);
                             }
-                        });
-                }
+
+                            cutlass::arch::fence_view_async_shared();
+                            smem.bar_zr_ready[st].arrive();
+                            r.step();
+                        }
+                    });
             } else {
                 const int tile = lane_idx >> 4;
                 const int idx_in_tile = (lane_idx >> 1) & 7;
@@ -692,10 +733,6 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
             static_cast<uint32_t>(r_idx * kRawCSmemStride + idx_in_group * 16);
         const uint32_t raw_c_scale_off = static_cast<uint32_t>(
             r_idx * kRawCSmemStride + kDimC + idx_in_group * sizeof(float));
-        const uint32_t raw_z_row_off =
-            static_cast<uint32_t>(r_idx * kRawZSmemStride + idx_in_group * 16);
-        const uint32_t raw_z_scale_off =
-            static_cast<uint32_t>(r_idx * kRawZSmemStride + kDimR);
         const uint32_t sts_off_0 = static_cast<uint32_t>(
             r_idx * 128 + (((idx_in_group * 2 + 0) ^ group_idx) * 16));
         const uint32_t sts_off_1 = static_cast<uint32_t>(
@@ -714,8 +751,6 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
 
                     const uint32_t kc_base =
                         cute::cast_smem_ptr_to_uint(smem.u.kv.v[st].k_c);
-                    const uint32_t kz_base =
-                        cute::cast_smem_ptr_to_uint(smem.u.kv.v[st].k_z);
 
                     const float my_c_sc_f32 =
                         smem_ld_f32(kc_base + raw_c_scale_off);
@@ -724,16 +759,6 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                     for (int col = 0; col < 8; ++col) {
                         raw_c[col] =
                             smem_ld_128b(kc_base + raw_c_row_off + col * 64);
-                    }
-                    float z_sc_f32 = 0.0f;
-                    uint4 raw_z[2];
-                    if constexpr (kIsTmaFp8Z) {
-                        z_sc_f32 = smem_ld_f32(kz_base + raw_z_scale_off);
-                        CUTE_UNROLL
-                        for (int col = 0; col < 2; ++col) {
-                            raw_z[col] = smem_ld_128b(kz_base + raw_z_row_off +
-                                                      col * 64);
-                        }
                     }
 
                     const nv_bfloat16 my_c_sc_bf =
@@ -749,54 +774,76 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                             __shfl_sync(0xffffffffu, my_c_sc2_u32, g, 4);
                         sc_c2[g] = *reinterpret_cast<const nv_bfloat162*>(&v);
                     }
-                    nv_bfloat162 sc_z2{};
-                    if constexpr (kIsTmaFp8Z) {
-                        const nv_bfloat16 z_sc_bf =
-                            __float2bfloat16_rn(z_sc_f32);
-                        sc_z2 = __bfloat162bfloat162(z_sc_bf);
-                    }
-
-                    __int128_t deq_c_lo[6];
-                    __int128_t deq_c_hi[6];
-                    CUTE_UNROLL
-                    for (int col = 0; col < 6; ++col) {
-                        dequant_16_fp8(raw_c[col], sc_c2[col >> 1],
-                                       deq_c_lo[col], deq_c_hi[col]);
-                    }
-
-                    NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
-                                              NamedBarIds::kWg2Sync);
 
                     const uint32_t kc_dst0 = kc_base + sts_off_0;
                     const uint32_t kc_dst1 = kc_base + sts_off_1;
-                    CUTE_UNROLL
-                    for (int col = 0; col < 6; ++col) {
-                        smem_st_128b(kc_dst0 + col * (kBlockTopk * 128),
-                                     deq_c_lo[col]);
-                        smem_st_128b(kc_dst1 + col * (kBlockTopk * 128),
-                                     deq_c_hi[col]);
-                    }
-                    CUTE_UNROLL
-                    for (int col = 6; col < 8; ++col) {
-                        __int128_t lo;
-                        __int128_t hi;
-                        dequant_16_fp8(raw_c[col], sc_c2[col >> 1], lo, hi);
-                        smem_st_128b(kc_dst0 + col * (kBlockTopk * 128), lo);
-                        smem_st_128b(kc_dst1 + col * (kBlockTopk * 128), hi);
-                    }
 
                     if constexpr (kIsTmaFp8Z) {
-                        const uint32_t kz_dst0 = kz_base + sts_off_0;
-                        const uint32_t kz_dst1 = kz_base + sts_off_1;
+                        // Keep SMEM write banks free for Warp 6's urgent k_z
+                        // dequantization before the WG2 barrier; pre-convert 4
+                        // tiles in registers (pure ALU, 0 IMAD.MOV), then
+                        // store after the barrier.
+                        uint32_t pre_lo[4][4];
+                        uint32_t pre_hi[4][4];
                         CUTE_UNROLL
-                        for (int col = 0; col < 2; ++col) {
-                            __int128_t lo;
-                            __int128_t hi;
-                            dequant_16_fp8(raw_z[col], sc_z2, lo, hi);
-                            smem_st_128b(kz_dst0 + col * (kBlockTopk * 128),
-                                         lo);
-                            smem_st_128b(kz_dst1 + col * (kBlockTopk * 128),
-                                         hi);
+                        for (int col = 0; col < 4; ++col) {
+                            fp8x4_to_bf16x2x2_mul_u32(
+                                raw_c[col].x, sc_c2[col >> 1], pre_lo[col][0],
+                                pre_lo[col][1]);
+                            fp8x4_to_bf16x2x2_mul_u32(
+                                raw_c[col].y, sc_c2[col >> 1], pre_lo[col][2],
+                                pre_lo[col][3]);
+                            fp8x4_to_bf16x2x2_mul_u32(
+                                raw_c[col].z, sc_c2[col >> 1], pre_hi[col][0],
+                                pre_hi[col][1]);
+                            fp8x4_to_bf16x2x2_mul_u32(
+                                raw_c[col].w, sc_c2[col >> 1], pre_hi[col][2],
+                                pre_hi[col][3]);
+                        }
+
+                        NamedBar::arrive_and_wait(
+                            KernelBase::ThreadsPerWarpGroup,
+                            NamedBarIds::kWg2Sync);
+
+                        CUTE_UNROLL
+                        for (int col = 0; col < 4; ++col) {
+                            smem_st_v4_u32(kc_dst0 + col * (kBlockTopk * 128),
+                                           pre_lo[col][0], pre_lo[col][1],
+                                           pre_lo[col][2], pre_lo[col][3]);
+                            smem_st_v4_u32(kc_dst1 + col * (kBlockTopk * 128),
+                                           pre_hi[col][0], pre_hi[col][1],
+                                           pre_hi[col][2], pre_hi[col][3]);
+                        }
+                        CUTE_UNROLL
+                        for (int col = 4; col < 8; ++col) {
+                            dequant_and_store_16_fp8(
+                                raw_c[col], sc_c2[col >> 1],
+                                kc_dst0 + col * (kBlockTopk * 128),
+                                kc_dst1 + col * (kBlockTopk * 128));
+                        }
+                    } else {
+                        // In BF16 / 132B modes Warp 6 does not contend on SMEM
+                        // during WG2 dequant, so streaming non-overlapping
+                        // columns 5..7 [20480, 32768) before the barrier
+                        // overlaps STS with LDS.
+                        CUTE_UNROLL
+                        for (int col = 5; col < 8; ++col) {
+                            dequant_and_store_16_fp8(
+                                raw_c[col], sc_c2[col >> 1],
+                                kc_dst0 + col * (kBlockTopk * 128),
+                                kc_dst1 + col * (kBlockTopk * 128));
+                        }
+
+                        NamedBar::arrive_and_wait(
+                            KernelBase::ThreadsPerWarpGroup,
+                            NamedBarIds::kWg2Sync);
+
+                        CUTE_UNROLL
+                        for (int col = 0; col < 5; ++col) {
+                            dequant_and_store_16_fp8(
+                                raw_c[col], sc_c2[col >> 1],
+                                kc_dst0 + col * (kBlockTopk * 128),
+                                kc_dst1 + col * (kBlockTopk * 128));
                         }
                     }
 

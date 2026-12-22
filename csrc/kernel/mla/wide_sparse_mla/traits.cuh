@@ -147,6 +147,7 @@ struct alignas(1024) DecodeSharedStorage {
     TransacBar bar_coord_free[kNumIndexBufs];
 
     TransacBar bar_raw_ready[kNumBufs];
+    TransacBar bar_z_raw_ready[kNumBufs];
     TransacBar bar_deq_ready[kNumBufs];
     TransacBar bar_zr_ready[kNumBufs];
     TransacBar bar_rope_free[kNumBufs];
