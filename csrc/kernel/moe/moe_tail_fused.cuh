@@ -421,9 +421,6 @@ struct TailGroup {
     static_assert(kElementsPerVector * sizeof(__nv_bfloat16) == sizeof(Vec16),
                   "kElementsPerVector bf16 fill exactly one 16B vector");
     static_assert(MaxTokens % Geometry::kTokensPerGroup == 0, "group tiling");
-    static_assert(Geometry::kTokensPerGroup <= Geometry::kCtasPerGroup &&
-                      Geometry::kTokensPerGroup <= 8,
-                  "round A needs one CTA per token; mma N = 8");
     static_assert(Geometry::kStage == 0 ||
                       (Geometry::kStage == 1 &&
                        Geometry::kSmemWStageBytes <=
@@ -444,7 +441,6 @@ struct TailGroup {
         uint32_t m;
         uint32_t cta;
         uint32_t tid;
-        uint32_t grank;
         uint32_t t0;
         uint32_t own_beg;
         uint32_t non_beg;
@@ -472,7 +468,6 @@ struct TailGroup {
                    p.num_tokens,
                    cta,
                    tid,
-                   uint32_t(grank),
                    (cta / Geometry::kCtasPerGroup) * Geometry::kTokensPerGroup,
                    uint32_t(Geometry::Chunks::chunk_start(chunk)),
                    uint32_t(grank * Geometry::kNonOwnedOutputVectors),
@@ -605,17 +600,6 @@ struct TailGroup {
         }
     }
 
-    __device__ static __forceinline__ void allreduce_latent(const Ctx& c,
-                                                            Input& input) {
-#pragma unroll
-        for (int i = 0; i < kLatentVectorsPerThread; ++i) {
-            const int v = int(c.tid) + i * int(Geometry::kThreads);
-            if (v >= kLatentVectors) continue;
-            input.latent[i] = OneShotAllReduce<Geometry>::poll_reduce(
-                c.p, Reduction::kLatent, c.launch_parity, input.token, v);
-        }
-    }
-
     __device__ static __forceinline__ void normalize_and_publish(
         const Ctx& c, const Input& input) {
         const P& p = c.p;
@@ -660,13 +644,10 @@ struct TailGroup {
                 const __half2 h2 = __floats2half2_rn(f.x, f.y);
                 hw[j] = *reinterpret_cast<const uint32_t*>(&h2);
             }
-            if constexpr (TpSize > 1) {
-                *reinterpret_cast<uint4*>(c.s_x + c.grank * Geometry::kXStride +
-                                          v * kElementsPerVector) = h;
-            }
             Vec16 pv = *reinterpret_cast<const Vec16*>(&h);
+            // Each 32-bit word signals its own readiness to CTAs on this GPU.
             sanitize(pv);
-            st_global_16B(
+            st_relaxed_gpu_16B(
                 pv,
                 c.xbuf + (int64_t(c.launch_parity) * MaxTokens + input.token) *
                              (LatentSize * 2),
@@ -688,8 +669,8 @@ struct TailGroup {
 #pragma unroll
                 for (int row = 0; row < Geometry::kTokensPerGroup; ++row) {
                     if (c.t0 + row < c.m) {
-                        ld_relaxed_16B(rows[row], xbuf + row * (LatentSize * 2),
-                                       vec_idx);
+                        ld_relaxed_gpu_16B(
+                            rows[row], xbuf + row * (LatentSize * 2), vec_idx);
                     }
                 }
                 ready = true;
@@ -706,59 +687,6 @@ struct TailGroup {
                 *reinterpret_cast<uint4*>(c.s_x + row * Geometry::kXStride +
                                           vec_idx * kElementsPerVector) =
                     rows[row];
-            }
-        }
-    }
-
-    __device__ static __forceinline__ void gather_latents(const Ctx& c) {
-        // Poll all peer rows in each pass, so their loads overlap instead of
-        // each row waiting behind the previous one.
-#pragma unroll
-        for (int iter = 0; iter < kLatentVectorsPerThread; ++iter) {
-            const int vec_idx = int(c.tid) + iter * int(Geometry::kThreads);
-            if (vec_idx >= kLatentVectors) continue;
-            Vec16 pv[Geometry::kTokensPerGroup];
-            bool pending[Geometry::kTokensPerGroup];
-#pragma unroll
-            for (int peer = 0; peer < Geometry::kTokensPerGroup; ++peer) {
-                pending[peer] = c.grank != uint32_t(peer) && c.t0 + peer < c.m;
-            }
-            bool any_pending;
-            do {
-#pragma unroll
-                for (int peer = 0; peer < Geometry::kTokensPerGroup; ++peer) {
-                    if (pending[peer]) {
-                        ld_relaxed_16B(
-                            pv[peer],
-                            c.xbuf + (int64_t(c.launch_parity) * MaxTokens +
-                                      c.t0 + peer) *
-                                         (LatentSize * 2),
-                            vec_idx);
-                    }
-                }
-                any_pending = false;
-#pragma unroll
-                for (int peer = 0; peer < Geometry::kTokensPerGroup; ++peer) {
-                    if (pending[peer]) {
-                        const auto bits =
-                            *reinterpret_cast<const uint4*>(&pv[peer]);
-                        pending[peer] = !((bits.x != 0) & (bits.y != 0) &
-                                          (bits.z != 0) & (bits.w != 0));
-                        any_pending |= pending[peer];
-                    }
-                }
-            } while (any_pending);
-#pragma unroll
-            for (int peer = 0; peer < Geometry::kTokensPerGroup; ++peer) {
-                const bool valid = c.t0 + peer < c.m;
-                if (valid && c.grank == uint32_t(peer)) continue;
-                const uint4 row =
-                    valid ? *reinterpret_cast<const uint4*>(&pv[peer])
-                          : make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(
-                    reinterpret_cast<uint8_t*>(
-                        &c.s_x[peer * Geometry::kXStride]) +
-                    vec_idx * kVectorBytes) = row;
             }
         }
     }
@@ -932,11 +860,7 @@ struct TailGroup {
 
     __device__ static __forceinline__ void run_latent_up(const Ctx& c) {
         zero_x_padding(c);
-        if constexpr (TpSize == 1) {
-            gather_latent_group(c);
-        } else {
-            gather_latents(c);
-        }
+        gather_latent_group(c);
         WarpRole::sync_calc_threads();
         const Vec16 vpre = prefetch_shared(c);
         latent_up_gemv(c);

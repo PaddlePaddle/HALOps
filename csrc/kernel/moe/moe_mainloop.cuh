@@ -709,75 +709,30 @@ struct CollectiveMainloopMoE {
         }
     }
 
-    // Assign tokens to groups in reverse order, one warp per 256-column tile.
-    __device__ void publish_routed_output(
-        Params const& params, SharedStorage* __restrict__ smem,
-        CtaGroup<Traits::kCtasPerExpert> const& cta_group) {
-        static_assert(Traits::RoutedDownGemm::kTileShapeM ==
-                      WarpRole::kThreadsPerWarp * kElementsPerVector);
-        if (!cta_group.in_whole_group() ||
-            !WarpRole::is_other_loader_warp(WarpRole::get_warp_idx())) {
-            return;
-        }
-        const auto first_token =
-            cta_group.num_groups - 1u - cta_group.group_idx;
-        const auto vec =
-            cta_group.cta_idx_in_group * WarpRole::kThreadsPerWarp +
-            WarpRole::get_lane_idx();
-        auto* workspace = reinterpret_cast<Workspace*>(params.scratchpad);
-        __syncwarp();
-        for (auto token = first_token; token < params.num_tokens;
-             token += cta_group.num_groups) {
-            const auto value =
-                combine_routed(workspace, smem, token, vec, params.top_k);
-            OneShotAllReduce<TailGeometry>::push_only(
-                params, value, Reduction::kLatent, smem->tail_parity & 1u,
-                token, vec);
-        }
-    }
-
-    __device__ void run_tail(
-        Params const& params, SharedStorage* __restrict__ smem,
-        CtaGroup<Traits::kCtasPerExpert> const& cta_group) {
-        const bool is_calc = WarpRole::is_calc_thread();
-        if (TailGeometry::kTpSize == 1 && !is_calc) return;
-
-        // Load in the RMSNorm threads before the routed combine and AllReduce.
-        const auto tid = threadIdx.x;
-        typename Tail::LatentInput input;
-        input.token = calc_latent_norm_token_id(params.num_tokens);
-        if (is_calc && input.token < params.num_tokens) {
-            input.load_norm_weights(params.tail_norm_weight, tid);
-            if constexpr (TailGeometry::kTpSize == 1) {
-                combine_local_latent(params, smem, input);
-            }
-        }
+    __device__ void run_tail(Params const& params,
+                             SharedStorage* __restrict__ smem) {
         if constexpr (TailGeometry::kTpSize > 1) {
             Tail::prefetch_weights(params);
-            publish_routed_output(params, smem, cta_group);
-            if (!is_calc) return;
         }
+        if (!WarpRole::is_calc_thread()) return;
 
-        Tail::run(params, smem, tid, input);
+        // The first kNumCtas CTAs run latent_up. Assign one CTA per token
+        // immediately after them, shifting left only if the grid is too small.
+        static_assert(Traits::kMinGrid >= TailGeometry::kMaxTokens);
+        const auto first_token_cta =
+            min(TailGeometry::kNumCtas, gridDim.x - params.num_tokens);
+        typename Tail::LatentInput input;
+        input.token = blockIdx.x >= first_token_cta
+                          ? blockIdx.x - first_token_cta
+                          : params.num_tokens;
+        if (input.token < params.num_tokens) {
+            input.load_norm_weights(params.tail_norm_weight, threadIdx.x);
+            combine_latent(params, smem, input);
+        }
+        Tail::run(params, smem, threadIdx.x, input);
     }
 
-    // The first CTAs in each group run RMSNorm, except when TP=1 can
-    // offload the local combine and RMSNorm to spare CTAs on BS8.
-    __device__ static __forceinline__ std::uint32_t calc_latent_norm_token_id(
-        std::uint32_t num_tokens) {
-        if (TailGeometry::kTpSize == 1 && TailGeometry::kMaxTokens == 8 &&
-            gridDim.x >= TailGeometry::kNumCtas + num_tokens) {
-            return blockIdx.x < TailGeometry::kNumCtas
-                       ? num_tokens
-                       : blockIdx.x - TailGeometry::kNumCtas;
-        }
-        const auto rank = blockIdx.x % TailGeometry::kCtasPerGroup;
-        if (rank >= TailGeometry::kTokensPerGroup) return num_tokens;
-        const auto group = blockIdx.x / TailGeometry::kCtasPerGroup;
-        return group * TailGeometry::kTokensPerGroup + rank;
-    }
-
-    __device__ static __forceinline__ void combine_local_latent(
+    __device__ static __forceinline__ void combine_latent(
         Params const& params, SharedStorage* smem,
         typename Tail::LatentInput& input) {
         using LatentInput = typename Tail::LatentInput;
@@ -786,8 +741,14 @@ struct CollectiveMainloopMoE {
         for (int i = 0; i < LatentInput::kVectorsPerThread; ++i) {
             const auto vec = threadIdx.x + i * TailGeometry::kThreads;
             if (vec >= LatentInput::kNumVectors) continue;
-            input.latent[i] =
+            auto value =
                 combine_routed(workspace, smem, input.token, vec, params.top_k);
+            if constexpr (TailGeometry::kTpSize > 1) {
+                value = OneShotAllReduce<TailGeometry>::push_reduce(
+                    params, value, Reduction::kLatent, smem->tail_parity & 1u,
+                    input.token, vec);
+            }
+            input.latent[i] = value;
         }
     }
 
