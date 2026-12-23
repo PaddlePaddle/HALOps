@@ -104,6 +104,7 @@ struct DecodeConfig {
 
 struct PrefillConfig {
     static constexpr int kNumBufs = 4;
+    static constexpr int kNumIndexBufs = 6;
     static constexpr int kNumThreads = 2 * KernelBase::ThreadsPerWarpGroup;
     static constexpr int kSoftmaxRegs = 232;
     static constexpr int kAuxRegs = 184;

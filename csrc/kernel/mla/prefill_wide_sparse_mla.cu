@@ -217,7 +217,7 @@ torch::Tensor PrefillWideSparseMla(
 
     cudaStream_t stream = GetCurrentCUDAStream(q);
     const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
-    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots, stream);
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
 
     PrefillParams params{};
     populate_common_params_and_qo_tma(
@@ -255,27 +255,26 @@ torch::Tensor PrefillWideSparseMla(
         }
     }
     if (pf_hit == nullptr) {
-        auto& e = pf_ring[pf_next];
-        pf_next = (pf_next + 1) & 3;
-        e.dev = dev;
-        e.kc_ptr = k_c.data_ptr();
-        e.kz_ptr = k_lowrank.data_ptr();
-        e.kr_ptr = k_rope.data_ptr();
-        e.num_kv = num_kv;
-        e.kc_s0 = k_c.stride(0);
-        e.kz_s0 = k_lowrank.stride(0);
-        e.kr_s0 = k_rope.stride(0);
+        CachedPrefillKvTmaps tmp{};
+        tmp.dev = dev;
+        tmp.kc_ptr = k_c.data_ptr();
+        tmp.kz_ptr = k_lowrank.data_ptr();
+        tmp.kr_ptr = k_rope.data_ptr();
+        tmp.num_kv = num_kv;
+        tmp.kc_s0 = k_c.stride(0);
+        tmp.kz_s0 = k_lowrank.stride(0);
+        tmp.kr_s0 = k_rope.stride(0);
         const CUtensorMapL2promotion kv_l2_promo =
             (num_kv <= 32768) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
                               : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
-        e.k_c = CreateTmaDesc<2, __nv_bfloat16>(
+        tmp.k_c = CreateTmaDesc<2, __nv_bfloat16>(
             "prefill_wide_sparse_mla.k_c",
             reinterpret_cast<const __nv_bfloat16*>(k_c.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kDimC),
              static_cast<uint64_t>(num_kv)},
             {static_cast<uint64_t>(k_c.stride(0)) * sizeof(bf16)}, {64u, 1u},
             /*use_swizzle=*/true, kv_l2_promo);
-        e.k_z = CreateTmaDesc<2, __nv_bfloat16>(
+        tmp.k_z = CreateTmaDesc<2, __nv_bfloat16>(
             "prefill_wide_sparse_mla.k_lowrank",
             reinterpret_cast<const __nv_bfloat16*>(k_lowrank.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kDimLowrank),
@@ -283,13 +282,16 @@ torch::Tensor PrefillWideSparseMla(
             {static_cast<uint64_t>(k_lowrank.stride(0)) * sizeof(bf16)},
             {64u, 1u},
             /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-        e.k_rope = CreateTmaDesc<2, __nv_bfloat16>(
+        tmp.k_rope = CreateTmaDesc<2, __nv_bfloat16>(
             "prefill_wide_sparse_mla.k_rope",
             reinterpret_cast<const __nv_bfloat16*>(k_rope.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kDimRope),
              static_cast<uint64_t>(num_kv)},
             {static_cast<uint64_t>(k_rope.stride(0)) * sizeof(bf16)}, {64u, 1u},
             /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+        auto& e = pf_ring[pf_next];
+        e = tmp;
+        pf_next = (pf_next + 1) & 3;
         pf_hit = &e;
     }
     params.tmap_k_c = pf_hit->k_c;

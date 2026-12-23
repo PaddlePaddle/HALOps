@@ -24,7 +24,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <optional>
 
 #include "common/cuda_utils.h"
@@ -44,8 +43,7 @@ struct WideSplitWorkspace {
 };
 
 inline WideSplitWorkspace allocate_split_workspace(const torch::Tensor& q,
-                                                   int64_t slots,
-                                                   cudaStream_t stream) {
+                                                   int64_t slots) {
     WideSplitWorkspace ws{};
     if (slots <= 0) return ws;
 
@@ -53,35 +51,6 @@ inline WideSplitWorkspace allocate_split_workspace(const torch::Tensor& q,
         WideMlaDims::kHeads * WideMlaDims::kDimV * sizeof(bf16);
     constexpr int64_t kLseBytesPerSlot = WideMlaDims::kHeads * sizeof(float);
     constexpr int64_t kBytesPerSlot = kOBytesPerSlot + kLseBytesPerSlot;
-
-    const int dev = q.get_device();
-    if (stream == nullptr && dev >= 0 && dev < 16) {
-        struct DefaultBuf {
-            void* ptr = nullptr;
-            int64_t cap_slots = 0;
-        };
-        static std::mutex mu;
-        static DefaultBuf cache[16];
-        const std::lock_guard<std::mutex> lock(mu);
-        if (cache[dev].cap_slots < slots) {
-            const int64_t new_cap = std::max<int64_t>(slots, 512);
-            if (cache[dev].ptr != nullptr) {
-                HALOPS_CUDA_CHECK(cudaStreamSynchronize(nullptr));
-                HALOPS_CUDA_CHECK(cudaFree(cache[dev].ptr));
-                cache[dev].ptr = nullptr;
-                cache[dev].cap_slots = 0;
-            }
-            HALOPS_CUDA_CHECK(
-                cudaMalloc(&cache[dev].ptr, new_cap * kBytesPerSlot));
-            cache[dev].cap_slots = new_cap;
-        }
-        uint8_t* base = static_cast<uint8_t*>(cache[dev].ptr);
-        ws.o_accum_ptr = reinterpret_cast<bf16*>(base);
-        ws.lse_accum_ptr =
-            reinterpret_cast<float*>(base + slots * kOBytesPerSlot);
-        ws.slots = slots;
-        return ws;
-    }
 
     ws.holder =
         torch::empty({slots * kBytesPerSlot}, q.options().dtype(torch::kByte));

@@ -80,8 +80,9 @@ def decode_wide_sparse_mla(
         Contiguous bfloat16 tensor of shape ``[T, 64, 640]`` (or ``out`` if provided).
 
     Note:
-        The first call on a device allocates a persistent split-KV workspace (~25 MB)
-        that is reused across CUDA graph captures and replays.
+        When split-KV is active, the temporary accumulation workspace is allocated
+        through PyTorch's CUDA caching allocator (compatible with multi-stream
+        execution and CUDA graph capture/replay).
     """
     return halops_kernel.decode_wide_sparse_mla(
         q,

@@ -164,7 +164,7 @@ static_assert(sizeof(DecodeSharedStorage) <= Sm100::SmemPerCtaMax,
 
 struct alignas(1024) PrefillSharedStorage {
     static constexpr int kNumBufs = PrefillConfig::kNumBufs;
-    static constexpr int kNumIndexBufs = 6;
+    static constexpr int kNumIndexBufs = PrefillConfig::kNumIndexBufs;
 
     WideQoKvUnion<kNumBufs> u;
 

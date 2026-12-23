@@ -78,7 +78,8 @@ torch::Tensor DecodeWideSparseMla(
         TORCH_CHECK(z_row_elems >= WideMlaDims::kFp8LowrankBytes &&
                         z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
                     "FP8 lowrank_cache must have >= 132 bytes per row with "
-                    "16-byte aligned base pointer and row stride");
+                    "16-byte aligned base pointer and row stride "
+                    "(e.g. pad to 144 bytes/row)");
         lowrank_mode = LowrankMode::kFp8;
     } else {
         TORCH_CHECK(lowrank_cache.scalar_type() == torch::kBFloat16 &&
@@ -156,7 +157,7 @@ torch::Tensor DecodeWideSparseMla(
 
     cudaStream_t stream = GetCurrentCUDAStream(q);
     const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
-    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots, stream);
+    WideSplitWorkspace ws = allocate_split_workspace(q, ws_slots);
 
     DecodeParams params{};
     populate_common_params_and_qo_tma(

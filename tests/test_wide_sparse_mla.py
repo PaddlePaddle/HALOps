@@ -668,3 +668,107 @@ def test_gather_unpack_lowrank_128_vectorized_strides():
         gather_unpack_lowrank_128(bf16_264[:, :D_LOWRANK]),
         bf16_264[:, :D_LOWRANK],
     )
+
+
+def test_decode_wide_sparse_mla_fp8_144b_non_exact_split_cudagraph():
+    torch.manual_seed(17)
+    n_pool = 512
+    t_len, k_width, max_ctas = 3, 2176, 17
+    kv_u8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(n_pool)
+    z_144, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+    topk_len = torch.tensor([2176, 513, 0], dtype=torch.int32)
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+
+    eager = decode_wide_sparse_mla(
+        q,
+        kv_u8,
+        z_144,
+        indices,
+        SCALE,
+        topk_lengths=topk_len,
+        attn_sink=sink,
+        max_ctas=max_ctas,
+    )
+    ref = _reference_wide_sparse_mla(
+        q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
+    )
+    assert torch.equal(eager[2], torch.zeros_like(eager[2]))
+    torch.testing.assert_close(eager, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    out_buf = torch.empty_like(eager)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            decode_wide_sparse_mla(
+                q,
+                kv_u8,
+                z_144,
+                indices,
+                SCALE,
+                topk_lengths=topk_len,
+                attn_sink=sink,
+                out=out_buf,
+                max_ctas=max_ctas,
+            )
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        decode_wide_sparse_mla(
+            q,
+            kv_u8,
+            z_144,
+            indices,
+            SCALE,
+            topk_lengths=topk_len,
+            attn_sink=sink,
+            out=out_buf,
+            max_ctas=max_ctas,
+        )
+    out_buf.zero_()
+    for _ in range(3):
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_buf, eager)
+
+
+@pytest.mark.parametrize("k_width", [64, 128])
+@pytest.mark.parametrize("max_ctas", [0, 24])
+def test_prefill_wide_sparse_mla_bn64_small_k_empty_blocks(k_width, max_ctas):
+    torch.manual_seed(23 + k_width + max_ctas)
+    t_len, n_kv = 16, 4096
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    k_c = torch.randn(n_kv, D_NOPE, dtype=torch.bfloat16) * 0.5
+    k_lowrank = torch.randn(n_kv, D_LOWRANK, dtype=torch.bfloat16) * 0.5
+    k_rope = torch.randn(n_kv, D_ROPE, dtype=torch.bfloat16) * 0.5
+    indices = torch.randint(0, n_kv, (t_len, k_width), dtype=torch.int32)
+    topk_len = torch.full((t_len,), k_width, dtype=torch.int32)
+    topk_len[0] = 0
+    topk_len[1] = 17
+    topk_len[2] = 64
+    topk_len[3] = 0
+    if k_width > 64:
+        topk_len[4] = 65
+        topk_len[5] = 1
+
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+    out = prefill_wide_sparse_mla(
+        q,
+        k_c,
+        k_lowrank,
+        k_rope,
+        indices,
+        SCALE,
+        topk_lengths=topk_len,
+        attn_sink=sink,
+        max_ctas=max_ctas,
+    )
+    ref = _reference_wide_sparse_mla(
+        q, k_c, k_lowrank, k_rope, indices, SCALE, topk_len, sink
+    )
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    assert torch.equal(out[3], torch.zeros_like(out[3]))
+    torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
