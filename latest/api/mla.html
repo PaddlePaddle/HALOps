@@ -854,6 +854,8 @@ reads its KV runs and work list); per layer <code class="docutils literal notran
 <dd><em class="sig-param"><span class="n"><span class="pre">q_positions</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">q_freqs</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">q_norm_eps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-06</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_cu_rows</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_total_rows</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">-1</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.prefill_pair_mla" title="Link to this definition">¶</a></dt>
@@ -871,18 +873,18 @@ chunk, or the result is wrong (no out-of-bounds reads):</p>
 and dense C4 but not for top-k lists (sparse C4); only HCA is tested.</p></li>
 </ul>
 <p>Both quantized KV pools (FP8/FP4) are dequantized here, not in Python: one
-predq pass fills a bf16 workspace with each request’s compressed reference
-copy (capped at 512 MiB) and a compact chronological SWA span for TMA.</p>
+predq pass fills a dynamically allocated bf16 workspace with each request’s
+compressed reference copy and a compact chronological SWA span for TMA.</p>
 <p>Under CP round-robin pass the local request boundaries and
 <code class="docutils literal notranslate"><span class="pre">swa_shift</span> <span class="pre">=</span> <span class="pre">cp</span></code>; padding rows go in one extra trailing request.</p>
 <p>With <code class="docutils literal notranslate"><span class="pre">q_positions</span></code> and <code class="docutils literal notranslate"><span class="pre">q_freqs</span></code>, <code class="docutils literal notranslate"><span class="pre">q</span></code> is the raw projection and the
 kernel applies fused <code class="docutils literal notranslate"><span class="pre">q_norm_rope</span></code> (weightless RMS norm, RoPE on dims
 448..511).  It is more accurate than, but not bit-exact with,
 <code class="docutils literal notranslate"><span class="pre">fused_q_norm_rope</span></code> followed by this kernel.</p>
-<p>The first call on a device allocates a persistent workspace, grown to the
-largest call: run the largest call before capturing a CUDA graph, and do
-not run calls concurrently on one device.  Superseded scratch stays alive,
-so a graph captured earlier stays valid.</p>
+<p>The first call on a device allocates a small fixed-size persistent scratch
+for split-pair merges (do not run calls concurrently on one device); the
+bf16 predq KV workspace is allocated dynamically per call through PyTorch’s
+caching allocator and released when the call returns.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -917,6 +919,12 @@ fused q_norm_rope.</p></li>
 <li><p><strong>q_freqs</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – [P, 32] complex64 or [P, 64] float32 RoPE table,
 <code class="docutils literal notranslate"><span class="pre">P</span> <span class="pre">&gt;</span> <span class="pre">max(q_positions)</span></code>.</p></li>
 <li><p><strong>q_norm_eps</strong> (<em>float</em>) – Epsilon of the fused RMS norm.</p></li>
+<li><p><strong>c128_cu_rows</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional <code class="docutils literal notranslate"><span class="pre">[R</span> <span class="pre">+</span> <span class="pre">1]</span></code> int32 cumulative 64-row-aligned c128
+workspace offsets per request for ragged predq packing (starts at 0,
+ends at <code class="docutils literal notranslate"><span class="pre">c128_total_rows</span></code>).  Must be paired with non-negative
+<code class="docutils literal notranslate"><span class="pre">c128_total_rows</span></code>; omit both for uniform per-request allocation.</p></li>
+<li><p><strong>c128_total_rows</strong> (<em>int</em>) – Total c128 workspace rows (equal to <code class="docutils literal notranslate"><span class="pre">c128_cu_rows[-1]</span></code>,
+a multiple of 64) passed on host to avoid a D2H sync.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -969,6 +977,8 @@ fused q_norm_rope.</p></li>
 <dd><em class="sig-param"><span class="n"><span class="pre">q_positions</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">q_freqs</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">q_norm_eps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1e-06</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_cu_rows</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">c128_total_rows</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">-1</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span><a class="headerlink" href="#halops.prefill_pair_mla_postmix_quant" title="Link to this definition">¶</a></dt>
