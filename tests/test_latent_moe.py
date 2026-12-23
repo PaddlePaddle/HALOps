@@ -817,7 +817,7 @@ def _case_id(item):
             f"{p['activation']}-{modes[item.originalname]}"
         )
     if item.originalname == "test_bf16_latent_moe_accuracy":
-        return f"accuracy-m{p['num_tokens']}-k8-silu-w4a8-mxfp4~bf16"
+        return f"accuracy-m{p['num_tokens']}-k8-silu-{p['quant_mode']}~bf16"
     if item.originalname == "test_bf16_latent_moe_cuda_graph_replay":
         return f"graph-m{p['num_tokens']}-k8-silu-w4a8-mxfp4~bf16"
     if item.originalname == "test_moe_routing_params":
@@ -884,11 +884,12 @@ def test_w4a8_mxfp4_moe_accuracy(request, moe_run, num_tokens, activation):
 
 
 @pytest.mark.parametrize("num_tokens", [1, 8, 9, 16])
-def test_bf16_latent_moe_accuracy(request, moe_run, num_tokens):
+@pytest.mark.parametrize("quant_mode", ["w8a8-blockwise", "w8a8-mxfp8", "w4a8-mxfp4"])
+def test_bf16_latent_moe_accuracy(request, moe_run, num_tokens, quant_mode):
     _check_case(moe_run, _case_id(request.node))
 
 
-@pytest.mark.parametrize("num_tokens", [1, 9])
+@pytest.mark.parametrize("num_tokens", [1, 9, 16])
 def test_bf16_latent_moe_cuda_graph_replay(request, moe_run, num_tokens):
     _check_case(moe_run, _case_id(request.node))
 

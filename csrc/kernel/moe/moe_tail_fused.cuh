@@ -288,6 +288,11 @@ __device__ __forceinline__ void run_mma_gemv(
         kElementsPerKSplit / Geometry::kKSuperBlockSize;
     constexpr int kChunksPerKSplit =
         kSuperBlocksPerKSplit / Geometry::kSuperBlocksPerKChunk;
+    constexpr int kMmaTokens = 8;
+    constexpr int kTokenTiles =
+        (Geometry::kTokensPerGroup + kMmaTokens - 1) / kMmaTokens;
+    static_assert(kTokenTiles == 1 || Geometry::kNoQuant,
+                  "only BF16 can reuse weights across token tiles");
     constexpr bool kMask = !Staged && LatentSize < PaddedLatentSize;
     constexpr bool kExactMmaWork =
         Geometry::kTotalMmaWorkItems % Geometry::kWarps == 0;
@@ -315,7 +320,7 @@ __device__ __forceinline__ void run_mma_gemv(
         const uint8_t* wb =
             wa + int64_t(8) * row_stride * Geometry::kElementBytes;
         const uint16_t* xs = s_x + (has_x ? x_row : 0) * x_stride + col0;
-        float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 totals[kTokenTiles] = {};
         auto load_chunk = [&](int c,
                               typename Recipe<Geometry, PaddedLatentSize>::Frag(
                                   &da)[Geometry::kSuperBlocksPerKChunk],
@@ -357,10 +362,15 @@ __device__ __forceinline__ void run_mma_gemv(
 #pragma unroll
             for (int k = 0; k < Geometry::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * Geometry::kSuperBlocksPerKChunk + k;
-                uint32_t xb[8];
-                load_x<Geometry>(xs, sb, has_x, xb);
-                Recipe<Geometry, PaddedLatentSize>::step(state, total, sb,
-                                                         ca[k], cb[k], xb);
+                // Both BF16 token tiles use the same weight registers.
+#pragma unroll
+                for (int t = 0; t < kTokenTiles; ++t) {
+                    uint32_t xb[8];
+                    load_x<Geometry>(xs + t * kMmaTokens * x_stride, sb, has_x,
+                                     xb);
+                    Recipe<Geometry, PaddedLatentSize>::step(
+                        state, totals[t], sb, ca[k], cb[k], xb);
+                }
             }
             if (c + 1 < kChunksPerKSplit) {
 #pragma unroll
@@ -370,17 +380,22 @@ __device__ __forceinline__ void run_mma_gemv(
                 }
             }
         }
-        Recipe<Geometry, PaddedLatentSize>::finish(total);
         float* dst =
             s_part + ks * (Geometry::kTokensPerGroup * Geometry::kHiddenRows);
         const int r = tile * 16 + int(grp);
-        if (2 * int(tig) < Geometry::kTokensPerGroup) {
-            dst[(2 * tig) * Geometry::kHiddenRows + r] = total.x;
-            dst[(2 * tig) * Geometry::kHiddenRows + r + 8] = total.z;
-        }
-        if (2 * int(tig) + 1 < Geometry::kTokensPerGroup) {
-            dst[(2 * tig + 1) * Geometry::kHiddenRows + r] = total.y;
-            dst[(2 * tig + 1) * Geometry::kHiddenRows + r + 8] = total.w;
+#pragma unroll
+        for (int t = 0; t < kTokenTiles; ++t) {
+            auto& total = totals[t];
+            Recipe<Geometry, PaddedLatentSize>::finish(total);
+            const int token = t * kMmaTokens + 2 * int(tig);
+            if (token < Geometry::kTokensPerGroup) {
+                dst[token * Geometry::kHiddenRows + r] = total.x;
+                dst[token * Geometry::kHiddenRows + r + 8] = total.z;
+            }
+            if (token + 1 < Geometry::kTokensPerGroup) {
+                dst[(token + 1) * Geometry::kHiddenRows + r] = total.y;
+                dst[(token + 1) * Geometry::kHiddenRows + r + 8] = total.w;
+            }
         }
     }
 }
@@ -829,14 +844,10 @@ struct TailGroup {
         const uint32_t warp = c.tid >> 5;
         const uint32_t lane = c.tid & 31;
         if constexpr (Geometry::kNoQuant) {
-#pragma unroll
-            for (int token = 0; token < Geometry::kTokensPerGroup; token += 8) {
-                run_mma_gemv<Bf16, Geometry, Geometry::kPaddedLatentSize,
-                             Geometry::kStage != 0, kWeightLd, LatentSize>(
-                    w_global, nullptr, s_x + token * Geometry::kXStride, s_w,
-                    part + token * Geometry::kHiddenRows, Geometry::kXStride,
-                    kWStride, warp, lane, grow);
-            }
+            run_mma_gemv<Bf16, Geometry, Geometry::kPaddedLatentSize,
+                         Geometry::kStage != 0, kWeightLd, LatentSize>(
+                w_global, nullptr, s_x, s_w, part, Geometry::kXStride, kWStride,
+                warp, lane, grow);
         } else if constexpr (Geometry::kMxfp8) {
             const uint8_t* sf =
                 c.s_sf + tile * Geometry::kHiddenTileRows * kSfStride;

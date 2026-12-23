@@ -761,11 +761,12 @@ struct CollectiveMainloopMoE {
         Tail::run(params, smem, tid, input);
     }
 
-    // The first CTAs in each group run RMSNorm, except when TP=1 can
-    // offload the local combine and RMSNorm to spare CTAs on BS8.
+    // When all tokens share one TP=1 group, spare CTAs can combine and
+    // normalize the tokens while the output CTAs stage latent_up weights.
     __device__ static __forceinline__ std::uint32_t calc_latent_norm_token_id(
         std::uint32_t num_tokens) {
-        if (TailGeometry::kTpSize == 1 && TailGeometry::kMaxTokens == 8 &&
+        if (TailGeometry::kTpSize == 1 &&
+            TailGeometry::kTokensPerGroup == TailGeometry::kMaxTokens &&
             gridDim.x >= TailGeometry::kNumCtas + num_tokens) {
             return blockIdx.x < TailGeometry::kNumCtas
                        ? num_tokens

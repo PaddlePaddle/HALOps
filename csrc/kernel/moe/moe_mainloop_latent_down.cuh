@@ -175,7 +175,8 @@ struct LatentDownProjectionBase {
     __device__ static void load_weight_tile(
         CUtensorMap const& tma_latent_down_weight_desc,
         SharedStorage* __restrict__ smem, std::uint32_t k_iter_id,
-        std::uint32_t transaction_bytes) {
+        std::uint32_t transaction_bytes,
+        std::uint64_t cache_hint = get_tma_cache_hint(false)) {
         const std::uint32_t slot = k_iter_id % kNumWeightSlots;
         smem->barriers.latent_down.weight_ready.arrive(k_iter_id,
                                                        transaction_bytes);
@@ -185,7 +186,8 @@ struct LatentDownProjectionBase {
         tma_load_3d(tma_latent_down_weight_desc, /*coord0=*/0u,
                     /*coord1=*/row_base(), /*coord2=*/k_start / kChunkK,
                     &smem->latent_down.w_latent_down[slot][0][0][0],
-                    smem->barriers.latent_down.weight_ready.raw(slot));
+                    smem->barriers.latent_down.weight_ready.raw(slot),
+                    cache_hint);
     }
 
     template <typename CtaMma>
@@ -901,7 +903,8 @@ struct LatentDownProjection<KernelTraits, false>
              ++k_iter_id) {
             smem->barriers.latent_down.wait_weight_empty(k_iter_id);
             Base::load_weight_tile(tma_latent_down_weight_desc, smem, k_iter_id,
-                                   MmaCore::kWeightTileBytes);
+                                   MmaCore::kWeightTileBytes,
+                                   get_tma_cache_hint(true));
         }
     }
 
