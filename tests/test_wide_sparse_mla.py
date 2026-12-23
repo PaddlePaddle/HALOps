@@ -607,3 +607,64 @@ def test_decode_wide_sparse_mla_fp8_tma_144b_edges():
     expected[2] = z_ref[17]
     expected[4] = z_ref[255]
     torch.testing.assert_close(unp_144, expected, atol=UNPACK_ATOL, rtol=UNPACK_RTOL)
+
+
+@pytest.mark.parametrize(
+    "t_len,k_width,n_kv,max_ctas",
+    [
+        (1, 2176, 4096, 0),
+        (4, 2176, 4096, 0),
+        (19, 2176, 8192, 32),
+        (16, 2176, 36864, 0),
+        (180, 512, 36864, 0),
+    ],
+)
+def test_prefill_wide_sparse_mla_split_and_large_nkv(t_len, k_width, n_kv, max_ctas):
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    k_c = torch.randn(n_kv, D_NOPE, dtype=torch.bfloat16) * 0.5
+    k_lowrank = torch.randn(n_kv, D_LOWRANK, dtype=torch.bfloat16) * 0.5
+    k_rope = torch.randn(n_kv, D_ROPE, dtype=torch.bfloat16) * 0.5
+    indices = torch.randint(0, n_kv, (t_len, k_width), dtype=torch.int32)
+    topk_len = torch.randint(0, k_width + 1, (t_len,), dtype=torch.int32)
+    topk_len[0] = 0
+    if t_len > 2:
+        topk_len[1] = 17
+        topk_len[2] = 65
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+
+    out = prefill_wide_sparse_mla(
+        q,
+        k_c,
+        k_lowrank,
+        k_rope,
+        indices,
+        SCALE,
+        topk_lengths=topk_len,
+        attn_sink=sink,
+        max_ctas=max_ctas,
+    )
+    ref = _reference_wide_sparse_mla(
+        q, k_c, k_lowrank, k_rope, indices, SCALE, topk_len, sink
+    )
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+
+def test_gather_unpack_lowrank_128_vectorized_strides():
+    n_src = 97
+    z_fp8_160, z_ref = _make_fp8_lowrank_cache(n_src, dtype=torch.uint8, row_bytes=160)
+    out_fp8 = gather_unpack_lowrank_128(z_fp8_160[:, :144])
+    torch.testing.assert_close(out_fp8, z_ref, atol=UNPACK_ATOL, rtol=UNPACK_RTOL)
+
+    bf16_272 = torch.randn(n_src, D_LOWRANK + 8, dtype=torch.bfloat16) * 0.5
+    assert torch.equal(
+        gather_unpack_lowrank_128(bf16_272[:, :D_LOWRANK]),
+        bf16_272[:, :D_LOWRANK],
+    )
+
+    # 8-byte aligned (non-16-byte) BF16 stride exercises scalar/64-bit fallback
+    bf16_264 = torch.randn(n_src, D_LOWRANK + 4, dtype=torch.bfloat16) * 0.5
+    assert torch.equal(
+        gather_unpack_lowrank_128(bf16_264[:, :D_LOWRANK]),
+        bf16_264[:, :D_LOWRANK],
+    )

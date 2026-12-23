@@ -104,7 +104,8 @@ CUTE_DEVICE void issue_qk_rope_and_z(Smem& smem, int st, bool bp,
 }
 
 // Issues PV_c (64x512) and PV_z (64x128) UMMAs for stage st.
-template <class Smem, class TensorS, class TensorOC, class TensorOZ>
+template <bool kZFirst = false, class Smem, class TensorS, class TensorOC,
+          class TensorOZ>
 CUTE_DEVICE void issue_pv_stage(Smem& smem, int st, bool init_acc,
                                 TiledMMA_PV_C& mma_pv_c,
                                 TiledMMA_PV_Z& mma_pv_z, TensorS& sS_t,
@@ -114,8 +115,14 @@ CUTE_DEVICE void issue_pv_stage(Smem& smem, int st, bool init_acc,
                                   SmemLayoutVTiles<8>{});
     auto sV_z = cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_z),
                                   SmemLayoutVTiles<2>{});
-    umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
-    umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+    if constexpr (kZFirst) {
+        umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+        umma_arrive_noelect(smem.bar_sv_z_done[st]);
+        umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
+    } else {
+        umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
+        umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+    }
     umma_arrive_noelect(smem.bar_sv_done[st]);
     umma_arrive_noelect(bar_s_free);
 }

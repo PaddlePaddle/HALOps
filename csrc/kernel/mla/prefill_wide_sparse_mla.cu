@@ -84,16 +84,37 @@ torch::Tensor GatherUnpackLowrank128(
         row_map.has_value() ? row_map->data_ptr<int>() : nullptr;
     const uint8_t* src_ptr =
         reinterpret_cast<const uint8_t*>(src_2d.data_ptr());
-    const int grid = static_cast<int>((n + 7) / 8);
+    const bool vec16 = (src_ptr_addr % 16 == 0) && (src_stride_bytes % 16 == 0);
     cudaStream_t stream = GetCurrentCUDAStream(lowrank_buf);
     if (fp8_src) {
-        gather_unpack_lowrank_kernel<true><<<grid, 256, 0, stream>>>(
-            src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
-            static_cast<int>(n), src_stride_bytes, static_cast<int>(num_src));
+        if (vec16) {
+            const int grid = static_cast<int>((n + 31) / 32);
+            gather_unpack_lowrank_kernel<true, true><<<grid, 256, 0, stream>>>(
+                src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
+                static_cast<int>(n), src_stride_bytes,
+                static_cast<int>(num_src));
+        } else {
+            const int grid = static_cast<int>((n + 7) / 8);
+            gather_unpack_lowrank_kernel<true, false><<<grid, 256, 0, stream>>>(
+                src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
+                static_cast<int>(n), src_stride_bytes,
+                static_cast<int>(num_src));
+        }
     } else {
-        gather_unpack_lowrank_kernel<false><<<grid, 256, 0, stream>>>(
-            src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
-            static_cast<int>(n), src_stride_bytes, static_cast<int>(num_src));
+        if (vec16) {
+            const int grid = static_cast<int>((n + 15) / 16);
+            gather_unpack_lowrank_kernel<false, true><<<grid, 256, 0, stream>>>(
+                src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
+                static_cast<int>(n), src_stride_bytes,
+                static_cast<int>(num_src));
+        } else {
+            const int grid = static_cast<int>((n + 7) / 8);
+            gather_unpack_lowrank_kernel<false, false>
+                <<<grid, 256, 0, stream>>>(
+                    src_ptr, map_ptr, reinterpret_cast<bf16*>(out.data_ptr()),
+                    static_cast<int>(n), src_stride_bytes,
+                    static_cast<int>(num_src));
+        }
     }
     HALOPS_CUDA_CHECK(cudaGetLastError());
     return out;
@@ -146,35 +167,53 @@ torch::Tensor PrefillWideSparseMla(
     const int num_sms = halops::mla::grid_x();
 
     const bool use_bn64 =
-        (max_ctas == 0) && (T >= 512) && (num_kv <= 32768) && (K >= 256);
+        (K >= PrefillBn64Config::kBlockTopk) && (num_kv <= 32768);
+    const int block_topk =
+        use_bn64 ? PrefillBn64Config::kBlockTopk : WideMlaDims::kBlockTopk;
 
-    const int64_t blocks_per_tok_64 = std::max<int64_t>(
-        1, (K + WideMlaDims::kBlockTopk - 1) / WideMlaDims::kBlockTopk);
+    const int64_t blocks_per_tok_64 =
+        std::max<int64_t>(1, (K + block_topk - 1) / block_topk);
     TORCH_CHECK(T <= std::numeric_limits<int>::max() / blocks_per_tok_64,
                 "T * blocks_per_tok exceeds int32 range");
     const int blocks_per_tok = static_cast<int>(blocks_per_tok_64);
     const int total_blocks = static_cast<int>(T * blocks_per_tok_64);
 
-    int num_ctas = 0;
-    if (use_bn64) {
-        num_ctas = static_cast<int>(std::min<int64_t>(num_sms, T));
+    int64_t num_ctas_64 = 0;
+    if (max_ctas > 0) {
+        num_ctas_64 = std::min<int64_t>(max_ctas, total_blocks);
+    } else if (T <= num_sms / 2) {
+        const int max_sp = (T == 1) ? 17 : ((T <= 4) ? 34 : 18);
+        const int sp = std::max(1, std::min(num_sms / static_cast<int>(T),
+                                            std::min(blocks_per_tok, max_sp)));
+        const int64_t exact_ctas = T * sp;
+        const int max_blk_exact = (blocks_per_tok + sp - 1) / sp;
+        const int full_ctas =
+            static_cast<int>(std::min<int64_t>(num_sms, total_blocks));
+        const int max_blk_full = (total_blocks + full_ctas - 1) / full_ctas;
+        num_ctas_64 =
+            ((topk_lengths.has_value() && T >= 8) ||
+             (max_blk_exact > max_blk_full &&
+              (max_blk_exact - max_blk_full >= 2 || max_blk_exact <= 20)))
+                ? full_ctas
+                : exact_ctas;
+    } else if (T < num_sms) {
+        const int full_ctas =
+            static_cast<int>(std::min<int64_t>(num_sms, total_blocks));
+        const int max_blk_full = (total_blocks + full_ctas - 1) / full_ctas;
+        num_ctas_64 =
+            (topk_lengths.has_value() || blocks_per_tok - max_blk_full >= 2)
+                ? full_ctas
+                : T;
     } else {
-        int64_t num_ctas_64 = 0;
-        if (max_ctas > 0) {
-            num_ctas_64 = std::min<int64_t>(max_ctas, total_blocks);
-        } else {
-            const int64_t waves = (T + num_sms - 1) / num_sms;
-            const float wave_eff =
-                static_cast<float>(T) / static_cast<float>(waves * num_sms);
-            num_ctas_64 = (T >= 1024 && wave_eff >= 0.90f)
-                              ? T
-                              : std::min<int64_t>(num_sms, total_blocks);
-        }
-        num_ctas = clamp_split_ctas(num_ctas_64, T, total_blocks);
+        num_ctas_64 = std::min<int64_t>(num_sms, total_blocks);
     }
-    const bool has_split =
-        !use_bn64 && ((num_ctas > T) || (total_blocks % num_ctas != 0) ||
-                      (static_cast<int>(T) % num_ctas != 0));
+    const int num_ctas = clamp_split_ctas(num_ctas_64, T, total_blocks);
+
+    const bool exact_split =
+        (num_ctas > T) && (num_ctas % static_cast<int>(T) == 0);
+    const bool has_split = (num_ctas > T) || (total_blocks % num_ctas != 0) ||
+                           (static_cast<int>(T) % num_ctas != 0);
+    const int swizzle_P = (T > num_ctas && num_ctas <= num_sms) ? num_ctas : 0;
 
     cudaStream_t stream = GetCurrentCUDAStream(q);
     const int64_t ws_slots = has_split ? static_cast<int64_t>(2) * num_ctas : 0;
@@ -183,52 +222,94 @@ torch::Tensor PrefillWideSparseMla(
     PrefillParams params{};
     populate_common_params_and_qo_tma(
         params, q, q_rope, indices, topk_lengths, attn_sink, out, ws, num_kv,
-        blocks_per_tok, num_ctas, total_blocks, /*swizzle_P=*/0, softmax_scale,
+        blocks_per_tok, num_ctas, total_blocks, swizzle_P, softmax_scale,
         "prefill_wide_sparse_mla.o", "prefill_wide_sparse_mla.o_accum",
         "prefill_wide_sparse_mla.q_cz", "prefill_wide_sparse_mla.q_rope");
     params.k_c_ptr = reinterpret_cast<const bf16*>(k_c.data_ptr());
     params.k_c_row_stride_bytes = k_c.stride(0) * sizeof(bf16);
 
-    params.tmap_k_c = CreateTmaDesc<2, __nv_bfloat16>(
-        "prefill_wide_sparse_mla.k_c",
-        reinterpret_cast<const __nv_bfloat16*>(k_c.data_ptr()),
-        {static_cast<uint64_t>(WideMlaDims::kDimC),
-         static_cast<uint64_t>(num_kv)},
-        {static_cast<uint64_t>(k_c.stride(0)) * sizeof(bf16)}, {64u, 1u},
-        /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-
-    params.tmap_k_z = CreateTmaDesc<2, __nv_bfloat16>(
-        "prefill_wide_sparse_mla.k_lowrank",
-        reinterpret_cast<const __nv_bfloat16*>(k_lowrank.data_ptr()),
-        {static_cast<uint64_t>(WideMlaDims::kDimLowrank),
-         static_cast<uint64_t>(num_kv)},
-        {static_cast<uint64_t>(k_lowrank.stride(0)) * sizeof(bf16)}, {64u, 1u},
-        /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
-
-    params.tmap_k_rope = CreateTmaDesc<2, __nv_bfloat16>(
-        "prefill_wide_sparse_mla.k_rope",
-        reinterpret_cast<const __nv_bfloat16*>(k_rope.data_ptr()),
-        {static_cast<uint64_t>(WideMlaDims::kDimRope),
-         static_cast<uint64_t>(num_kv)},
-        {static_cast<uint64_t>(k_rope.stride(0)) * sizeof(bf16)}, {64u, 1u},
-        /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+    struct CachedPrefillKvTmaps {
+        int dev = -1;
+        const void* kc_ptr = nullptr;
+        const void* kz_ptr = nullptr;
+        const void* kr_ptr = nullptr;
+        int64_t num_kv = 0;
+        int64_t kc_s0 = 0;
+        int64_t kz_s0 = 0;
+        int64_t kr_s0 = 0;
+        CUtensorMap k_c{};
+        CUtensorMap k_z{};
+        CUtensorMap k_rope{};
+    };
+    static thread_local CachedPrefillKvTmaps pf_ring[4];
+    static thread_local int pf_next = 0;
+    CachedPrefillKvTmaps* pf_hit = nullptr;
+    for (int i = 0; i < 4; ++i) {
+        auto& e = pf_ring[i];
+        if (e.dev == dev && e.kc_ptr == k_c.data_ptr() &&
+            e.kz_ptr == k_lowrank.data_ptr() && e.kr_ptr == k_rope.data_ptr() &&
+            e.num_kv == num_kv && e.kc_s0 == k_c.stride(0) &&
+            e.kz_s0 == k_lowrank.stride(0) && e.kr_s0 == k_rope.stride(0)) {
+            pf_hit = &e;
+            break;
+        }
+    }
+    if (pf_hit == nullptr) {
+        auto& e = pf_ring[pf_next];
+        pf_next = (pf_next + 1) & 3;
+        e.dev = dev;
+        e.kc_ptr = k_c.data_ptr();
+        e.kz_ptr = k_lowrank.data_ptr();
+        e.kr_ptr = k_rope.data_ptr();
+        e.num_kv = num_kv;
+        e.kc_s0 = k_c.stride(0);
+        e.kz_s0 = k_lowrank.stride(0);
+        e.kr_s0 = k_rope.stride(0);
+        const CUtensorMapL2promotion kv_l2_promo =
+            (num_kv <= 32768) ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+                              : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+        e.k_c = CreateTmaDesc<2, __nv_bfloat16>(
+            "prefill_wide_sparse_mla.k_c",
+            reinterpret_cast<const __nv_bfloat16*>(k_c.data_ptr()),
+            {static_cast<uint64_t>(WideMlaDims::kDimC),
+             static_cast<uint64_t>(num_kv)},
+            {static_cast<uint64_t>(k_c.stride(0)) * sizeof(bf16)}, {64u, 1u},
+            /*use_swizzle=*/true, kv_l2_promo);
+        e.k_z = CreateTmaDesc<2, __nv_bfloat16>(
+            "prefill_wide_sparse_mla.k_lowrank",
+            reinterpret_cast<const __nv_bfloat16*>(k_lowrank.data_ptr()),
+            {static_cast<uint64_t>(WideMlaDims::kDimLowrank),
+             static_cast<uint64_t>(num_kv)},
+            {static_cast<uint64_t>(k_lowrank.stride(0)) * sizeof(bf16)},
+            {64u, 1u},
+            /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
+        e.k_rope = CreateTmaDesc<2, __nv_bfloat16>(
+            "prefill_wide_sparse_mla.k_rope",
+            reinterpret_cast<const __nv_bfloat16*>(k_rope.data_ptr()),
+            {static_cast<uint64_t>(WideMlaDims::kDimRope),
+             static_cast<uint64_t>(num_kv)},
+            {static_cast<uint64_t>(k_rope.stride(0)) * sizeof(bf16)}, {64u, 1u},
+            /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+        pf_hit = &e;
+    }
+    params.tmap_k_c = pf_hit->k_c;
+    params.tmap_k_z = pf_hit->k_z;
+    params.tmap_k_rope = pf_hit->k_rope;
 
     if (use_bn64) {
         launch_wide_main_kernel<prefill_bn64_wide_sparse_mla_kernel,
                                 sizeof(PrefillBn64SharedStorage),
                                 PrefillBn64Config::kNumThreads>(
             params, num_ctas, dev, stream, use_pdl);
-        return out;
+    } else {
+        launch_wide_main_kernel<prefill_wide_sparse_mla_kernel,
+                                sizeof(PrefillSharedStorage),
+                                PrefillConfig::kNumThreads>(
+            params, num_ctas, dev, stream, use_pdl);
     }
 
-    launch_wide_main_kernel<prefill_wide_sparse_mla_kernel,
-                            sizeof(PrefillSharedStorage),
-                            PrefillConfig::kNumThreads>(params, num_ctas, dev,
-                                                        stream, use_pdl);
-
     if (has_split) {
-        launch_wide_combine_kernel(params, /*exact_split=*/false, stream,
-                                   use_pdl);
+        launch_wide_combine_kernel(params, exact_split, stream, use_pdl);
     }
     return out;
 }

@@ -106,7 +106,7 @@ struct PrefillConfig {
     static constexpr int kNumBufs = 4;
     static constexpr int kNumThreads = 2 * KernelBase::ThreadsPerWarpGroup;
     static constexpr int kSoftmaxRegs = 232;
-    static constexpr int kAuxRegs = 160;
+    static constexpr int kAuxRegs = 184;
 };
 
 }  // namespace halops::mla::wide_sparse

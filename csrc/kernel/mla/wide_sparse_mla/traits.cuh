@@ -164,6 +164,7 @@ static_assert(sizeof(DecodeSharedStorage) <= Sm100::SmemPerCtaMax,
 
 struct alignas(1024) PrefillSharedStorage {
     static constexpr int kNumBufs = PrefillConfig::kNumBufs;
+    static constexpr int kNumIndexBufs = 6;
 
     WideQoKvUnion<kNumBufs> u;
 
@@ -175,16 +176,17 @@ struct alignas(1024) PrefillSharedStorage {
 
     alignas(16) float rowwise_max_buf[KernelBase::ThreadsPerWarpGroup];
     alignas(16) float rowwise_li_buf[KernelBase::ThreadsPerWarpGroup];
-    alignas(16) int tma_coord[kNumBufs][WideMlaDims::kBlockTopk];
-    alignas(16) uint32_t valid_mask[kNumBufs];
+    alignas(16) int tma_coord[kNumIndexBufs][WideMlaDims::kBlockTopk];
+    alignas(16) uint32_t valid_mask[kNumIndexBufs];
+    alignas(16) uint32_t stage_vmask[kNumBufs];
     uint32_t tmem_start_addr;
 
     TransacBar bar_last_store_done;
     TransacBar bar_q_tma;
     TransacBar bar_q_utccp;
 
-    TransacBar bar_coord_ready[kNumBufs];
-    TransacBar bar_coord_free[kNumBufs];
+    TransacBar bar_coord_ready[kNumIndexBufs];
+    TransacBar bar_coord_free[kNumIndexBufs];
     TransacBar bar_kc0_ready[kNumBufs];
     TransacBar bar_kc1_ready[kNumBufs];
     TransacBar bar_zr_ready[kNumBufs];
@@ -194,6 +196,7 @@ struct alignas(1024) PrefillSharedStorage {
     TransacBar bar_p_free;
     TransacBar bar_so_ready[2];
     TransacBar bar_s_free[2];
+    TransacBar bar_sv_z_done[kNumBufs];
     TransacBar bar_sv_done[kNumBufs];
 };
 
