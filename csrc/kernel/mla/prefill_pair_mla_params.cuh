@@ -159,8 +159,12 @@ struct PredqParams {
     int64_t pool_stride[2];
     int page_shift[2];  // log2 of the tokens per page
     int64_t pool_tokens[2];
-    // c128_base[t] is token t's first row in c128_bf.
-    int c128_rows;  // rows per request: ld[0] rounded up to a tile
+    // c128_base[t] is token t's first row in c128_bf.  When c128_cu_rows is
+    // set, request r owns [c128_cu_rows[r], c128_cu_rows[r + 1]) (tile-aligned
+    // ragged packing); otherwise each request owns c128_rows uniform rows.
+    const int* c128_cu_rows;
+    int c128_total_rows;
+    int c128_rows;  // rows per request when c128_cu_rows == nullptr
     __nv_bfloat16* c128_bf;
     int* c128_base;  // [T]
     int swa_rows;    // T * shift + R * (SWA width - shift), not T * SWA width
