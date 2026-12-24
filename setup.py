@@ -84,6 +84,7 @@ setup(
                 "csrc/kernel/attention/cachekv.cu",
                 "csrc/kernel/attention/decoder_attention.cu",
                 "csrc/kernel/gemm/dense_gemm.cu",
+                "csrc/kernel/gemm/nf12_gemm.cu",
                 "csrc/kernel/gemm/group_masked_gemm.cu",
                 "csrc/kernel/gemm/group_contiguous_gemm.cu",
                 "csrc/kernel/gemm/batch_gemm.cu",

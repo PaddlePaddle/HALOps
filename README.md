@@ -108,6 +108,19 @@ dense_gemm(a, b, None, None, output, mode="bf16")
 print(output.shape, output.dtype)
 ```
 
+For NF12, pack the BF16 weight once before CUDA graph capture. N and K must be positive multiples of 8. Repack after any weight change.
+
+```python
+from halops import nf12_pack
+
+packed = nf12_pack(b)
+dense_gemm(a, packed, None, None, output, mode="bf16")
+```
+
+Passing `packed` as the weight uses NF12 for all M. You can release `b` after packing. The kernel restores exceptional groups from the packed tiles and overflow buffer, accumulates in FP32 and writes BF16. Use `packed.bits_per_weight` to check storage including padding and exceptions, or `halops.nf12_unpack(packed)` to recover the original BF16 weight.
+
+To use `torch.matmul` for M ≥ 256, keep both weights and call `dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)`. Only the fallback reads `b`.
+
 ## Roadmap
 
 - **Complete GEMM coverage**: add W4A8 and other GEMM types to build a full quantization-type support matrix, so users can pick the trade-off between inference speed and accuracy they need.
