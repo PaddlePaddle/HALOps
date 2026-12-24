@@ -96,6 +96,30 @@ void CheckLatentShape(const torch::Tensor& latent_down_weight,
 }
 
 template <typename MoEDims>
+void CheckLatentUpShape(const torch::Tensor& latent_up_weight,
+                        const torch::Tensor& latent_up_weight_scale,
+                        moe::MoEProblemSize const& problem_size) {
+    using TailGeometry = moe::TailGeometryT<MoEDims>;
+    const std::int64_t hidden_size = problem_size.hidden_size;
+    const std::int64_t latent_size = problem_size.latent_size;
+    constexpr std::int64_t kBlock = TailGeometry::WeightQuant::kBlockSize;
+    const std::int64_t scale_rows =
+        TailGeometry::kMxfp8 ? hidden_size : hidden_size / kBlock;
+    const std::int64_t scale_cols = latent_size / kBlock;
+    TORCH_CHECK(latent_up_weight.dim() == 2 &&
+                    latent_up_weight.size(0) == hidden_size &&
+                    latent_up_weight.size(1) == latent_size,
+                "latent_up_weight must be [hidden_size, latent_size] = [",
+                hidden_size, ", ", latent_size, "].");
+    TORCH_CHECK(hidden_size % kBlock == 0 && latent_size % kBlock == 0 &&
+                    latent_up_weight_scale.dim() == 2 &&
+                    latent_up_weight_scale.size(0) == scale_rows &&
+                    latent_up_weight_scale.size(1) == scale_cols,
+                "latent_up_weight_scale must be [", scale_rows, ", ",
+                scale_cols, "] for a ", kBlock, "-element scale block.");
+}
+
+template <typename MoEDims>
 void CheckRoutedExpertShape(const torch::Tensor& expert_up_weights,
                             const torch::Tensor& expert_down_weights,
                             moe::MoEProblemSize const& problem_size) {
@@ -214,6 +238,8 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     runtime.shared_splits_divmod =
         cutlass::FastDivmod(static_cast<int>(num_shared_splits));
     runtime.num_tail_ctas = TailGeometry::kNumCtas;
+    TORCH_CHECK(runtime.get_min_grid() >= TailGeometry::kMaxTokens,
+                "the runtime minimum grid must cover all tail tokens.");
     return runtime;
 }
 
@@ -313,6 +339,8 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
         CheckLatentShape<MoEDims>(latent_down_weight, latent_up_weight,
                                   problem);
     }
+    CheckLatentUpShape<MoEDims>(latent_up_weight, latent_up_weight_scale,
+                                problem);
     CheckSharedExpertShape(shared_up_weight, shared_down_weight, problem);
     CheckRoutingVectors(correction_bias, per_expert_scale, problem);
 
@@ -394,9 +422,10 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     args.tail_mc_base = reinterpret_cast<std::uint8_t*>(
         static_cast<std::uintptr_t>(tail_mc_base));
     args.tail_epochs = static_cast<std::uint32_t*>(tail_epochs.data_ptr());
-    args.tail_fc2_w8 = static_cast<const typename TailGeometry::ElementWeight*>(
-        latent_up_weight.const_data_ptr());
-    args.tail_fc2_scale =
+    args.latent_up_weight =
+        static_cast<const typename TailGeometry::ElementWeight*>(
+            latent_up_weight.const_data_ptr());
+    args.latent_up_weight_scale =
         static_cast<const typename TailGeometry::ElementScale*>(
             latent_up_weight_scale.const_data_ptr());
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(

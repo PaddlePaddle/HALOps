@@ -46,7 +46,7 @@ struct MoELayouts {
     ScaleLayout routed_down_scale = ScaleLayout::kSfAtom;
     ScaleLayout shared_down_scale = ScaleLayout::kPlain;
     ScaleLayout latent_down_scale = ScaleLayout::kPlain;
-    ScaleLayout tail_fc2_scale = ScaleLayout::kPlain;
+    ScaleLayout latent_up_scale = ScaleLayout::kPlain;
 
     constexpr MoELayouts() = default;
 
@@ -58,8 +58,8 @@ struct MoELayouts {
                                                : ScaleLayout::kPlain),
           latent_down_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
                                                : ScaleLayout::kPlain),
-          tail_fc2_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
-                                            : ScaleLayout::kPlain) {}
+          latent_up_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
+                                             : ScaleLayout::kPlain) {}
 };
 
 // Operand quantization types and group width. MXFP8/MXFP4 use fixed 32-element
@@ -163,15 +163,18 @@ struct MoEDims_E512_N512_K2048 {
         static constexpr std::uint32_t kNumCtasForLatentDown = 32;
         // SharedExpert configs.
         static constexpr std::uint32_t kNumCtasForShared = 32;
-        // Tail configs.
+        // Tail configs. TP=1 groups all tokens into one 8-column MMA tile and
+        // uses 32-K superblocks to reduce the per-CTA K work.
         static constexpr int kTpSize = TpSize;
-        static constexpr int kTailTpg = 4;
-        static constexpr int kTailGsize = 128 / (NumTokens / kTailTpg);
+        static constexpr int kTailCtas = 128;
+        static constexpr int kTailTokensPerGroup = TpSize == 1 ? 8 : 4;
+        static constexpr int kTailCtasPerGroup =
+            kTailCtas * kTailTokensPerGroup / NumTokens;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailHiddenTileRows = 32;
+        static constexpr int kTailHiddenTileRows = TpSize == 1 ? 16 : 32;
         static constexpr int kTailSuperBlocksPerKChunk = 4;
-        static constexpr int kTailWStagePad = 64;
-        static constexpr int kTailXPad = 8;
+        static constexpr int kTailWStagePad = TpSize == 1 ? 32 : 64;
+        static constexpr int kTailXPad = TpSize == 1 ? 32 : 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
         static constexpr std::uint32_t kTailPrefetchChunk = 16384;
     };

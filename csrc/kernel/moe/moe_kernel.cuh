@@ -102,15 +102,15 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
         Traits::RoutedDownGemm::kWeightTilesPerStage;
     const auto m_tiles_per_task = mainloop_params.runtime.down_m_tiles_per_task;
     if (m_tiles_per_task == tiles_per_stage) {
-        collective_mainloop.run_down_and_combine(mainloop_params, smem, sched,
-                                                 cute::Int<tiles_per_stage>{});
+        collective_mainloop.run_down(mainloop_params, smem, sched,
+                                     cute::Int<tiles_per_stage>{});
     } else {
-        collective_mainloop.run_down_and_combine(mainloop_params, smem, sched,
-                                                 m_tiles_per_task);
+        collective_mainloop.run_down(mainloop_params, smem, sched,
+                                     m_tiles_per_task);
     }
 
-    // Phase 5: the latent moe tail.
-    collective_mainloop.run_tail(mainloop_params, smem, sched.cta_group());
+    // The latent moe tail: combine + rmsnorm + latent_up + allreduce.
+    collective_mainloop.run_tail(mainloop_params, smem);
 
     pdl_trigger();
     __syncthreads();

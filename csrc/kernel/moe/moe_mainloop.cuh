@@ -79,8 +79,8 @@ struct CollectiveMainloopMoE {
         const typename Traits::LatentDownGemm::MmaElement* latent_down_weight;
         const typename Traits::LatentDownGemm::ElementScale*
             latent_down_weight_scale;
-        const typename TailGeometry::ElementWeight* tail_fc2_w8;
-        const typename TailGeometry::ElementScale* tail_fc2_scale;
+        const typename TailGeometry::ElementWeight* latent_up_weight;
+        const typename TailGeometry::ElementScale* latent_up_weight_scale;
         const DataType::ElementA* tail_norm_weight;
         std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_mc_base;
@@ -126,8 +126,8 @@ struct CollectiveMainloopMoE {
             MmaElement* __restrict__ shared_down_weight;
         const typename Traits::SharedDownGemm::
             ElementScale* __restrict__ shared_down_scale;
-        const typename TailGeometry::ElementWeight* tail_fc2_w8;
-        const typename TailGeometry::ElementScale* tail_fc2_scale;
+        const typename TailGeometry::ElementWeight* latent_up_weight;
+        const typename TailGeometry::ElementScale* latent_up_weight_scale;
         const DataType::ElementA* tail_norm_weight;
         std::uint8_t* tail_uc_base[TailGeometryT<Dims>::kTpSize];
         std::uint8_t* tail_publish_base;
@@ -176,8 +176,8 @@ struct CollectiveMainloopMoE {
         params.shared_up_scale = args.shared_up_weight_scale;
         params.shared_down_weight = args.shared_down_weight;
         params.shared_down_scale = args.shared_down_weight_scale;
-        params.tail_fc2_w8 = args.tail_fc2_w8;
-        params.tail_fc2_scale = args.tail_fc2_scale;
+        params.latent_up_weight = args.latent_up_weight;
+        params.latent_up_weight_scale = args.latent_up_weight_scale;
         params.tail_norm_weight = args.tail_norm_weight;
         params.workspace = args.workspace;
         params.tail_out = args.tail_out;
@@ -609,11 +609,12 @@ struct CollectiveMainloopMoE {
             get_tma_cache_hint(true));
     }
 
-    // Run scheduled down-projection tasks and combine their outputs.
+    // Run scheduled down-projection tasks.
     template <typename MTilesPerTask>
-    __device__ __forceinline__ void run_down_and_combine(
-        Params const& params, SharedStorage* __restrict__ smem,
-        TaskScheduler<KernelTraits>& sched, MTilesPerTask m_tiles_per_task) {
+    __device__ __forceinline__ void run_down(Params const& params,
+                                             SharedStorage* __restrict__ smem,
+                                             TaskScheduler<KernelTraits>& sched,
+                                             MTilesPerTask m_tiles_per_task) {
         const auto num_k_tiles = params.problem_size.intermediate_size /
                                  Traits::RoutedDownGemm::kTileShapeK;
         RoutedDownProjection<KernelTraits>::run(
@@ -622,8 +623,6 @@ struct CollectiveMainloopMoE {
             params.tma_down_scale_desc, params.tma_down_activations_desc, sched,
             params.problem_size, m_tiles_per_task, num_k_tiles,
             get_tma_cache_hint(true));
-        prefetch_tail_weights(params);
-        combine(params, smem, sched.cta_group(), m_tiles_per_task);
     }
 
     // Prefetch the TMA descriptors.
@@ -701,91 +700,87 @@ struct CollectiveMainloopMoE {
         }
     }
 
-    // Wait for completed m-blocks and combine their partial outputs.
-    template <typename MTilesPerTask>
-    __device__ __forceinline__ void combine(Params const& params,
-                                            SharedStorage* __restrict__ smem,
-                                            CtaGroup const& cta_group,
-                                            MTilesPerTask m_tiles_per_task) {
-        Workspace const* __restrict__ workspace = &params.workspace;
-        const std::uint32_t batch_size = params.problem_size.num_tokens;
-        // Groups partition the cells of m-block cta_idx_in_group.
-        constexpr std::uint32_t calc_threads =
-            WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp;
-        constexpr std::uint32_t combine_threads =
-            Traits::kThreads - calc_threads;
-        static_assert(combine_threads > 0 &&
-                      combine_threads % WarpRole::kThreadsPerWarp == 0);
-        if (!cta_group.in_whole_group() || threadIdx.x < calc_threads) return;
-        const std::uint32_t m_block = cta_group.cta_idx_in_group;
-        constexpr auto tile_m = Traits::RoutedDownGemm::kTileShapeM;
-        const auto cols_per_cta = tile_m * m_tiles_per_task;
-        const std::uint32_t base_col = m_block * cols_per_cta;
-        const std::uint32_t first_cell =
-            cta_group.group_idx * combine_threads + threadIdx.x - calc_threads;
-        const std::uint32_t cell_stride =
-            cta_group.num_groups * combine_threads;
-        const std::uint32_t num_cells = batch_size * cols_per_cta;
-        const std::uint32_t top_k = params.top_k;
-
-        // Every lane acquires readiness before pushing its output to the tail.
-        static_assert(tile_m % WarpRole::kThreadsPerWarp == 0u,
-                      "a warp's combine cells must share one token");
-        __syncwarp();
-        for (std::uint32_t flat = first_cell; flat < num_cells;
-             flat += cell_stride) {
-            const auto tok = flat / cols_per_cta;
-            const auto col = flat % cols_per_cta;
-            workspace->cta_comm->wait_down_out_field(
-                smem->launch_parity, m_block,
-                tok * PackedTokenCounts<Dims>::kBits,
-                PackedTokenCounts<Dims>::kMask, top_k);
-            emit_cell(params, workspace, tok, base_col + col, top_k,
-                      smem->tail_parity);
-        }
-    }
-
-    __device__ __forceinline__ void prefetch_tail_weights(
-        Params const& params) {
-        Tail::prefetch_weights(params);
-    }
-
     __device__ void run_tail(Params const& params,
-                             SharedStorage* __restrict__ smem,
-                             CtaGroup const& cta_group) {
-        Tail::run(params, &params.workspace, smem, cta_group);
+                             SharedStorage* __restrict__ smem) {
+        if constexpr (TailGeometry::kTpSize > 1) {
+            Tail::prefetch_weights(params);
+        }
+        if (!WarpRole::is_calc_thread()) return;
+
+        const auto first_token_cta = min(
+            TailGeometry::kNumCtas, gridDim.x - params.problem_size.num_tokens);
+        typename Tail::LatentInput input;
+        input.token = blockIdx.x >= first_token_cta
+                          ? blockIdx.x - first_token_cta
+                          : params.problem_size.num_tokens;
+        if (input.token < params.problem_size.num_tokens) {
+            input.load_norm_weights(params.tail_norm_weight, threadIdx.x,
+                                    params.tail_runtime.latent_vector_count);
+            combine_latent(params, smem, input);
+        }
+        Tail::run(params, smem, threadIdx.x, input);
     }
 
-    // Sum a token's top-k output slots in rank order using FP32.
-    __device__ static __forceinline__ float gather_value(
-        Workspace const* __restrict__ workspace, std::uint32_t tok,
-        std::uint32_t col, std::uint32_t top_k) {
-        DataType::ElementOut slot_v[Dims::kMaxTopk];
+    __device__ __forceinline__ void combine_latent(
+        Params const& params, SharedStorage* __restrict__ smem,
+        typename Tail::LatentInput& input) {
+        using LatentInput = typename Tail::LatentInput;
+        Workspace const* __restrict__ workspace = &params.workspace;
+#pragma unroll
+        for (int i = 0; i < LatentInput::kVectorsPerThread; ++i) {
+            const auto vec = threadIdx.x + i * static_cast<std::uint32_t>(
+                                                   TailGeometry::kThreads);
+            if (vec >= params.tail_runtime.latent_vector_count) continue;
+            auto value =
+                combine_routed(workspace, smem, input.token, vec, params.top_k);
+            if constexpr (TailGeometry::kTpSize > 1) {
+                value = OneShotAllReduce<TailGeometry>::push_reduce(
+                    params, value, Reduction::kLatent, smem->tail_parity & 1u,
+                    input.token, params.problem_size.latent_size, vec);
+            }
+            input.latent[i] = value;
+        }
+    }
+
+    __device__ static __forceinline__ Vec16
+    combine_routed(Workspace const* __restrict__ workspace,
+                   SharedStorage* __restrict__ smem, std::uint32_t token,
+                   std::uint32_t vec, std::uint32_t top_k) {
+        constexpr auto kBlockCols = Traits::RoutedDownGemm::kTileShapeM;
+        static_assert(kBlockCols % kElementsPerVector == 0);
+        constexpr auto kVectorsPerBlock = kBlockCols / kElementsPerVector;
+        using Counts = PackedTokenCounts<Dims>;
+
+        workspace->cta_comm->wait_down_out_field(
+            smem->launch_parity, vec / kVectorsPerBlock, token * Counts::kBits,
+            Counts::kMask, top_k);
+        const std::uint32_t first_slot = token * Dims::kMaxTopk;
         const std::uint32_t row_stride = workspace->routed_down_out.shape[1];
-        const DataType::ElementOut* slot_pointer =
-            workspace->routed_down_out.data +
-            static_cast<std::uint64_t>(tok * Dims::kMaxTopk) * row_stride + col;
+        Vec16 slots[Dims::kMaxTopk]{};
 #pragma unroll
-        for (std::uint32_t slot_idx = 0; slot_idx < Dims::kMaxTopk;
-             ++slot_idx) {
-            slot_v[slot_idx] = *slot_pointer;
-            slot_pointer += row_stride;
+        for (std::uint32_t slot = 0; slot < Dims::kMaxTopk; ++slot) {
+            if (slot < top_k) {
+                const auto* row =
+                    workspace->routed_down_out.data +
+                    static_cast<std::uint64_t>(first_slot + slot) * row_stride;
+                ld_global_16B(slots[slot], row, vec);
+            }
         }
-        float v = 0.f;
-#pragma unroll
-        for (std::uint32_t k = 0; k < Dims::kMaxTopk; ++k) {
-            if (k < top_k) v += static_cast<float>(slot_v[k]);
-        }
-        return v;
-    }
 
-    __device__ __forceinline__ void emit_cell(
-        Params const& params, Workspace const* __restrict__ workspace,
-        std::uint32_t tok, std::uint32_t col, std::uint32_t top_k,
-        std::uint32_t tail_parity) {
-        const DataType::ElementOut b = static_cast<DataType::ElementOut>(
-            gather_value(workspace, tok, col, top_k));
-        Tail::push_cell(params, tok, col, b, tail_parity);
+        constexpr int kPairsPerVector = kElementsPerVector / 2;
+        Vec16 result;
+#pragma unroll
+        for (int pair = 0; pair < kPairsPerVector; ++pair) {
+            float2 sum{};
+#pragma unroll
+            for (std::uint32_t slot = 0; slot < Dims::kMaxTopk; ++slot) {
+                const auto value = cast<float2>(slots[slot][pair]);
+                sum.x += value.x;
+                sum.y += value.y;
+            }
+            result[pair] = cast<__nv_bfloat162>(sum);
+        }
+        return result;
     }
 };
 

@@ -191,22 +191,17 @@ struct LatentDownProjectionBase {
         // tile's scale rows live in its staging slot.
         const SmemTileQuantizer<
             typename LatentDownGemm::InputQuant, kTileShapeN, 128u,
-            SwizzleBoxK<DataType::ElementA>::value, MmaCore::kNumSwizzleBoxKs>
+            SwizzleBoxK<DataType::ElementA>::value, MmaCore::kNumSwizzleBoxKs,
+            LatentDownGemm::InputQuant::kMethod == QuantMethod::kMXFP8>
             tile(slot, block_base,
                  /*scale_row_base=*/slot * MmaCore::kNumSwizzleBoxKs,
                  /*row_start=*/0u, batch_size);
         const auto* const act = reinterpret_cast<const DataType::ElementA*>(
             &smem->latent_down.input.data[slot][0][0][0]);
-#pragma unroll 1
-        for (std::uint32_t i = warp_idx;
-             i < kTileShapeN * MmaCore::kNumSwizzleBoxKs;
-             i += WarpRole::kCalcWarpCount) {
-            tile.quantize(i / MmaCore::kNumSwizzleBoxKs,
-                          i % MmaCore::kNumSwizzleBoxKs, act,
-                          &smem->latent_down.quantized_input.data[0],
-                          smem->latent_down.quantized_input.scale_ptr(),
-                          k_tile * LatentDownGemm::kTileShapeK);
-        }
+        tile.quantize_warp(warp_idx, WarpRole::kCalcWarpCount, act,
+                           &smem->latent_down.quantized_input.data[0],
+                           smem->latent_down.quantized_input.scale_ptr(),
+                           k_tile * LatentDownGemm::kTileShapeK);
         // Make FP8 stores visible to the async proxy before signaling
         // readiness.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

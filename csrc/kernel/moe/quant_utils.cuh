@@ -175,7 +175,8 @@ struct RegisterQuantizer<QuantSpec<QuantMethod::kMXFP8, BlockSize>, N> {
 // One staged activation tile: the window it covers, and the quantize that
 // turns the staged bf16 into the slot's fp8 and scale entries.
 template <typename Quant, std::size_t NumRows, std::size_t QuantBlock,
-          std::size_t SwizzleBoxK, std::size_t BlocksPerStage>
+          std::size_t SwizzleBoxK, std::size_t BlocksPerStage,
+          bool Mxfp8TwoBlocksPerWarp = false>
 struct SmemTileQuantizer {
     using Element = DataType::ElementA;
     using ElementQA = DataType::ElementQA;
@@ -183,6 +184,9 @@ struct SmemTileQuantizer {
     // The staged fp8 tile: [slot][16-B chunk][row][16 bytes].
     using QuantizedTile =
         ElementQA (*)[QuantBlock * BlocksPerStage / 16u][NumRows + 1u][16u];
+    static_assert(!Mxfp8TwoBlocksPerWarp ||
+                      Quant::kMethod == QuantMethod::kMXFP8,
+                  "the two-block schedule is specific to MXFP8");
 
     std::uint32_t staging_slot_base;
     std::uint32_t block_base;
@@ -294,7 +298,128 @@ struct SmemTileQuantizer {
         }
     }
 
+    // Quantize this warp's rows and blocks. With the MXFP8 pair schedule,
+    // each warp owns two adjacent 128-K blocks, each lane handles 8 values,
+    // and one 32-K scale group spans 4 lanes. The default schedule keeps
+    // 4 values per lane.
+    __device__ void quantize_warp(std::uint32_t warp_idx,
+                                  std::uint32_t num_warps,
+                                  const Element* __restrict__ data,
+                                  QuantizedTile quantized_data,
+                                  ScaleType* __restrict__ quantized_scale,
+                                  std::uint32_t k_base) const {
+        constexpr std::uint32_t kNumTasks =
+            static_cast<std::uint32_t>(NumRows * BlocksPerStage);
+        if constexpr (Mxfp8TwoBlocksPerWarp) {
+            static_assert(QuantBlock == 128u,
+                          "MXFP8 input blocks must contain 128 K values");
+            static_assert(BlocksPerStage % 2u == 0u,
+                          "MXFP8 stages must contain block pairs");
+#pragma unroll 1
+            for (std::uint32_t task = 2u * warp_idx; task < kNumTasks;
+                 task += 2u * num_warps) {
+                quantize_mxfp8_pair(task / BlocksPerStage,
+                                    task % BlocksPerStage, data, quantized_data,
+                                    quantized_scale, k_base);
+            }
+        } else {
+#pragma unroll 1
+            for (std::uint32_t task = warp_idx; task < kNumTasks;
+                 task += num_warps) {
+                quantize(task / BlocksPerStage, task % BlocksPerStage, data,
+                         quantized_data, quantized_scale, k_base);
+            }
+        }
+    }
+
   private:
+    // A warp handles two adjacent 128-K blocks, with each lane owning 8
+    // contiguous values. Kept inside SmemTileQuantizer so staged input
+    // quantization has one entry point for all supported quantization modes.
+    __device__ void quantize_mxfp8_pair(std::uint32_t row, std::uint32_t blk,
+                                        const Element* __restrict__ data,
+                                        QuantizedTile quantized_data,
+                                        ScaleType* __restrict__ quantized_scale,
+                                        std::uint32_t k_base) const {
+        constexpr std::uint32_t kChunksPerBlock = QuantBlock / 16u;
+        constexpr std::uint32_t kValuesPerLane = 8u;
+        constexpr std::uint32_t kGroupLanes = 32u / kValuesPerLane;
+        static_assert(Quant::kMethod == QuantMethod::kMXFP8);
+        static_assert(QuantBlock == 128u);
+
+        const std::uint32_t lane_idx = WarpRole::get_lane_idx();
+        const std::uint32_t col = lane_idx * kValuesPerLane;
+        const std::uint32_t global_row = row_start + row;
+        const std::uint32_t slot = staging_slot_base + blk / BlocksPerStage;
+        const std::uint32_t chunk_at = (blk % BlocksPerStage) * kChunksPerBlock;
+        const std::uint32_t k = (block_base + blk) * QuantBlock + col;
+        const std::uint32_t src_row = global_row < actual_num_rows ? row : 0u;
+        const std::uint32_t rel = k - k_base;
+        const std::uint32_t chunk = (rel % SwizzleBoxK) / 8u;
+        const Element* const bf16_8 =
+            data + (rel / SwizzleBoxK) * (NumRows * SwizzleBoxK) +
+            src_row * SwizzleBoxK + (chunk ^ (src_row % 8u)) * 8u + rel % 8u;
+
+        ElementQA* const dest =
+            &quantized_data[slot][chunk_at + col / 16u][row][col % 16u];
+        constexpr std::uint32_t kSfAtomBytes =
+            128u * (QuantBlock * BlocksPerStage / 32u);
+        ScaleType* const scale =
+            quantized_scale + slot * kSfAtomBytes +
+            sf_atom_offset(row, (blk % BlocksPerStage) * (QuantBlock / 32u) +
+                                    lane_idx / kGroupLanes);
+        const bool leader = lane_idx % kGroupLanes == 0u;
+        if (global_row >= actual_num_rows) {
+            struct alignas(8) Packed {
+                std::uint32_t words[2];
+            };
+            *reinterpret_cast<Packed*>(dest) = {};
+            if (leader) {
+                *scale = QuantScale<Quant>::kPadding;
+            }
+            return;
+        }
+
+        float4 fragments[kValuesPerLane / 4u];
+        float local_max = 0.0f;
+#pragma unroll
+        for (std::uint32_t idx = 0; idx < kValuesPerLane / 4u; ++idx) {
+            const float4 frag = load_quantize_pair(bf16_8 + 4u * idx);
+            fragments[idx] = frag;
+            local_max =
+                fmaxf(local_max, fmaxf(fmaxf(fabsf(frag.x), fabsf(frag.y)),
+                                       fmaxf(fabsf(frag.z), fabsf(frag.w))));
+        }
+#pragma unroll
+        for (std::uint32_t offset = 1u; offset < kGroupLanes; offset *= 2u) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max,
+                                                         offset, kGroupLanes));
+        }
+        const ScaleType group_scale = QuantScale<Quant>::encode(local_max);
+        const float inv_scale = QuantScale<Quant>::decode(group_scale);
+
+        struct alignas(8) Packed {
+            std::uint32_t words[kValuesPerLane / 4u];
+        };
+        Packed packed;
+#pragma unroll
+        for (std::uint32_t idx = 0; idx < kValuesPerLane / 4u; ++idx) {
+            const auto& frag = fragments[idx];
+            const auto lo = __nv_cvt_float2_to_fp8x2(
+                make_float2(frag.x * inv_scale, frag.y * inv_scale),
+                __NV_SATFINITE, __NV_E4M3);
+            const auto hi = __nv_cvt_float2_to_fp8x2(
+                make_float2(frag.z * inv_scale, frag.w * inv_scale),
+                __NV_SATFINITE, __NV_E4M3);
+            packed.words[idx] = static_cast<std::uint32_t>(lo) |
+                                (static_cast<std::uint32_t>(hi) << 16u);
+        }
+        *reinterpret_cast<Packed*>(dest) = packed;
+        if (leader) {
+            *scale = group_scale;
+        }
+    }
+
     // Map all NaN bit patterns to zero.
     __device__ static __forceinline__ __nv_bfloat162
     mask_nans_to_zero(__nv_bfloat162 xs) {

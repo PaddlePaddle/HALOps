@@ -22,7 +22,6 @@
 #include "ptx_utils.cuh"
 
 namespace halops::moe {
-namespace tail {
 
 inline constexpr int kVectorBytes = 16;
 inline constexpr int kElementsPerVector =
@@ -65,8 +64,8 @@ template <typename T>
 __device__ __forceinline__ T get_pos_zero();
 template <>
 __device__ __forceinline__ __nv_bfloat16 get_pos_zero<__nv_bfloat16>() {
-    const uint16_t z = 0x0000u;
-    return *reinterpret_cast<const __nv_bfloat16*>(&z);
+    constexpr uint16_t kZeroBits = 0x0000u;
+    return *reinterpret_cast<const __nv_bfloat16*>(&kZeroBits);
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -76,10 +75,10 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-constexpr uint32_t kNegZeroPair =
-    0x8000u;  // {-0.0,+0.0}: sum-neutral, non-zero
-
 __device__ __forceinline__ void sanitize(Vec16& v) {
+    // {-0.0,+0.0}: sum-neutral, non-zero
+    constexpr uint32_t kNegZeroPair = 0x8000u;
+
     auto& b = *reinterpret_cast<uint4*>(&v);
     if (b.x == 0) b.x = kNegZeroPair;
     if (b.y == 0) b.y = kNegZeroPair;
@@ -87,73 +86,94 @@ __device__ __forceinline__ void sanitize(Vec16& v) {
     if (b.w == 0) b.w = kNegZeroPair;
 }
 
-template <int WORLD, int MAXM, class P>
-__device__ __forceinline__ void push_only(const P& p, const Vec16& mine,
-                                          int round, int parity, int t,
-                                          uint32_t Wround, uint32_t vid) {
-    Vec16 v = mine;
-    sanitize(v);
-    uint8_t* const base =
-        p.tail_publish_base +
-        (round * 2 + parity) * p.tail_runtime.mailbox_slot_stride_bytes +
-        static_cast<int64_t>(t) * Wround * 2;
-    if constexpr (WORLD == 1) {
-        st_global_16B(v, base, vid);
-    } else {
-        st_multimem_16B(v, base, vid);
-    }
-}
+enum class Reduction : uint32_t {
+    kLatent = 0,
+    kOutput = 1,
+};
 
-template <int WORLD, int MAXM, class P>
-__device__ __forceinline__ Vec16 poll_reduce(const P& p, int round, int parity,
-                                             int t, uint32_t Wround,
-                                             uint32_t vid) {
-    const int64_t stride = p.tail_runtime.mailbox_rank_stride_bytes;
-    uint8_t* const local =
-        p.tail_runtime.local_mailbox +
-        (round * 2 + parity) * p.tail_runtime.mailbox_slot_stride_bytes +
-        static_cast<int64_t>(t) * Wround * 2;
-    Vec16 acc[WORLD];
-    do {
-        bool has_zero = false;
-#pragma unroll
-        for (int s = 0; s < WORLD; ++s) {
-            ld_relaxed_16B(acc[s], local + s * stride, vid);
-            const auto b = *reinterpret_cast<const uint4*>(&acc[s]);
-            has_zero |= (b.x == 0) | (b.y == 0) | (b.z == 0) | (b.w == 0);
+// One-shot push AllReduce.
+template <class Geometry>
+struct OneShotAllReduce {
+  private:
+    static constexpr int kTpSize = Geometry::kTpSize;
+
+    template <class P>
+    __device__ static __forceinline__ int64_t
+    slot_offset_bytes(const P& p, Reduction reduction, int parity, int token,
+                      uint32_t width) {
+        return (static_cast<int>(reduction) * 2 + parity) *
+                   p.tail_runtime.mailbox_slot_stride_bytes +
+               static_cast<int64_t>(token) * width * 2;
+    }
+
+  public:
+    template <class P>
+    __device__ static __forceinline__ void push_only(const P& p, Vec16 v,
+                                                     Reduction reduction,
+                                                     int parity, int token,
+                                                     uint32_t width,
+                                                     uint32_t vid) {
+        sanitize(v);
+        uint8_t* const dst =
+            p.tail_publish_base +
+            slot_offset_bytes(p, reduction, parity, token, width);
+        if constexpr (kTpSize == 1) {
+            st_global_16B(v, dst, vid);
+        } else {
+            st_multimem_16B(v, dst, vid);
         }
-        if (!has_zero) break;
-    } while (true);
-    Vec16 zero;
-    zero.fill(__nv_bfloat162{get_pos_zero<__nv_bfloat16>(),
-                             get_pos_zero<__nv_bfloat16>()});
-#pragma unroll
-    for (int s = 0; s < WORLD; ++s) {
-        st_global_16B(zero, local + s * stride, vid);
     }
-    Vec16 r;
+
+    template <class P>
+    __device__ static __forceinline__ Vec16 poll_reduce(const P& p,
+                                                        Reduction reduction,
+                                                        int parity, int token,
+                                                        uint32_t width,
+                                                        uint32_t vid) {
+        const int64_t stride = p.tail_runtime.mailbox_rank_stride_bytes;
+        uint8_t* const local =
+            p.tail_runtime.local_mailbox +
+            slot_offset_bytes(p, reduction, parity, token, width);
+        Vec16 acc[kTpSize];
+        do {
+            bool has_zero = false;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 a{0.f, 0.f};
+            for (int s = 0; s < kTpSize; ++s) {
+                ld_relaxed_16B(acc[s], local + s * stride, vid);
+                const auto b = *reinterpret_cast<const uint4*>(&acc[s]);
+                has_zero |= (b.x == 0) | (b.y == 0) | (b.z == 0) | (b.w == 0);
+            }
+            if (!has_zero) break;
+        } while (true);
+        Vec16 zero;
+        zero.fill(__nv_bfloat162{get_pos_zero<__nv_bfloat16>(),
+                                 get_pos_zero<__nv_bfloat16>()});
 #pragma unroll
-        for (int s = 0; s < WORLD; ++s) {
-            const auto f = cast<float2>(acc[s][j]);
-            a.x += f.x;
-            a.y += f.y;
+        for (int s = 0; s < kTpSize; ++s) {
+            st_global_16B(zero, local + s * stride, vid);
         }
-        r[j] = cast<__nv_bfloat162>(a);
+        Vec16 r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 a{0.f, 0.f};
+#pragma unroll
+            for (int s = 0; s < kTpSize; ++s) {
+                const auto f = cast<float2>(acc[s][j]);
+                a.x += f.x;
+                a.y += f.y;
+            }
+            r[j] = cast<__nv_bfloat162>(a);
+        }
+        return r;
     }
-    return r;
-}
 
-// One-shot push AllReduce
-template <int WORLD, int MAXM, class P>
-__device__ __forceinline__ Vec16 push_reduce(const P& p, const Vec16& mine,
-                                             int round, int parity, int t,
-                                             uint32_t Wround, uint32_t vid) {
-    push_only<WORLD, MAXM>(p, mine, round, parity, t, Wround, vid);
-    return poll_reduce<WORLD, MAXM>(p, round, parity, t, Wround, vid);
-}
+    template <class P>
+    __device__ static __forceinline__ Vec16
+    push_reduce(const P& p, const Vec16& mine, Reduction reduction, int parity,
+                int token, uint32_t width, uint32_t vid) {
+        push_only(p, mine, reduction, parity, token, width, vid);
+        return poll_reduce(p, reduction, parity, token, width, vid);
+    }
+};
 
-}  // namespace tail
 }  // namespace halops::moe

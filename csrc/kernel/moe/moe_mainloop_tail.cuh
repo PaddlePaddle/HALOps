@@ -16,7 +16,6 @@
 #include <cstdint>
 
 #include "moe_configs.cuh"
-#include "moe_scheduler.cuh"
 #include "moe_shared_storage.cuh"
 #include "moe_tail.cuh"
 #include "moe_traits.cuh"
@@ -30,41 +29,43 @@ struct TailPhase {
     using SharedStorage = MoESharedStorage<Dims>;
     using Workspace = MoEWorkspace<Dims>;
     using Geometry = TailGeometryT<Dims>;
-    using Group = CtaGroup;
+    using LatentInput = moe::LatentInput<Geometry>;
 
     template <class P>
     __device__ static void prefetch_weights(P const& params) {
-        if (blockIdx.x >= Geometry::kGroupSize) return;
+        if (blockIdx.x >= Geometry::kCtasPerGroup) return;
         if (threadIdx.x != WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp)
             return;
-        constexpr std::uint32_t group_size = Geometry::kGroupSize;
+        constexpr std::uint32_t ctas_per_group = Geometry::kCtasPerGroup;
         const std::uint32_t latent_size = params.problem_size.latent_size;
         const std::uint32_t scale_columns =
-            params.tail_runtime.fc2_scale_columns;
-        [[maybe_unused]] constexpr std::uint32_t kScale = Geometry::kScaleBlock;
-        const std::uint32_t chunk = params.tail_rank * group_size + blockIdx.x;
+            params.tail_runtime.latent_up_scale_columns;
+        [[maybe_unused]] constexpr std::uint32_t kScaleBlock =
+            Geometry::kScaleBlock;
+        const std::uint32_t chunk =
+            params.tail_rank * ctas_per_group + blockIdx.x;
         const std::uint32_t row0 =
-            static_cast<std::uint32_t>(tail::kElementsPerVector) *
+            static_cast<std::uint32_t>(kElementsPerVector) *
             params.tail_runtime.chunk_start_vector(chunk);
         const std::uint32_t rows = params.tail_runtime.chunk_row_count(chunk);
         if (rows == 0u) return;
         const std::uint32_t bytes = rows * latent_size;
         const std::uint8_t* w =
-            reinterpret_cast<const std::uint8_t*>(params.tail_fc2_w8) +
+            reinterpret_cast<const std::uint8_t*>(params.latent_up_weight) +
             static_cast<std::uint64_t>(row0) * latent_size;
         prefetch_l2_bulk(w, bytes);
         const std::uint8_t* sf_begin;
         std::uint64_t sf_bytes;
         if constexpr (Geometry::kMxfp8) {
-            sf_begin = params.tail_fc2_scale +
+            sf_begin = params.latent_up_weight_scale +
                        static_cast<std::uint64_t>(row0) * scale_columns;
             sf_bytes = static_cast<std::uint64_t>(rows) * scale_columns;
             prefetch_l2_bulk(sf_begin, static_cast<std::uint32_t>(sf_bytes));
         } else {
-            const std::uint64_t first = row0 / kScale;
-            const std::uint64_t last = (row0 + rows - 1) / kScale;
+            const std::uint64_t first = row0 / kScaleBlock;
+            const std::uint64_t last = (row0 + rows - 1) / kScaleBlock;
             sf_begin = reinterpret_cast<const std::uint8_t*>(
-                params.tail_fc2_scale + first * scale_columns);
+                params.latent_up_weight_scale + first * scale_columns);
             sf_bytes = (last - first + 1) * scale_columns * sizeof(float);
 #pragma unroll 1
             for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
@@ -73,56 +74,45 @@ struct TailPhase {
         }
     }
 
-    template <class P>
-    __device__ static __forceinline__ void push_cell(
-        P const& params, std::uint32_t tok, std::uint32_t col,
-        DataType::ElementOut b, std::uint32_t tail_parity) {
-        const std::uint32_t lane = threadIdx.x & 31u;
-        constexpr std::uint32_t kVectorLaneMask = tail::kElementsPerVector - 1;
-        const std::uint32_t grp = lane & ~kVectorLaneMask;
-        const std::uint32_t raw = *reinterpret_cast<const std::uint16_t*>(&b);
-        std::uint32_t w[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const std::uint32_t lo = __shfl_sync(0xffffffffu, raw, grp + 2 * j);
-            const std::uint32_t hi =
-                __shfl_sync(0xffffffffu, raw, grp + 2 * j + 1);
-            w[j] = lo | (hi << 16);
-        }
-        if ((lane & kVectorLaneMask) == 0u) {
-            const uint4 u = make_uint4(w[0], w[1], w[2], w[3]);
-            ::halops::moe::tail::push_only<Geometry::kTpSize, Geometry::kMaxM>(
-                params,
-                *reinterpret_cast<const ::halops::moe::tail::Vec16*>(&u), 0,
-                static_cast<int>(tail_parity & 1u), static_cast<int>(tok),
-                params.problem_size.latent_size,
-                col / tail::kElementsPerVector);
-        }
-    }
-
-    // AllReduce + RMSNorm + fc2 + shared-combine
-    template <class P>
-    __device__ static void run(P const& params,
-                               Workspace const* __restrict__ workspace,
-                               SharedStorage* __restrict__ smem,
-                               Group const& cta_group) {
-        const std::uint32_t shared_ctas = params.tail_shared_ctas;
-        if (blockIdx.x >= Geometry::kNumCtas) return;
-        if (!WarpRole::is_calc_warp(WarpRole::get_warp_idx())) return;
-        static_assert(Geometry::kSmemSf < SharedStorage::kPhaseSmemBytes,
-                      "the fixed tail scratch must fit the phase SMEM union");
+    __device__ static __forceinline__ void wait_shared(
+        Workspace const* workspace, SharedStorage* smem,
+        std::uint32_t shared_ctas) {
         if (shared_ctas != 0u) {
             if (threadIdx.x == 0) {
                 workspace->cta_comm->wait_shared_down_tasks(smem->launch_parity,
                                                             shared_ctas);
             }
             WarpRole::sync_calc_threads();
+            __threadfence();
         }
-        ::halops::moe::tail::eb5_tail_group_body<Geometry::kTpSize,
-                                                 Geometry::kMaxM, Geometry>(
-            params, workspace->shared_down_out.data, blockIdx.x, threadIdx.x,
-            reinterpret_cast<std::uint8_t*>(&smem->routed_experts),
-            smem->tail_parity);
+    }
+
+    // AllReduce + RMSNorm + latent_up + shared-combine
+    template <class P>
+    __device__ static void run(P const& params,
+                               SharedStorage* __restrict__ smem,
+                               std::uint32_t tid, const LatentInput& input) {
+        // Finish routed down scale reads before reusing the union for the tail.
+        WarpRole::sync_calc_threads();
+
+        using Group =
+            TailGroup<Geometry::kTpSize, Geometry::kMaxTokens, Geometry, P>;
+        auto* const scratch =
+            reinterpret_cast<std::uint8_t*>(&smem->routed_experts);
+        if (input.token < params.problem_size.num_tokens) {
+            Group::normalize_and_publish(params, input, tid, scratch,
+                                         smem->tail_parity);
+        }
+
+        if (blockIdx.x >= Geometry::kNumCtas) return;
+        Workspace const* const workspace = &params.workspace;
+        const std::uint32_t shared_ctas = params.tail_shared_ctas;
+        if (!WarpRole::is_calc_warp(WarpRole::get_warp_idx())) return;
+        static_assert(Geometry::kSmemSf < SharedStorage::kPhaseSmemBytes,
+                      "the fixed tail scratch must fit the phase SMEM union");
+        wait_shared(workspace, smem, shared_ctas);
+        Group::run(params, workspace->shared_down_out.data, blockIdx.x, tid,
+                   scratch, smem->tail_parity);
         WarpRole::sync_calc_threads();
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             __threadfence();

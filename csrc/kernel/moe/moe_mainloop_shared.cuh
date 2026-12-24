@@ -161,15 +161,10 @@ struct SharedUpProjectionBase
                  /*row_start=*/0u, gemm_n);
         const auto* const act = reinterpret_cast<const DataType::ElementA*>(
             &smem->shared_expert.input.data[slot][0][0][0]);
-#pragma unroll 1
-        for (std::uint32_t i = warp_idx;
-             i < SharedUpGemm::kTileShapeN * kBlocksPerTile;
-             i += WarpRole::kCalcWarpCount) {
-            tile.quantize(i / kBlocksPerTile, i % kBlocksPerTile, act,
-                          &smem->shared_expert.quantized_input.data[0],
-                          smem->shared_expert.quantized_input.scale_ptr(),
-                          k_tile * SharedUpGemm::kTileShapeK);
-        }
+        tile.quantize_warp(warp_idx, WarpRole::kCalcWarpCount, act,
+                           &smem->shared_expert.quantized_input.data[0],
+                           smem->shared_expert.quantized_input.scale_ptr(),
+                           k_tile * SharedUpGemm::kTileShapeK);
         cutlass::arch::fence_view_async_shared();
         WarpRole::sync_calc_threads();
         if (warp_idx == 0u && lane_idx == 0u) {

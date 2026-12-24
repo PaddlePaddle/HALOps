@@ -324,14 +324,14 @@ def mega_ll_moe(
         (w, e) = renormalize(topk(sum_g sigmoid(x @ W_g.T)))    # router
         routed = sum_k w_k * (act(x @ W_latent.T @ W_up[e_k].T) @ W_down[e_k].T)
         shared = act(x @ W_sup.T) @ W_sdown.T
-        out    = fc2(RMSNorm(AllReduce(routed))) + AllReduce(shared)
+        out    = latent_up(RMSNorm(AllReduce(routed))) + AllReduce(shared)
 
     where ``x`` is ``input``, ``g`` runs over the router gates, ``e_k``/``w_k``
     are each token's top-k experts and weights, ``act`` is the gated activation
-    and ``fc2`` the tail projection.  ``routed`` is this rank's combined routed
-    latent and ``shared`` its partial shared-expert output (kept in
-    ``workspace``); both AllReduces run over the configured tensor-parallel
-    group.
+    and ``latent_up`` is the projection back to the hidden size.  ``routed``
+    is this rank's combined routed latent and ``shared`` its partial shared-expert
+    output (kept in ``workspace``); both AllReduces run over the configured
+    tensor-parallel group.
 
     Args:
         input (Tensor): Activations, shape [T, 4096], dtype bfloat16, with

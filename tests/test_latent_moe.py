@@ -224,7 +224,7 @@ class MoEParams:
         # The latent and shared groups are MXFP8 under both MX recipes.
         self.mxfp8_groups = quant_mode != "w8a8-blockwise"
         self.mxfp8_group = "w8a8-mxfp8"
-        # The latent down and the tail fc2 read the caller's SfAtom tables.
+        # Both latent projections read the caller's SfAtom tables.
         self.latent_use_swizzle = latent_use_swizzle
         self.init_weights(seed=seed, common_seed=common_seed, device=device)
         self.init_tail_weights(device=device)
@@ -376,31 +376,34 @@ class MoEParams:
         return self
 
     def init_tail_weights(self, *, seed: int = 1, device=None):
-        """The fused tail's operands: fc2 and the RMSNorm weight.
+        """The fused tail's operands: latent_up and the RMSNorm weight.
 
-        fc2 follows the latent recipe: e4m3 with power-of-two 128x128 scales for
-        "w8a8-blockwise", e4m3 with a UE8M0 scale per row per 32 columns for the MX
-        recipes. ``fc2_dequant`` is the fp32 weight the kernel should reproduce.
+        The latent up projection uses e4m3 with power-of-two 128x128 scales for
+        "w8a8-blockwise" and a UE8M0 scale per row per 32 columns for MX.
+        ``latent_up_dequant`` is the fp32 weight the kernel should reproduce.
         """
         dev = torch.device(device or "cuda")
         g = torch.Generator(device=dev).manual_seed(seed)
         h, z = self.hidden_size, self.latent_size
         w = torch.randn(h, z, device=dev, generator=g) * 0.05
         if self.quant_mode == "w8a8-blockwise":
-            self.fc2_weight, self.fc2_scale = _pow2_block_quant(w)
-            self.fc2_dequant = (
-                self.fc2_weight.float()
-                * self.fc2_scale.repeat_interleave(128, 0).repeat_interleave(128, 1)
+            self.latent_up_weight, self.latent_up_weight_scale = _pow2_block_quant(w)
+            self.latent_up_dequant = (
+                self.latent_up_weight.float()
+                * self.latent_up_weight_scale.repeat_interleave(
+                    128, 0
+                ).repeat_interleave(128, 1)
             )
         else:
             w = w * torch.exp2(torch.randint(-1, 2, (h, 1), device=dev, generator=g))
             w = w * torch.exp2(
                 torch.randint(-1, 2, (1, z // 32), device=dev, generator=g)
             ).repeat_interleave(32, 1)
-            fc2_w8, plain = _mxfp8_quant(w)
-            self.fc2_weight = fc2_w8
-            self.fc2_scale = _plain_to_sf(plain) if self.latent_use_swizzle else plain
-            self.fc2_dequant = fc2_w8.float() * torch.exp2(
+            self.latent_up_weight, plain = _mxfp8_quant(w)
+            self.latent_up_weight_scale = (
+                _plain_to_sf(plain) if self.latent_use_swizzle else plain
+            )
+            self.latent_up_dequant = self.latent_up_weight.float() * torch.exp2(
                 plain.float() - 127
             ).repeat_interleave(32, 1)
         self.norm_weight = (
@@ -596,13 +599,15 @@ class MoERef:
 
     def tail(self, routed_outs, shared_outs):
         """The fused tail over the TP ranks' outputs, in fp32:
-        fc2(RMSNorm(sum of routed)) + sum of shared."""
+        latent_up(RMSNorm(sum of routed)) + sum of shared."""
         p = self.moe_params
         routed = torch.stack([t.float() for t in routed_outs]).sum(0).bfloat16().float()
         rms = torch.rsqrt(routed.pow(2).mean(-1, keepdim=True) + p.eps)
         normed = (routed * rms * p.norm_weight.float()).bfloat16().float()
-        fc2 = p.fc2_dequant
-        return normed @ fc2.t() + torch.stack([t.float() for t in shared_outs]).sum(0)
+        latent_up = p.latent_up_dequant
+        return normed @ latent_up.t() + torch.stack(
+            [t.float() for t in shared_outs]
+        ).sum(0)
 
     def __call__(self, input, top_k):
         shared_out = self._shared_expert(input)
@@ -662,8 +667,8 @@ class MoEFused:
             p.shared_down_weight_scale,
             p.latent_down_weight,
             p.latent_down_weight_scale,
-            p.fc2_weight,
-            p.fc2_scale,
+            p.latent_up_weight,
+            p.latent_up_weight_scale,
             p.norm_weight,
             None if p.none_bias else p.correction_bias,
             None if p.none_scale else p.per_expert_scale,

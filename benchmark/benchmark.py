@@ -20,6 +20,7 @@ import sys
 import os
 import datetime
 import logging
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -100,23 +101,6 @@ def discover_configs(configs_root: str | Path) -> list[Path]:
     return configs
 
 
-def _run_scenarios(op, cfg):
-    """Run every batch size of a config; return False if any raised."""
-    try:
-        SCENARIOS = OP_REGISTRY[op]
-        scenario = cfg.get("scenario")
-        for batch_size in cfg.get("batch_sizes", [cfg.get("batch_size", 1)]):
-            SCENARIOS[scenario]({**cfg, "batch_size": batch_size})
-            print()
-    except Exception as e:
-        print(f"\n[FATAL] {e}", flush=True)
-        import traceback
-
-        traceback.print_exc()
-        return False
-    return True
-
-
 def main(args):
     """Entry point: parse config files, set up environment, and run benchmarks."""
     configs_dir = Path(args.configs_dir).expanduser().resolve()
@@ -152,9 +136,21 @@ def main(args):
             )
             sys.exit(1)
 
+        tp_size = cfg.get("tp_size", 1)
+        if args.cuda_graph:
+            cfg["use_cuda_graph"] = True
+        if tp_size > 1 and args.config is None:
+            import torch
+
+            if torch.cuda.device_count() < tp_size:
+                print(f"[SKIP] {config_path} requires {tp_size} visible GPUs")
+                continue
+
         # Benchmark tuning parameters come exclusively from the CLI (single
         # source of truth); overwrite any stale values that may exist in YAML.
-        cfg["timing_method"] = args.timing_method
+        cfg["timing_method"] = args.timing_method or (
+            "event" if tp_size > 1 else "profiler"
+        )
         cfg["dry_run_iters"] = args.dry_run_iters
         cfg["repeat_iters"] = args.repeat_iters
         cfg["use_subprocess"] = not args.no_subprocess
@@ -203,14 +199,26 @@ def main(args):
             print(f"Config     : {config_path}")
             print(f"GPU        : {get_gpu_name()}")
             print(f"Driver     : {get_driver_version()}")
+            print(
+                f"Timing     : {cfg['timing_method']}, {cfg['dry_run_iters']} warmups, "
+                f"{cfg['repeat_iters']} samples, cold_l2_cache={cfg.get('cold_l2_cache', True)}"
+            )
             print(f"cuda_graph : {cfg.get('use_cuda_graph', False)}")
+            if cfg.get("use_cuda_graph") and cfg["timing_method"] == "event":
+                print(f"Calls/graph: {cfg.get('calls_per_graph', 1)}")
+            if tp_size > 1:
+                print(f"TP{tp_size:<9}: GPUs {args.gpu}, max across ranks per sample")
             print_backend_versions(cfg.get("backends", []))
             if op == "moe":
                 sys.stdout.flush()
                 print_moe_kernel_info(cfg.get("quant_mode", ""))
             print("=" * 60)
 
-            if not _run_scenarios(op, cfg):
+            try:
+                SCENARIOS[scenario](cfg)
+            except Exception as e:
+                print(f"\n[FATAL] {e}", flush=True)
+                traceback.print_exc()
                 failed_configs.append(config_name)
 
         from core.report import generate_reports_from_csv
@@ -262,10 +270,13 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--timing-method",
-        choices=["cupti", "profiler"],
-        default="profiler",
-        help="GPU timing backend: 'cupti' (CUPTI hardware clock, supports CUDA "
-        "graph) or 'profiler' (torch.cuda.Event + torch.profiler). Default: profiler.",
+        choices=["cupti", "profiler", "event"],
+        help="GPU timing backend. Default: event for tp_size > 1, profiler otherwise.",
+    )
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Enable CUDA Graph replay. Defaults to the YAML setting.",
     )
     parser.add_argument(
         "--dry-run-iters",
