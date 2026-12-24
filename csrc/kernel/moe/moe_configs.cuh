@@ -127,10 +127,7 @@ struct QuantSpec<QuantMethod::kMXFP4, BlockSize> {
 
 template <QuantMethod LatentQuant = QuantMethod::kBlockwiseFP8,
           QuantMethod SharedQuant = QuantMethod::kBlockwiseFP8,
-          QuantMethod ExpertsQuant = QuantMethod::kBlockwiseFP8,
-          QuantMethod TailQuant = (LatentQuant == QuantMethod::kBlockwiseFP8
-                                       ? QuantMethod::kBlockwiseFP8
-                                       : QuantMethod::kMXFP8)>
+          QuantMethod ExpertsQuant = QuantMethod::kBlockwiseFP8>
 struct QuantConfig {
     static constexpr QuantMethod kLatentQuant = LatentQuant;
     static constexpr QuantMethod kSharedQuant = SharedQuant;
@@ -138,7 +135,7 @@ struct QuantConfig {
     static constexpr QuantMethod kExpertsActQuant =
         ExpertsQuant == QuantMethod::kMXFP4 ? QuantMethod::kMXFP8
                                             : ExpertsQuant;
-    static constexpr QuantMethod kTailQuant = TailQuant;
+    static constexpr QuantMethod kTailQuant = LatentQuant;
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
