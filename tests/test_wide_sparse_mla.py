@@ -22,6 +22,7 @@ import torch
 from halops import (
     gather_unpack_lowrank_128,
     decode_wide_sparse_mla,
+    decode_wide_sparse_mla_fp4,
     prefill_wide_sparse_mla,
 )
 
@@ -772,3 +773,457 @@ def test_prefill_wide_sparse_mla_bn64_small_k_empty_blocks(k_width, max_ctas):
     assert torch.equal(out[0], torch.zeros_like(out[0]))
     assert torch.equal(out[3], torch.zeros_like(out[3]))
     torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+
+_FP4_E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    + [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def _hadamard64_matrix(device) -> torch.Tensor:
+    h2 = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float32, device=device)
+    h = h2
+    for _ in range(5):
+        h = torch.kron(h, h2)
+    return h * 0.125
+
+
+def _quantize_e2m1_nibbles(x: torch.Tensor) -> torch.Tensor:
+    ax = x.abs().clamp(max=6.0)
+    thresholds = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+    idx = sum((ax > t).to(torch.int32) for t in thresholds)
+    nib = idx | (((x < 0.0) & (idx != 0)).to(torch.int32) << 3)
+    return (nib[..., 0::2] | (nib[..., 1::2] << 4)).to(torch.uint8)
+
+
+def _dequant_e2m1_nibbles(packed: torch.Tensor) -> torch.Tensor:
+    lut = _FP4_E2M1_LUT.to(packed.device)
+    out = torch.empty(
+        *packed.shape[:-1], packed.shape[-1] * 2, dtype=torch.float32, device=lut.device
+    )
+    out[..., 0::2] = lut[(packed & 0x0F).long()]
+    out[..., 1::2] = lut[((packed >> 4) & 0x0F).long()]
+    return out
+
+
+def _make_fp4_kv_cache(n_pool: int):
+    nope = torch.randn(n_pool, D_NOPE, dtype=torch.float32) * 0.5
+    rope = torch.randn(n_pool, D_ROPE, dtype=torch.float32) * 0.5
+
+    ts = (nope.abs().amax(dim=-1).clamp(min=1e-30) / 2688.0).contiguous()
+    grp = nope.view(n_pool, 32, 16)
+    s16_fp8 = (grp.abs().amax(dim=-1) / (6.0 * ts[:, None])).clamp(0.0, 448.0)
+    s16_fp8 = s16_fp8.to(torch.float8_e4m3fn)
+    eff = (s16_fp8.float() * ts[:, None]).clamp(min=1e-30)
+    codes = _quantize_e2m1_nibbles(grp / eff[:, :, None]).reshape(n_pool, 256)
+    codes = codes.contiguous()
+    k_c_ref = (_dequant_e2m1_nibbles(codes).view(n_pool, 32, 16) * eff[:, :, None])
+    k_c_ref = k_c_ref.reshape(n_pool, D_NOPE).to(torch.bfloat16)
+
+    h64 = _hadamard64_matrix(nope.device)
+    rgrp = (rope @ h64).to(torch.bfloat16).float().view(n_pool, 4, 16)
+    rs_fp8 = (rgrp.abs().amax(dim=-1) / 6.0).clamp(min=2.0**-9, max=448.0)
+    rs_fp8 = rs_fp8.to(torch.float8_e4m3fn)
+    rcodes = _quantize_e2m1_nibbles(rgrp / rs_fp8.float()[:, :, None])
+    rcodes = rcodes.reshape(n_pool, 32).contiguous()
+    rope_packed = torch.cat(
+        [rcodes.reshape(-1), rs_fp8.view(torch.uint8).reshape(-1)]
+    ).contiguous()
+    k_rope_h = _dequant_e2m1_nibbles(rcodes).view(n_pool, 4, 16)
+    k_rope_ref = ((k_rope_h * rs_fp8.float()[:, :, None]).reshape(n_pool, D_ROPE) @ h64)
+    k_rope_ref = k_rope_ref.to(torch.bfloat16)
+    s16 = s16_fp8.view(torch.uint8).contiguous()
+    return (codes, s16, ts, rope_packed), k_c_ref, k_rope_ref
+
+
+def _make_fp4_z_cache(n_pool: int, z_mode: str):
+    if z_mode == "fp8_144":
+        return _make_fp8_lowrank_cache(n_pool, row_bytes=144)
+    if z_mode == "fp8_132":
+        return _make_fp8_lowrank_cache(n_pool, row_bytes=132)
+    z = torch.randn(n_pool, D_LOWRANK, dtype=torch.bfloat16) * 0.5
+    return z, z
+
+
+@pytest.mark.parametrize("fp8_mma", [False, True])
+@pytest.mark.parametrize("z_mode", ["bf16", "fp8_144", "fp8_132"])
+@pytest.mark.parametrize(
+    "t_len,k_width,n_pool,use_sink,var_len",
+    [
+        (1, 32, 256, False, False),
+        (4, 2176, 4096, True, True),
+        (144, 1920, 4096, True, True),
+        (320, 64, 1024, False, True),
+    ],
+)
+def test_decode_wide_sparse_mla_fp4_accuracy(
+    fp8_mma, z_mode, t_len, k_width, n_pool, use_sink, var_len
+):
+    torch.manual_seed(42)
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    fp4_kv, k_c_ref, k_rope_ref = _make_fp4_kv_cache(n_pool)
+    z_in, z_ref = _make_fp4_z_cache(n_pool, z_mode)
+    indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+    topk_len = (
+        torch.randint(1, k_width + 1, (t_len,), dtype=torch.int32) if var_len else None
+    )
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.5 if use_sink else None
+
+    out = decode_wide_sparse_mla_fp4(
+        q,
+        *fp4_kv,
+        z_in,
+        indices,
+        SCALE,
+        topk_lengths=topk_len,
+        attn_sink=sink,
+        fp8_mma=fp8_mma,
+    )
+    ref = _reference_wide_sparse_mla(
+        q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
+    )
+    if fp8_mma:
+        torch.testing.assert_close(out, ref, atol=9e-2, rtol=9e-2)
+        if topk_len is None:
+            torch.testing.assert_close(out, ref, atol=4.5e-2, rtol=4.5e-2)
+        elif (topk_len >= 8).any():
+            mask = topk_len >= 8
+            torch.testing.assert_close(out[mask], ref[mask], atol=4.5e-2, rtol=4.5e-2)
+    else:
+        torch.testing.assert_close(out, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+    if ref.float().norm() > 0:
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().flatten(), ref.float().flatten(), dim=0
+        ).item()
+        assert cos > (0.9992 if fp8_mma else 0.9998), f"low cosine similarity: {cos}"
+
+
+@pytest.mark.parametrize("fp8_mma", [False, True])
+@pytest.mark.parametrize("z_mode", ["bf16", "fp8_144", "fp8_132"])
+def test_decode_wide_sparse_mla_fp4_options_edges_and_cuda_graph(fp8_mma, z_mode):
+    torch.manual_seed(23)
+    n_pool = 512
+    fp4_kv, k_c_ref, k_rope_ref = _make_fp4_kv_cache(n_pool)
+    z_in, z_ref = _make_fp4_z_cache(n_pool, z_mode)
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.5
+    tol = 4.5e-2 if fp8_mma else WIDE_FP8_ATOL
+
+    # Split q_rope, preallocated out, evict_first, l2_swizzle, use_pdl=False
+    q_opt = torch.randn(8, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    idx_opt = torch.randint(0, n_pool, (8, 128), dtype=torch.int32)
+    out_buf = torch.empty(8, HEADS, D_V, dtype=torch.bfloat16)
+    out_opt = decode_wide_sparse_mla_fp4(
+        q_opt[:, :, :D_V].contiguous(),
+        *fp4_kv,
+        z_in,
+        idx_opt,
+        SCALE,
+        q_rope=q_opt[:, :, D_V:].contiguous(),
+        out=out_buf,
+        use_pdl=False,
+        evict_first=True,
+        l2_swizzle=False,
+        max_ctas=8,
+        fp8_mma=fp8_mma,
+    )
+    assert out_opt.data_ptr() == out_buf.data_ptr()
+    ref_opt = _reference_wide_sparse_mla(
+        q_opt, k_c_ref, z_ref, k_rope_ref, idx_opt, SCALE
+    )
+    torch.testing.assert_close(out_opt, ref_opt, atol=tol, rtol=tol)
+
+    # T = 0, K = 0, and mixed -1 / OOB / topk_len == 0 / partial valid + sink
+    assert decode_wide_sparse_mla_fp4(
+        torch.empty(0, HEADS, D_QK, dtype=torch.bfloat16),
+        *fp4_kv,
+        z_in,
+        torch.empty(0, 64, dtype=torch.int32),
+        SCALE,
+        fp8_mma=fp8_mma,
+    ).shape == (0, HEADS, D_V)
+    out_empty = decode_wide_sparse_mla_fp4(
+        torch.randn(2, HEADS, D_QK, dtype=torch.bfloat16),
+        *fp4_kv,
+        z_in,
+        torch.empty(2, 0, dtype=torch.int32),
+        SCALE,
+        fp8_mma=fp8_mma,
+    )
+    assert torch.equal(out_empty, torch.zeros_like(out_empty))
+
+    q4 = torch.randn(4, HEADS, D_QK, dtype=torch.bfloat16) * 0.3
+    idx4 = torch.randint(0, n_pool, (4, 128), dtype=torch.int32)
+    idx4[0, :], idx4[1, :64], idx4[1, 64:], idx4[3, 17:] = -1, n_pool + 10, -5, -1
+    tl4 = torch.tensor([128, 128, 0, 20], dtype=torch.int32)
+    out4 = decode_wide_sparse_mla_fp4(
+        q4,
+        *fp4_kv,
+        z_in,
+        idx4,
+        SCALE,
+        topk_lengths=tl4,
+        attn_sink=sink,
+        fp8_mma=fp8_mma,
+    )
+    ref4 = _reference_wide_sparse_mla(
+        q4, k_c_ref, z_ref, k_rope_ref, idx4, SCALE, tl4, sink
+    )
+    assert torch.equal(out4[:3], torch.zeros_like(out4[:3]))
+    torch.testing.assert_close(out4, ref4, atol=tol, rtol=tol)
+
+    # Non-exact split-KV + multi-stream CUDA Graph capture & replay
+    q_g = torch.randn(3, HEADS, D_QK, dtype=torch.bfloat16) * 0.25
+    idx_g = torch.randint(0, n_pool, (3, 2176), dtype=torch.int32)
+    tl_g = torch.tensor([2176, 513, 0], dtype=torch.int32)
+    eager = decode_wide_sparse_mla_fp4(
+        q_g,
+        *fp4_kv,
+        z_in,
+        idx_g,
+        SCALE,
+        topk_lengths=tl_g,
+        attn_sink=sink,
+        max_ctas=17,
+        fp8_mma=fp8_mma,
+    )
+    ref_g = _reference_wide_sparse_mla(
+        q_g, k_c_ref, z_ref, k_rope_ref, idx_g, SCALE, tl_g, sink
+    )
+    assert torch.equal(eager[2], torch.zeros_like(eager[2]))
+    torch.testing.assert_close(eager, ref_g, atol=tol, rtol=tol)
+
+    out_g = torch.empty_like(eager)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            decode_wide_sparse_mla_fp4(
+                q_g,
+                *fp4_kv,
+                z_in,
+                idx_g,
+                SCALE,
+                topk_lengths=tl_g,
+                attn_sink=sink,
+                out=out_g,
+                max_ctas=17,
+                fp8_mma=fp8_mma,
+            )
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        decode_wide_sparse_mla_fp4(
+            q_g,
+            *fp4_kv,
+            z_in,
+            idx_g,
+            SCALE,
+            topk_lengths=tl_g,
+            attn_sink=sink,
+            out=out_g,
+            max_ctas=17,
+            fp8_mma=fp8_mma,
+        )
+    out_g.zero_()
+    for _ in range(3):
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, eager)
+
+
+@pytest.mark.parametrize(
+    "bad_arg,bad_val,match",
+    [
+        (0, lambda n: torch.zeros(n, 128, dtype=torch.uint8), "kv_codes must be"),
+        (1, lambda n: torch.zeros(n // 2, 32, dtype=torch.uint8), "kv_s16 must be"),
+        (2, lambda n: torch.ones(n, dtype=torch.bfloat16), "kv_ts must be"),
+        (3, lambda n: torch.zeros(n * 32, dtype=torch.uint8), "kv_rope must be"),
+        (4, lambda n: torch.zeros(n // 2, D_LOWRANK, dtype=torch.bfloat16), "match"),
+        (4, lambda n: torch.zeros(n, 128, dtype=torch.uint8), ">= 132 bytes"),
+        (4, lambda n: torch.zeros(n, 133, dtype=torch.uint8), "4-byte aligned"),
+    ],
+)
+def test_decode_wide_sparse_mla_fp4_invalid_inputs(bad_arg, bad_val, match):
+    n = 64
+    q = torch.randn(2, HEADS, D_QK, dtype=torch.bfloat16)
+    args = [
+        torch.zeros(n, 256, dtype=torch.uint8),
+        torch.zeros(n, 32, dtype=torch.uint8),
+        torch.ones(n, dtype=torch.float32),
+        torch.zeros(n * 36, dtype=torch.uint8),
+        torch.zeros(n, D_LOWRANK, dtype=torch.bfloat16),
+    ]
+    args[bad_arg] = bad_val(n)
+    idx = torch.zeros(2, 32, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match=match):
+        decode_wide_sparse_mla_fp4(q, *args, idx, SCALE)
+
+
+def _alloc_vmm_guarded_u8(num_bytes: int):
+    import ctypes
+
+    libcuda = ctypes.CDLL("libcuda.so.1")
+
+    class _CUmemLocation(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+    class _CUmemAllocationProp(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("requestedHandleTypes", ctypes.c_int),
+            ("location", _CUmemLocation),
+            ("win32HandleMetaData", ctypes.c_void_p),
+            ("allocFlags_compressionType", ctypes.c_ubyte),
+            ("allocFlags_gpuDirectRDMACapable", ctypes.c_ubyte),
+            ("allocFlags_usage", ctypes.c_ushort),
+            ("allocFlags_reserved", ctypes.c_ubyte * 4),
+        ]
+
+    class _CUmemAccessDesc(ctypes.Structure):
+        _fields_ = [("location", _CUmemLocation), ("flags", ctypes.c_int)]
+
+    _ = torch.empty(1, device="cuda")
+    dev = torch.cuda.current_device()
+    prop = _CUmemAllocationProp()
+    prop.type = 1  # CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location = _CUmemLocation(1, dev)  # CU_MEM_LOCATION_TYPE_DEVICE
+
+    gran = ctypes.c_size_t(0)
+    if (
+        libcuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0)
+        != 0
+    ):
+        pytest.skip("CUDA VMM API unavailable")
+    g = gran.value
+    mapped = ((num_bytes + g - 1) // g) * g
+    total_va = mapped + g
+
+    va_base = ctypes.c_uint64(0)
+    assert (
+        libcuda.cuMemAddressReserve(
+            ctypes.byref(va_base),
+            ctypes.c_size_t(total_va),
+            ctypes.c_size_t(g),
+            ctypes.c_uint64(0),
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    handle = ctypes.c_uint64(0)
+    assert (
+        libcuda.cuMemCreate(
+            ctypes.byref(handle),
+            ctypes.c_size_t(mapped),
+            ctypes.byref(prop),
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    assert (
+        libcuda.cuMemMap(
+            ctypes.c_uint64(va_base.value),
+            ctypes.c_size_t(mapped),
+            ctypes.c_size_t(0),
+            handle,
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    access = _CUmemAccessDesc(_CUmemLocation(1, dev), 3)  # PROT_READWRITE
+    assert (
+        libcuda.cuMemSetAccess(
+            ctypes.c_uint64(va_base.value),
+            ctypes.c_size_t(mapped),
+            ctypes.byref(access),
+            ctypes.c_size_t(1),
+        )
+        == 0
+    )
+
+    start_ptr = va_base.value + mapped - num_bytes
+    assert start_ptr % 16 == 0 and start_ptr + num_bytes == va_base.value + mapped
+
+    class _View:
+        __cuda_array_interface__ = {
+            "shape": (num_bytes,),
+            "typestr": "|u1",
+            "data": (start_ptr, False),
+            "version": 3,
+        }
+
+    tensor = torch.as_tensor(_View(), device="cuda")
+
+    def _cleanup():
+        torch.cuda.synchronize()
+        libcuda.cuMemUnmap(ctypes.c_uint64(va_base.value), ctypes.c_size_t(mapped))
+        libcuda.cuMemRelease(handle)
+        libcuda.cuMemAddressFree(
+            ctypes.c_uint64(va_base.value), ctypes.c_size_t(total_va)
+        )
+
+    return tensor, _cleanup
+
+
+
+@pytest.mark.parametrize("fp8_mma", [False, True])
+def test_decode_wide_sparse_mla_fp4_vmm_guard_pool_top(fp8_mma):
+    """Verify FP4 TMA gather4 + 144B lowrank hits slot N_kv - 1 against VMM guards."""
+    torch.manual_seed(37)
+    n_pool, t_len, k_width = 4096, 8, 2176
+    (codes_src, s16_src, ts_src, rope_src), k_c_ref, k_rope_ref = _make_fp4_kv_cache(
+        n_pool
+    )
+    z_src, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
+
+    codes_raw, clean_codes = _alloc_vmm_guarded_u8(n_pool * 256)
+    s16_raw, clean_s16 = _alloc_vmm_guarded_u8(n_pool * 32)
+    ts_raw, clean_ts = _alloc_vmm_guarded_u8(n_pool * 4)
+    rope_raw, clean_rope = _alloc_vmm_guarded_u8(n_pool * 36)
+    z_raw, clean_z = _alloc_vmm_guarded_u8(n_pool * 144)
+    try:
+        kv_codes = codes_raw.view(n_pool, 256)
+        kv_s16 = s16_raw.view(n_pool, 32)
+        kv_ts = ts_raw.view(torch.float32)
+        kv_rope = rope_raw
+        z_144 = z_raw.view(n_pool, 144)
+
+        kv_codes.copy_(codes_src)
+        kv_s16.copy_(s16_src)
+        kv_ts.copy_(ts_src)
+        kv_rope.copy_(rope_src)
+        z_144.copy_(z_src)
+
+        q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+        indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+        indices[:, 0:4] = n_pool - 1
+        indices[:, -4:] = n_pool - 1
+        topk_len = torch.full((t_len,), k_width, dtype=torch.int32)
+        sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+
+        out = decode_wide_sparse_mla_fp4(
+            q,
+            kv_codes,
+            kv_s16,
+            kv_ts,
+            kv_rope,
+            z_144,
+            indices,
+            SCALE,
+            topk_lengths=topk_len,
+            attn_sink=sink,
+            fp8_mma=fp8_mma,
+        )
+        torch.cuda.synchronize()
+        ref = _reference_wide_sparse_mla(
+            q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
+        )
+        tol = 4.5e-2 if fp8_mma else WIDE_FP8_ATOL
+        torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+    finally:
+        clean_z()
+        clean_rope()
+        clean_ts()
+        clean_s16()
+        clean_codes()
