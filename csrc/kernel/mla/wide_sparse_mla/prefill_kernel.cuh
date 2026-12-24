@@ -384,27 +384,6 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
     }
 }
 
-CUTE_DEVICE void unpack_fp8x4_to_bf16x2x2_mul_u32(uint32_t packed,
-                                                  nv_bfloat162 scale2,
-                                                  uint32_t& out0,
-                                                  uint32_t& out1) {
-    uint32_t b0, b1;
-    asm("{\n\t"
-        ".reg .b16 h0, h1;\n\t"
-        "mov.b32 {h0, h1}, %2;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %0, h0;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %1, h1;\n\t"
-        "}\n"
-        : "=r"(b0), "=r"(b1)
-        : "r"(packed));
-    const nv_bfloat162 p0 =
-        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
-    const nv_bfloat162 p1 =
-        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
-    out0 = *reinterpret_cast<const uint32_t*>(&p0);
-    out1 = *reinterpret_cast<const uint32_t*>(&p1);
-}
-
 template <bool kFp8Src, bool kVec16 = false>
 __global__ void __launch_bounds__(256)
     gather_unpack_lowrank_kernel(const uint8_t* __restrict__ src_buf,
@@ -432,10 +411,10 @@ __global__ void __launch_bounds__(256)
         const nv_bfloat16 sc_bf = __float2bfloat16_rn(sc);
         const nv_bfloat162 sc2 = __bfloat162bfloat162(sc_bf);
         uint4 out_lo, out_hi;
-        unpack_fp8x4_to_bf16x2x2_mul_u32(raw16.x, sc2, out_lo.x, out_lo.y);
-        unpack_fp8x4_to_bf16x2x2_mul_u32(raw16.y, sc2, out_lo.z, out_lo.w);
-        unpack_fp8x4_to_bf16x2x2_mul_u32(raw16.z, sc2, out_hi.x, out_hi.y);
-        unpack_fp8x4_to_bf16x2x2_mul_u32(raw16.w, sc2, out_hi.z, out_hi.w);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.x, sc2, out_lo.x, out_lo.y);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.y, sc2, out_lo.z, out_lo.w);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.z, sc2, out_hi.x, out_hi.y);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.w, sc2, out_hi.z, out_hi.w);
         dst128[sub * 2 + 0] = out_lo;
         dst128[sub * 2 + 1] = out_hi;
     } else if constexpr (kVec16 && !kFp8Src) {

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cutlass/arch/barrier.h>
 
 #include <cstdint>
@@ -25,6 +26,25 @@
 #include "kernel/mla/wide_sparse_mla/traits.cuh"
 
 namespace halops::mla::wide_sparse {
+
+CUTE_DEVICE void fp8x4_to_bf16x2x2_mul_u32(uint32_t packed, nv_bfloat162 scale2,
+                                           uint32_t& out0, uint32_t& out1) {
+    uint32_t b0, b1;
+    asm("{\n\t"
+        ".reg .b16 h0, h1;\n\t"
+        "mov.b32 {h0, h1}, %2;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %0, h0;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %1, h1;\n\t"
+        "}\n"
+        : "=r"(b0), "=r"(b1)
+        : "r"(packed));
+    const nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
+    const nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
+    out0 = *reinterpret_cast<const uint32_t*>(&p0);
+    out1 = *reinterpret_cast<const uint32_t*>(&p1);
+}
 
 // Zeroes the permanent upper 32 rows of each k_rope_pad stage once per CTA.
 template <int kNumBufs>

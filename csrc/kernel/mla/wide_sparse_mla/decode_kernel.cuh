@@ -47,25 +47,6 @@ CUTE_DEVICE float smem_ld_f32(uint32_t smem_addr) {
     return v;
 }
 
-CUTE_DEVICE void fp8x4_to_bf16x2x2_mul_u32(uint32_t packed, nv_bfloat162 scale2,
-                                           uint32_t& out0, uint32_t& out1) {
-    uint32_t b0, b1;
-    asm("{\n\t"
-        ".reg .b16 h0, h1;\n\t"
-        "mov.b32 {h0, h1}, %2;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %0, h0;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %1, h1;\n\t"
-        "}\n"
-        : "=r"(b0), "=r"(b1)
-        : "r"(packed));
-    const nv_bfloat162 p0 =
-        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
-    const nv_bfloat162 p1 =
-        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
-    out0 = *reinterpret_cast<const uint32_t*>(&p0);
-    out1 = *reinterpret_cast<const uint32_t*>(&p1);
-}
-
 CUTE_DEVICE void smem_st_v4_u32(uint32_t smem_addr, uint32_t w0, uint32_t w1,
                                 uint32_t w2, uint32_t w3) {
     asm volatile("st.weak.shared::cta.v4.b32 [%0], {%1, %2, %3, %4};\n"

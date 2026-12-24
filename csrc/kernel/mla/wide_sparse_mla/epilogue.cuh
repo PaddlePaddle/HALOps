@@ -359,6 +359,11 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             cute::tma_store_arrive();
         });
 
+    if (tok_iter > 0) {
+        tma_store_wait_read_0();
+    }
+    NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
+                              NamedBarIds::kWg0Sync);
     if (l_warp == 0) {
         cute::TMEM::Allocator1Sm().free(smem.tmem_start_addr, TmemCols::kTotal);
     }

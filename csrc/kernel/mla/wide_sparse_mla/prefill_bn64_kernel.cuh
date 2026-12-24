@@ -317,12 +317,10 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                     if (cnt_st > 0) {
                         smem.bar_kv_empty_pe[st].wait(prev_ph);
                     }
-                    if (lane_idx == 0) {
+                    if (cute::elect_one_sync()) {
                         smem.valid_mask[g_k & 3][w] =
                             static_cast<uint16_t>(mask16);
                         smem.bar_kv_full_pe[st].arrive_and_expect_tx(2048);
-                    }
-                    if (cute::elect_one_sync()) {
                         bf16* pe_dst = smem.sK_pe[st] + row_base * kDimRope;
                         tma_gather4_no_hint(&params.tmap_k_rope,
                                             smem.bar_kv_full_pe[st],
@@ -345,10 +343,8 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                     if (cnt_st > 0) {
                         smem.bar_kv_empty_2[st].wait(prev_ph);
                     }
-                    if (lane_idx == 0) {
-                        smem.bar_kv_full_2[st].arrive_and_expect_tx(4096);
-                    }
                     if (cute::elect_one_sync()) {
+                        smem.bar_kv_full_2[st].arrive_and_expect_tx(4096);
                         bf16* z_dst = smem.sK_main[st] + 8 * kBlockTopk * 64 +
                                       row_base * 64;
                         const int4 rows[4] = {r0, r1, r2, r3};
@@ -372,10 +368,8 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                     if (cnt_st > 0) {
                         smem.bar_kv_empty_0[st].wait(prev_ph);
                     }
-                    if (lane_idx == 0) {
-                        smem.bar_kv_full_0[st].arrive_and_expect_tx(8192);
-                    }
                     if (cute::elect_one_sync()) {
+                        smem.bar_kv_full_0[st].arrive_and_expect_tx(8192);
                         bf16* c0_dst = smem.sK_main[st] + row_base * 64;
                         const int4 rows[4] = {r0, r1, r2, r3};
                         CUTE_UNROLL
@@ -395,10 +389,8 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                     if (cnt_st > 0) {
                         smem.bar_kv_empty_1[st].wait(prev_ph);
                     }
-                    if (lane_idx == 0) {
-                        smem.bar_kv_full_1[st].arrive_and_expect_tx(8192);
-                    }
                     if (cute::elect_one_sync()) {
+                        smem.bar_kv_full_1[st].arrive_and_expect_tx(8192);
                         bf16* c1_dst = smem.sK_main[st] + 4 * kBlockTopk * 64 +
                                        row_base * 64;
                         const int4 rows[4] = {r0, r1, r2, r3};
@@ -786,7 +778,9 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                 }
             });
 
-        if (local_tid == 0) {
+        NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
+                                  PrefillBn64Config::kSoftmaxBarId);
+        if (local_tid < KernelBase::WarpSize) {
             cute::TMEM::Allocator1Sm().free(smem.tmem_start_addr,
                                             TmemCols::kTotal);
         }
@@ -1064,10 +1058,14 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                     CUTE_NO_UNROLL
                     while (k_pf < num_b) {
                         const int target_gk = g_k_base + k_pf;
-                        int cur_gk = smem.prog_k;
+                        auto read_prog_k_uniform = [&]() -> int {
+                            int v = (lane_idx == 0) ? smem.prog_k : 0;
+                            return __shfl_sync(0xffffffffu, v, 0);
+                        };
+                        int cur_gk = read_prog_k_uniform();
                         while (target_gk > cur_gk + 1 && cur_gk < 0x3fffffff) {
                             __nanosleep(256);
-                            cur_gk = smem.prog_k;
+                            cur_gk = read_prog_k_uniform();
                         }
                         if (target_gk <= cur_gk) {
                             k_pf = (cur_gk - g_k_base) + 1;
