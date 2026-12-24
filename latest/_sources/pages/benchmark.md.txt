@@ -15,9 +15,13 @@ python benchmark.py --config=gemm/dense_w8a8.yaml --backend=halops --gpu=0
 
 # Full latent MoE: quantized HALOps accuracy and latency
 python benchmark.py --config=moe/mega_ll_moe_w8a8_blockwise.yaml --gpu=0
+
+# TP4 latent MoE, one local process per GPU
+python benchmark.py --config=moe/mega_ll_moe_w8a8_blockwise_tp4.yaml --gpu=0,1,2,3
 ```
 
 - `--config` takes a path relative to `configs/` (recommended), a file name unique across `configs/<op>/`, or an absolute path. Bundled configs live in `configs/attention/`, `configs/gemm/` and `configs/moe/`.
-- Common options: `--gpu` (default `0`, sets `CUDA_VISIBLE_DEVICES`), `--timing-method` (`profiler` or `cupti`, default `profiler`), `--dry-run-iters` (default `10`), `--repeat-iters` (default `50`), `--refcheck-reference`. See `python benchmark.py --help`.
+- `--timing-method` accepts `event`, `profiler` and `cupti`. TP4 MoE defaults to `event`, other configs to `profiler`. All use 50 samples by default.
+- `--cuda-graph` enables CUDA Graph replay. Omit it to keep the YAML setting.
 - Outputs share one timestamp `{ts}`: `results/{ts}_{config}.csv`, `reports/{ts}_{scenario}_{case_tag}.md`, `logs/{ts}_{op}_{config}.log`.
 - Speedup is `other_backend_median_us / halops_median_us`; above `1.00x` means HALOps is faster.
