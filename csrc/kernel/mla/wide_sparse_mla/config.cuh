@@ -45,8 +45,21 @@ struct WideMlaDims {
 
     static constexpr int kFp8LowrankBytes = kDimLowrank + sizeof(float);  // 132
 
-    static constexpr int kRawCSmemStride = kDimC + 64;        // 576 B
-    static constexpr int kRawZSmemStride = kDimLowrank + 64;  // 192 B
+    // C4A8 Full4 FP4 KV planes (328 B/token):
+    //   codes: [N, 256] uint8 (512 e2m1, channel 2j in low nibble)
+    //   s16:   [N, 32]  uint8 (32 e4m3 per-16-channel scales)
+    //   ts:    [N]      float32 (per-token scale; eff_scale = e4m3(s16) * ts)
+    //   rope:  [36 * N] uint8 ([N, 32] e2m1 codes + [N, 4] e4m3 scales in H64)
+    static constexpr int kFp4CodeBytes = kDimC / 2;            // 256
+    static constexpr int kFp4ScaleGroups = kDimC / 16;         // 32
+    static constexpr int kFp4RopeCodeBytes = kDimRope / 2;     // 32
+    static constexpr int kFp4RopeScaleBytes = kDimRope / 16;   // 4
+    static constexpr int kFp4RopeBytes =
+        kFp4RopeCodeBytes + kFp4RopeScaleBytes;                // 36
+
+    static constexpr int kRawCSmemStride = kDimC + 64;             // 576 B
+    static constexpr int kRawZSmemStride = kDimLowrank + 64;       // 192 B
+    static constexpr int kRawFp4CSmemStride = kFp4CodeBytes + 32;  // 288 B
 
     static constexpr int kBlockTopk = 32;
     static constexpr int kMaxSplits = 64;
@@ -67,11 +80,22 @@ struct WideMlaDims {
                           kBlockTopk * kDimLowrank *
                               static_cast<int>(sizeof(bf16)),
                   "kRawZSmemStride must be bank-conflict-free and fit in k_z");
+    static_assert(
+        kRawFp4CSmemStride % 16 == 0 && (4 * kRawFp4CSmemStride) % 128 == 0 &&
+            kBlockTopk * kRawFp4CSmemStride <=
+                (kBlockTopk * kDimC * static_cast<int>(sizeof(bf16))) / 2,
+        "FP4 raw codes must fit in the lower half of k_c");
 };
 
 enum class LowrankMode : int {
     kBf16 = 0,
     kFp8 = 1,
+};
+
+enum class Fp4LowrankMode : int {
+    kBf16 = 0,
+    kFp8Tma = 1,
+    kFp8Ldg = 2,
 };
 
 // Shared TMEM column map across decode and prefill (total 512 columns).
