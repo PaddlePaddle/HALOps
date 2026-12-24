@@ -17,6 +17,7 @@
 from __future__ import annotations
 from typing import Callable
 from dataclasses import dataclass, field
+from functools import partial
 import bisect
 import warnings
 import torch
@@ -26,23 +27,21 @@ from core.cupti import cupti
 _L2_FLUSH_SIZE_BYTES = 256 * 1024 * 1024
 
 
+def _l2_flush_buffer() -> torch.Tensor:
+    """Allocate a buffer larger than the target SM100 L2."""
+    return torch.empty(_L2_FLUSH_SIZE_BYTES, dtype=torch.uint8, device="cuda")
+
+
 def _flush_l2_cache() -> None:
-    """Evict the GPU L2 cache with a buffer larger than the target SM100 L2."""
-    device = torch.cuda.current_device()
-    buf = torch.empty(
-        _L2_FLUSH_SIZE_BYTES // 4,
-        dtype=torch.int32,
-        device=torch.device("cuda", device),
-    )
+    buf = _l2_flush_buffer()
     buf.zero_()
-    torch.cuda.synchronize(device)
-    del buf
+    torch.cuda.synchronize()
 
 
 @dataclass
 class TimingResult:
     """
-    device_us   : pure GPU kernel time (CUPTI hardware clock, ns -> us)
+    device_us   : per-call device time, in microseconds
     host_us     : total CPU launch span (RUNTIME activity span)
     dispatch_us : delay from first CPU launch to actual GPU kernel start
     """
@@ -56,6 +55,26 @@ def _run_warmup(fn: Callable, input_args: tuple, dry_run_iters: int) -> None:
     for _ in range(dry_run_iters):
         fn(*input_args)
     torch.cuda.synchronize()
+
+
+def _prepare_runner(
+    fn: Callable, input_args: tuple, use_cuda_graph: bool, calls_per_graph: int = 1
+) -> Callable:
+    """Capture only the workload. Keep the graph alive through its bound replay."""
+    if not use_cuda_graph:
+        return partial(fn, *input_args)
+    if type(calls_per_graph) is not int or calls_per_graph < 1:
+        raise ValueError("calls_per_graph must be a positive integer")
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run_warmup(fn, input_args, 5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        for _ in range(calls_per_graph):
+            fn(*input_args)
+    return graph.replay
 
 
 def _measure_with_event(
@@ -103,22 +122,8 @@ def bench_gpu_time_cupti(
                     (act.start, act.end, act.correlation_id, act.cbid, act.kind)
                 )
 
-    _run_warmup(fn, input_args, dry_run_iters)
-
-    # Optional CUDA graph capture.
-    runner = lambda: fn(*input_args)  # noqa: E731
-    if use_cuda_graph:
-        torch.cuda.synchronize()
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            for _ in range(3):
-                fn(*input_args)
-        torch.cuda.current_stream().wait_stream(s)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            fn(*input_args)
-        runner = g.replay
+    runner = _prepare_runner(fn, input_args, use_cuda_graph)
+    _run_warmup(runner, (), dry_run_iters)
 
     # Enable CUPTI.
     cupti.activity_enable(cupti.ActivityKind.CONCURRENT_KERNEL)
@@ -184,13 +189,47 @@ def bench_gpu_time_event(
     dry_run_iters: int = 10,
     repeat_iters: int = 50,
     cold_l2_cache: bool = True,
+    use_cuda_graph: bool = False,
+    calls_per_graph: int = 1,
+    before_warmup: Callable[[], None] | None = None,
 ) -> TimingResult:
     """Benchmark GPU time using torch.cuda.Event only (no profiler overhead)."""
-    _run_warmup(fn, input_args, dry_run_iters)
-    runner = lambda: fn(*input_args)  # noqa: E731
-    return TimingResult(
-        device_us=_measure_with_event(runner, repeat_iters, cold_l2_cache)
-    )
+    runner = _prepare_runner(fn, input_args, use_cuda_graph, calls_per_graph)
+    # Initialize events before aligning ranks. A cold sample needs its own start
+    # after the flush; adjacent warm samples can share their boundary event.
+    flush = _l2_flush_buffer() if cold_l2_cache else None
+    count = 2 * repeat_iters if cold_l2_cache else repeat_iters + 1
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(count)]
+    for event in events:
+        event.record()
+    if before_warmup is not None:
+        before_warmup()
+
+    # Queue the whole batch on the same stream. A host sync between samples
+    # makes early ranks wait inside the measured kernel for late CPU launches.
+    for _ in range(dry_run_iters):
+        runner()
+
+    if flush is not None:
+        starts, ends = events[::2], events[1::2]
+        for start, end in zip(starts, ends):
+            flush.zero_()
+            start.record()
+            runner()
+            end.record()
+    else:
+        starts, ends = events[:-1], events[1:]
+        events[0].record()
+        for end in ends:
+            runner()
+            end.record()
+    events[-1].synchronize()
+
+    calls = calls_per_graph if use_cuda_graph else 1
+    samples = [
+        start.elapsed_time(end) * 1e3 / calls for start, end in zip(starts, ends)
+    ]
+    return TimingResult(device_us=samples)
 
 
 def bench_gpu_time_profiler(
@@ -199,12 +238,13 @@ def bench_gpu_time_profiler(
     dry_run_iters: int = 10,
     repeat_iters: int = 50,
     cold_l2_cache: bool = True,
+    use_cuda_graph: bool = False,
 ) -> TimingResult:
     """Benchmark GPU kernel time using torch.profiler."""
     warnings.filterwarnings("ignore", message=".*Profiler clears events.*")
 
-    _run_warmup(fn, input_args, dry_run_iters)
-    runner = lambda: fn(*input_args)  # noqa: E731
+    runner = _prepare_runner(fn, input_args, use_cuda_graph)
+    _run_warmup(runner, (), dry_run_iters)
 
     # Pass 1: torch.cuda.Event for end-to-end (host-perceived) latency.
     host_us = _measure_with_event(runner, repeat_iters, cold_l2_cache)
@@ -236,6 +276,8 @@ def bench_gpu_time(
     cold_l2_cache: bool = True,
     use_cuda_graph: bool = False,
     method: str = "profiler",
+    calls_per_graph: int = 1,
+    before_warmup: Callable[[], None] | None = None,
 ) -> TimingResult:
     """Dispatch to a timing backend selected by ``method``.
 
@@ -244,16 +286,15 @@ def bench_gpu_time(
     "profiler" -> bench_gpu_time_profiler (torch.cuda.Event + torch.profiler)
     """
     if method == "event":
-        if use_cuda_graph:
-            print(
-                "[WARN] timing_method='event' does not support CUDA graph; ignoring use_cuda_graph."
-            )
         return bench_gpu_time_event(
             fn,
             input_args,
             dry_run_iters=dry_run_iters,
             repeat_iters=repeat_iters,
             cold_l2_cache=cold_l2_cache,
+            use_cuda_graph=use_cuda_graph,
+            calls_per_graph=calls_per_graph,
+            before_warmup=before_warmup,
         )
     if method == "cupti":
         return bench_gpu_time_cupti(
@@ -265,17 +306,13 @@ def bench_gpu_time(
             use_cuda_graph=use_cuda_graph,
         )
     if method == "profiler":
-        if use_cuda_graph:
-            print(
-                "[WARN] timing_method='profiler' does not support CUDA graph; "
-                "ignoring use_cuda_graph."
-            )
         return bench_gpu_time_profiler(
             fn,
             input_args,
             dry_run_iters=dry_run_iters,
             repeat_iters=repeat_iters,
             cold_l2_cache=cold_l2_cache,
+            use_cuda_graph=use_cuda_graph,
         )
     raise ValueError(
         f"unknown timing method {method!r}; expected 'event', 'cupti', or 'profiler'"

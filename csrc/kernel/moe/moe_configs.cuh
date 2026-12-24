@@ -48,7 +48,7 @@ struct MoELayouts {
     ScaleLayout routed_down_scale = ScaleLayout::kSfAtom;
     ScaleLayout shared_down_scale = ScaleLayout::kPlain;
     ScaleLayout latent_down_scale = ScaleLayout::kPlain;
-    ScaleLayout tail_fc2_scale = ScaleLayout::kPlain;
+    ScaleLayout latent_up_scale = ScaleLayout::kPlain;
 
     constexpr MoELayouts() = default;
 
@@ -60,8 +60,8 @@ struct MoELayouts {
                                                : ScaleLayout::kPlain),
           latent_down_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
                                                : ScaleLayout::kPlain),
-          tail_fc2_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
-                                            : ScaleLayout::kPlain) {}
+          latent_up_scale(latent_use_swizzle ? ScaleLayout::kSfAtom
+                                             : ScaleLayout::kPlain) {}
 };
 
 // Operand quantization types and group width. MXFP8/MXFP4 use fixed 32-element
@@ -175,16 +175,18 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
         static constexpr std::uint32_t kNumUpWeightSlots = 4;
         static constexpr std::uint32_t kNumDownWeightSlots = 4;
         static constexpr std::uint32_t kNumAccSlots = 4;
-        // Tail configs
+        // Tail configs.
         static constexpr int kTpSize = TpSize;
-        static constexpr int kTailTpg = 2;
-        static constexpr int kTailGsize = 32;
+        static constexpr int kTailCtas = 128;
+        static constexpr int kTailTokensPerGroup = TpSize == 1 ? 8 : 4;
+        static constexpr int kTailCtasPerGroup =
+            kTailCtas * kTailTokensPerGroup / kNumTokens;
         static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailHiddenTileRows = 32;
+        static constexpr int kTailHiddenTileRows = 16;
         static constexpr int kTailSuperBlocksPerKChunk = 4;
-        static constexpr int kTailWStagePad = 64;
-        static constexpr int kTailXPad = 8;
+        static constexpr int kTailWStagePad = TpSize == 1 ? 32 : 64;
+        static constexpr int kTailXPad = TpSize == 1 ? 32 : 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
         static constexpr std::uint32_t kTailPrefetchChunk = 16384;
     };
@@ -194,8 +196,10 @@ template <QuantConfig Config, bool UseLatent = true, int TpSize = 4>
 struct Dims_BS16_E512_N512_K2048_SM100
     : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent, TpSize> {
     static constexpr uint32_t kNumTokens = 16;
-    struct KernelConfig : Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
-                                                         TpSize>::KernelConfig {
+    using BaseConfig =
+        typename Dims_BS8_E512_N512_K2048_SM100<Config, UseLatent,
+                                                TpSize>::KernelConfig;
+    struct KernelConfig : BaseConfig {
         static constexpr std::uint32_t kNumUpInputSlots = 4;
         // Router configs.
         static constexpr std::uint32_t kNumCtasForRouter = 32;
@@ -208,8 +212,11 @@ struct Dims_BS16_E512_N512_K2048_SM100
         static constexpr bool kLatentDownUseSplitK = true;
         // SharedExpert configs.
         static constexpr bool kSharedUseSplitK = true;
-        // Tail configs
-        static constexpr int kTailTpg = 4;
+        // Tail configs.
+        static constexpr int kTailCtasPerGroup =
+            BaseConfig::kTailCtas * BaseConfig::kTailTokensPerGroup /
+            kNumTokens;
+        static constexpr int kTailHiddenTileRows = TpSize == 1 ? 16 : 32;
     };
 };
 

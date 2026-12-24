@@ -18,7 +18,29 @@ from __future__ import annotations
 import io
 import sys
 import multiprocessing as mp
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import wraps
+
+
+def expand_batch_sizes(cfg: dict) -> Iterator[dict]:
+    """Yield one config per batch size in YAML order."""
+    for batch_size in cfg.get("batch_sizes", [cfg.get("batch_size", 1)]):
+        yield {**cfg, "batch_size": batch_size}
+
+
+def run_for_each_batch_size(
+    run_scenario: Callable[[dict], None],
+) -> Callable[[dict], None]:
+    """Adapt a scenario expecting a scalar batch_size to a full config."""
+
+    @wraps(run_scenario)
+    def run(cfg: dict) -> None:
+        for case in expand_batch_sizes(cfg):
+            run_scenario(case)
+            print()
+
+    return run
 
 
 def _subprocess_entry(conn, func, args, kwargs):

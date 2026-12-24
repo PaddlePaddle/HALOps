@@ -552,8 +552,10 @@ struct LatentDownSmem {
 
     // MXFP8: this CTA's 128-row SfAtom scale slab.
     static constexpr std::uint32_t kSfaSlabBytes =
-        GemmTraits::MmaCore::kUseBlockscaled ? 128u * (GemmTraits::kGemmK / 32u)
-                                             : 0u;
+        GemmTraits::MmaCore::kUseBlockscaled
+            ? GemmTraits::MmaCore::ScaleTraits::kSfaSmemBytes *
+                  (GemmTraits::kNumTilesK / GemmTraits::kNumSplits)
+            : 0u;
     alignas(16) std::uint8_t sfa_slab[kSfaSlabBytes ? kSfaSlabBytes : 1u];
 
     // BF16 staging follows the quantized output's chunk boundaries.
@@ -659,6 +661,7 @@ struct MoESharedStorage {
         RoutedExpertsSmem<typename Traits::RoutedUpGemm,
                           typename Traits::RoutedDownGemm>
             routed_experts;
+        alignas(128) std::uint8_t tail[Traits::TailGeometry::kSmemBytes];
     };
 
     uint32_t tmem_ptr;

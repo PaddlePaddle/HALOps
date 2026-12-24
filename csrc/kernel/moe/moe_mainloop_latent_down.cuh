@@ -55,7 +55,6 @@ struct LatentDownProjectionBase {
 
     static constexpr std::uint32_t kNumCtas = LatentDownGemm::kNumCtas;
     static constexpr std::uint32_t kNumTilesM = LatentDownGemm::kNumTilesM;
-    static constexpr std::uint32_t kNumTilesK = LatentDownGemm::kNumTilesK;
 
     static constexpr std::uint32_t kNumInputSlots =
         LatentDownGemm::kNumInputSlots;
@@ -65,7 +64,8 @@ struct LatentDownProjectionBase {
         LatentDownGemm::kGemmK / 128u;
 
     static constexpr std::uint32_t kNumSplits = LatentDownGemm::kNumSplits;
-    static constexpr std::uint32_t kTilesKPerCta = kNumTilesK / kNumSplits;
+    static constexpr std::uint32_t kTilesKPerCta =
+        LatentDownGemm::kNumTilesK / kNumSplits;
 
     static constexpr float kFp8Max = 448.0f;
     static constexpr float kFp8MaxInv = 1.0f / 448.0f;
@@ -370,7 +370,9 @@ struct LatentDownProjection<KernelTraits, true>
 
     // 128 rows x K/32 blocks of natural scales -> SfAtom.
     static constexpr std::uint32_t kScaleKBlocks = Dims::kHiddenSize / 32u;
-    static constexpr std::uint32_t kScaleGroups = kScaleKBlocks / 16u;
+    static constexpr std::uint32_t kScaleColsPerCta =
+        kScaleKBlocks / Base::kNumSplits;
+
     static constexpr std::uint32_t kSfAtomBytes = 512u;
 
     __device__ static void build_sfa_table(
@@ -380,10 +382,11 @@ struct LatentDownProjection<KernelTraits, true>
             WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp;
         const std::uint32_t tile = Base::tile_idx();
         const std::uint8_t* const src =
-            natural + static_cast<std::size_t>(tile) * 128u * kScaleKBlocks;
+            natural + static_cast<std::size_t>(tile) * 128u * kScaleKBlocks +
+            Base::split_idx() * kScaleColsPerCta;
         std::uint8_t* const dst = smem->latent_down.sfa_slab;
-        for (std::uint32_t task = threadIdx.x; task < 32u * kScaleGroups;
-             task += kCalcThreads) {
+        for (std::uint32_t task = threadIdx.x;
+             task < 32u * (kScaleColsPerCta / 16u); task += kCalcThreads) {
             const std::uint32_t ml = task % 32u;
             const std::uint32_t kg = task / 32u;
             std::uint32_t rows[4][4];
@@ -410,17 +413,20 @@ struct LatentDownProjection<KernelTraits, true>
     __device__ static void copy_packed_sfa_table(
         const std::uint8_t* __restrict__ packed,
         SharedStorage* __restrict__ smem) {
-        constexpr std::uint32_t kTileBytes =
-            ScaleTraits::kSfaSmemBytes * Base::kNumTilesK;
+        constexpr std::uint32_t kSlabBytes =
+            LatentDownSmem<LatentDownGemm>::kSfaSlabBytes;
         constexpr std::uint32_t kCalcThreads =
             WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp;
-        const auto* src = reinterpret_cast<const std::uint32_t*>(
-            packed + static_cast<std::size_t>(Base::tile_idx()) * kTileBytes);
+        const std::size_t slab =
+            static_cast<std::size_t>(Base::tile_idx()) * Base::kNumSplits +
+            Base::split_idx();
+        const auto* src =
+            reinterpret_cast<const std::uint32_t*>(packed + slab * kSlabBytes);
         auto* dst =
             reinterpret_cast<std::uint32_t*>(smem->latent_down.sfa_slab);
-        for (std::uint32_t i = threadIdx.x; i < kTileBytes / 4u;
-             i += kCalcThreads) {
-            dst[i] = src[i];
+        for (std::uint32_t idx = threadIdx.x; idx < kSlabBytes / 4u;
+             idx += kCalcThreads) {
+            dst[idx] = src[idx];
         }
         // The MMA reads the slab through the async proxy.
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -498,9 +504,8 @@ struct LatentDownProjection<KernelTraits, true>
                 SBLayout{});
             cute::Tensor tCrB = cta_mma.make_fragment_B(tCsB);
             // SFA (the prebuilt atom slab) and SFB are in SfAtom layout.
-            std::uint8_t* const sfa =
-                smem->latent_down.sfa_slab +
-                Base::k_tile(k_iter_id) * ScaleTraits::kSfaSmemBytes;
+            std::uint8_t* const sfa = smem->latent_down.sfa_slab +
+                                      k_iter_id * ScaleTraits::kSfaSmemBytes;
             std::uint8_t* const sfb =
                 &smem->latent_down.quantized_input
                      .scale[k_iter_id % Base::kNumInputSlots][0];
@@ -531,13 +536,14 @@ struct LatentDownProjection<KernelTraits, true>
         // Input and weight slots share the previous MMA's completion.
         smem->barriers.latent_down.wait_weight_empty(k_iter_id);
         smem->barriers.latent_down.input_ready.wait(k_iter_id);
+
         const QuantizeTile tile(
             slot, Base::k_tile(k_iter_id) * MmaCore::kNumSwizzleBoxKs,
             Base::token_begin(), batch_size);
         quantize_mxfp8_groupwise_1x32<
             /*Staged=*/true, Base::kTileShapeN, LatentDownGemm::kTileShapeK,
             128u, SwizzleBoxK<DataType::ElementA>::value,
-            MmaCore::kNumSwizzleBoxKs>(
+            MmaCore::kNumSwizzleBoxKs, 8u>(
             reinterpret_cast<const DataType::ElementA*>(
                 &smem->latent_down.input.data[slot][0][0][0]),
             Base::k_tile(k_iter_id) * LatentDownGemm::kTileShapeK,
@@ -586,9 +592,8 @@ struct LatentDownProjection<KernelTraits, true>
         static_assert(
             Traits::RoutedUpGemm::kTileShapeK % Base::kTileShapeM == 0u,
             "an MXFP8 CTA's rows must sit inside one up K tile");
-        constexpr bool kLocalScale = LatentDownGemm::kClusterSize == 1u;
-        const bool owns_slice = Base::split_idx() == 0u;
-        if (kLocalScale && !owns_slice) {
+        static_assert(LatentDownGemm::kClusterSize == Base::kNumSplits);
+        if (Base::split_idx() != 0u) {
             __syncthreads();
             if (threadIdx.x == 0u) {
                 workspace->cta_comm.publish_latent_tasks(smem->launch_parity,
@@ -600,7 +605,8 @@ struct LatentDownProjection<KernelTraits, true>
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         const std::uint32_t chunk_base = Base::row_base() / Base::kOutChunkK;
 
-        for (std::uint32_t tok = warp_idx; tok < Base::kTileShapeN;
+        for (std::uint32_t tok = warp_idx;
+             WarpRole::is_calc_warp(warp_idx) && tok < Base::kTileShapeN;
              tok += WarpRole::kCalcWarpCount) {
             // Each warp reduces one token over 32-feature groups.
 #pragma unroll
@@ -618,13 +624,9 @@ struct LatentDownProjection<KernelTraits, true>
             }
         }
 
-        if constexpr (kLocalScale) {
-            __syncthreads();
-        } else {
-            cluster_arrive_and_wait();
-        }
+        __syncthreads();
 
-        const bool is_cell = owns_slice && threadIdx.x < kCells;
+        const bool is_cell = threadIdx.x < kCells;
         const std::uint32_t cell_chunk = threadIdx.x / Base::kTileShapeN;
         const std::uint32_t cell_tok = threadIdx.x % Base::kTileShapeN;
         const std::uint32_t tok = Base::token_begin() + cell_tok;
@@ -639,20 +641,12 @@ struct LatentDownProjection<KernelTraits, true>
                 Base::quantize_cell(smem, cell_chunk, cell_tok, inv_scale);
         }
 
-        if constexpr (!kLocalScale) {
-            cluster_arrive_and_wait();
-        }
-
         if (is_cell) {
             workspace->latent_down_out.store_cell(chunk_base + cell_chunk, tok,
                                                   quantized);
         }
         // One thread per token packs four scale exponents into an SfAtom word.
-        const std::uint32_t rank =
-            Base::cta_idx() % LatentDownGemm::kClusterSize;
-        const bool owns_scale_row =
-            owns_slice && rank == 0u && threadIdx.x < Base::kTileShapeN;
-        if (owns_scale_row) {
+        if (threadIdx.x < Base::kTileShapeN) {
             const std::uint32_t tok_global = Base::token_begin() + threadIdx.x;
             std::uint32_t packed = 0u;
 #pragma unroll
@@ -675,11 +669,9 @@ struct LatentDownProjection<KernelTraits, true>
                 sf_atom_offset(tok_global, (Base::row_base() % kUpTileShapeK) /
                                                kGroupRows)) = packed;
         }
-        if (owns_slice) {
-            for (std::uint32_t i = threadIdx.x; i < Base::kOutChunks;
-                 i += Traits::kThreads) {
-                workspace->latent_down_out.clear_pad_row(chunk_base + i);
-            }
+        for (std::uint32_t chunk = threadIdx.x; chunk < Base::kOutChunks;
+             chunk += Traits::kThreads) {
+            workspace->latent_down_out.clear_pad_row(chunk_base + chunk);
         }
         __syncthreads();
         if (threadIdx.x == 0u) {
@@ -870,6 +862,7 @@ struct LatentDownProjection<KernelTraits, false>
         constexpr std::uint32_t kReaderWarps = Base::kTileShapeM / 16u;
         const std::uint32_t t0 = lane_idx & 3u;
         const std::uint32_t token_base = Base::token_begin();
+
         smem->barriers.latent_down.accumulator_ready.wait(k_iter_id);
 #pragma unroll
         for (std::uint32_t sub = 0; sub < MmaCore::kNumSwizzleBoxKs; ++sub) {

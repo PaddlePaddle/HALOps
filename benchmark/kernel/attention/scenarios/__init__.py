@@ -14,6 +14,7 @@
 # limitations under the License.
 """
 
+from core.runner import run_for_each_batch_size
 from kernel.attention.scenarios.decode_gqa import run_scenario as run_decode_gqa
 from kernel.attention.scenarios.prefill_dense import run_scenario as run_prefill_dense
 from kernel.attention.scenarios.prefill_chunked_gqa import (
@@ -21,7 +22,7 @@ from kernel.attention.scenarios.prefill_chunked_gqa import (
 )
 
 SCENARIOS = {
-    "decode_gqa": run_decode_gqa,
-    "prefill_dense": run_prefill_dense,
-    "prefill_chunked_gqa": run_prefill_chunked_gqa,
+    "decode_gqa": run_for_each_batch_size(run_decode_gqa),
+    "prefill_dense": run_for_each_batch_size(run_prefill_dense),
+    "prefill_chunked_gqa": run_for_each_batch_size(run_prefill_chunked_gqa),
 }

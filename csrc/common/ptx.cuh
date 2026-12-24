@@ -118,6 +118,31 @@ CUTE_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
 }
 
 template <class V>
+CUTE_DEVICE void st_relaxed_gpu_16B(const V& x, void* addr,
+                                    int64_t vec_offset) {
+    static_assert(sizeof(V) == sizeof(uint4));
+    const uint4 v = reinterpret_cast<const uint4&>(x);
+    addr = static_cast<uint8_t*>(addr) + vec_offset * sizeof(uint4);
+    asm volatile("st.relaxed.gpu.global.v4.b32 [%4], {%0, %1, %2, %3};"
+                 :
+                 : "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(addr)
+                 : "memory");
+}
+
+template <class V>
+CUTE_DEVICE void ld_relaxed_gpu_16B(V& x, const void* addr,
+                                    int64_t vec_offset) {
+    static_assert(sizeof(V) == sizeof(uint4));
+    addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(uint4);
+    uint4 v;
+    asm volatile("ld.relaxed.gpu.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(addr)
+                 : "memory");
+    x = reinterpret_cast<const V&>(v);
+}
+
+template <class V>
 CUTE_DEVICE void ld_global_16B(V& x, const void* addr, int64_t vec_offset) {
     static_assert(sizeof(V) == sizeof(uint4));
     addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(uint4);

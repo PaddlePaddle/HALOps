@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Callable, NamedTuple
 import re
 import torch
+import torch.distributed as dist
 
 
 class RefcheckResult(NamedTuple):
@@ -60,6 +61,7 @@ def _compare_to_reference(
     reference_out: torch.Tensor,
     atol: float,
     rtol: float,
+    report: bool = True,
 ) -> RefcheckResult:
     """Compare a candidate output against the reference into a RefcheckResult."""
     diff = (out_flat - reference_out).abs()
@@ -79,11 +81,12 @@ def _compare_to_reference(
         summary = " | ".join(
             ln.strip() for ln in msg.strip().splitlines() if ln.strip()
         )
-        print(
-            f"[WARN] {name} vs {reference_name}: max_atol={max_atol:.6f}, "
-            f"avg_atol={avg_atol:.6f}, max_rtol={max_rtol:.6f}, "
-            f"avg_rtol={avg_rtol:.6f}, {summary}"
-        )
+        if report:
+            print(
+                f"[WARN] {name} vs {reference_name}: max_atol={max_atol:.6f}, "
+                f"avg_atol={avg_atol:.6f}, max_rtol={max_rtol:.6f}, "
+                f"avg_rtol={avg_rtol:.6f}, {summary}"
+            )
         passed = False
     return RefcheckResult(
         passed=passed,
@@ -92,6 +95,195 @@ def _compare_to_reference(
         max_rtol=max_rtol,
         avg_rtol=avg_rtol,
         mismatch_pct=mismatch_pct,
+    )
+
+
+def _reduce_refcheck_result(
+    result: RefcheckResult, device: torch.device
+) -> RefcheckResult | None:
+    passed = torch.tensor([int(result.passed)], dtype=torch.int32, device=device)
+    dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+
+    max_values = torch.tensor(
+        [result.max_atol or 0.0, result.max_rtol or 0.0],
+        dtype=torch.float64,
+        device=device,
+    )
+    dist.all_reduce(max_values, op=dist.ReduceOp.MAX)
+
+    mean_values = torch.tensor(
+        [
+            result.avg_atol or 0.0,
+            result.avg_rtol or 0.0,
+            result.mismatch_pct or 0.0,
+        ],
+        dtype=torch.float64,
+        device=device,
+    )
+    dist.all_reduce(mean_values, op=dist.ReduceOp.SUM)
+
+    if dist.get_rank() != 0:
+        return None
+    world = dist.get_world_size()
+    return RefcheckResult(
+        passed=bool(passed.item()),
+        max_atol=float(max_values[0].item()),
+        avg_atol=float(mean_values[0].item() / world),
+        max_rtol=float(max_values[1].item()),
+        avg_rtol=float(mean_values[1].item() / world),
+        mismatch_pct=float(mean_values[2].item() / world),
+    )
+
+
+def _outputs_are_replicated(output: torch.Tensor) -> bool:
+    ndim = torch.tensor([output.dim()], dtype=torch.int64, device=output.device)
+    ndim_min = ndim.clone()
+    ndim_max = ndim.clone()
+    dist.all_reduce(ndim_min, op=dist.ReduceOp.MIN)
+    dist.all_reduce(ndim_max, op=dist.ReduceOp.MAX)
+    if ndim_min.item() != ndim_max.item():
+        return False
+
+    if output.dim():
+        shape = torch.tensor(output.shape, dtype=torch.int64, device=output.device)
+        shape_min = shape.clone()
+        shape_max = shape.clone()
+        dist.all_reduce(shape_min, op=dist.ReduceOp.MIN)
+        dist.all_reduce(shape_max, op=dist.ReduceOp.MAX)
+        if not torch.equal(shape_min, shape_max):
+            return False
+
+    reference = output.clone()
+    dist.broadcast(reference, src=0)
+    same = torch.tensor(
+        [int(output.eq(reference).all())], dtype=torch.int32, device=output.device
+    )
+    dist.all_reduce(same, op=dist.ReduceOp.MIN)
+    return bool(same.item())
+
+
+def _check_output(
+    name: str,
+    reference_name: str,
+    output: torch.Tensor,
+    reference_fn: Callable[[], torch.Tensor],
+    *,
+    refcheck: bool = True,
+    eager_fn: Callable[[], torch.Tensor] | None = None,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+    require_replicated: bool = False,
+) -> RefcheckResult | None:
+    """Compare each rank's output with its rank-local distributed reference.
+
+    The reference function runs on every rank and returns the expected output
+    for that rank. TP references usually return the same full tensor on every
+    rank; EP references may return different rank-local tensors.
+    """
+    checks = torch.ones(2, dtype=torch.int32, device=output.device)
+    checks[0] = torch.isfinite(output).all()
+    if refcheck and eager_fn is not None:
+        # Eager may overwrite the same buffer that holds the replay result.
+        output = output.clone()
+        eager = eager_fn()
+        checks[1] = output.shape == eager.shape and output.eq(eager).all()
+
+    # All ranks must agree before entering the next collective or raising.
+    dist.all_reduce(checks, op=dist.ReduceOp.MIN)
+    finite, matches = checks.tolist()
+    if not finite:
+        raise RuntimeError(f"{name}: non-finite distributed output")
+    if not matches:
+        raise RuntimeError(f"{name}: CUDA Graph replay differs from eager output")
+    if require_replicated and not _outputs_are_replicated(output):
+        raise RuntimeError(f"{name}: outputs differ across ranks")
+    if not refcheck:
+        return None
+
+    expected = reference_fn()
+    reference_present = torch.tensor(
+        [int(expected is not None)], dtype=torch.int32, device=output.device
+    )
+    dist.all_reduce(reference_present, op=dist.ReduceOp.MIN)
+    if not reference_present.item():
+        raise RuntimeError(f"{reference_name}: missing rank-local reference output")
+
+    reference_finite = torch.isfinite(expected).all()
+    finite = torch.tensor(
+        [int(reference_finite)], dtype=torch.int32, device=output.device
+    )
+    dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+    if not finite.item():
+        raise RuntimeError(f"{reference_name}: non-finite rank-local reference output")
+
+    if output.shape != expected.shape:
+        local = RefcheckResult(passed=False, mismatch_pct=100.0)
+    else:
+        local = _compare_to_reference(
+            name,
+            reference_name,
+            output.float().cpu().flatten(),
+            expected.float().cpu().flatten(),
+            atol,
+            rtol,
+            report=False,
+        )
+    result = _reduce_refcheck_result(local, output.device)
+    if result is not None and not result.passed:
+        print(
+            f"[WARN] {name} vs {reference_name}: max_atol={result.max_atol:.6f}, "
+            f"avg_atol={result.avg_atol:.6f}, max_rtol={result.max_rtol:.6f}, "
+            f"avg_rtol={result.avg_rtol:.6f}, rank-local comparison failed"
+        )
+    return result
+
+
+def check_distributed_output(
+    name: str,
+    reference_name: str,
+    output: torch.Tensor,
+    reference_fn: Callable[[], torch.Tensor],
+    *,
+    refcheck: bool = True,
+    eager_fn: Callable[[], torch.Tensor] | None = None,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+) -> RefcheckResult | None:
+    """Compare each rank's output with its rank-local reference."""
+    return _check_output(
+        name,
+        reference_name,
+        output,
+        reference_fn,
+        refcheck=refcheck,
+        eager_fn=eager_fn,
+        atol=atol,
+        rtol=rtol,
+    )
+
+
+def check_replicated_output(
+    name: str,
+    reference_name: str,
+    output: torch.Tensor,
+    reference_fn: Callable[[], torch.Tensor],
+    *,
+    refcheck: bool = True,
+    eager_fn: Callable[[], torch.Tensor] | None = None,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
+) -> RefcheckResult | None:
+    """Compare rank-local references and require identical rank outputs."""
+    return _check_output(
+        name,
+        reference_name,
+        output,
+        reference_fn,
+        refcheck=refcheck,
+        eager_fn=eager_fn,
+        atol=atol,
+        rtol=rtol,
+        require_replicated=True,
     )
 
 
