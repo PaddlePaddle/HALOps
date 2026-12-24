@@ -508,7 +508,7 @@ struct LatentDownProjection<KernelTraits, true>
     static constexpr std::uint32_t kScaleKBlocks = Dims::kHiddenSize / 32u;
     static constexpr std::uint32_t kScaleColsPerCta =
         kScaleKBlocks / Base::kNumSplits;
-    static_assert(kScaleKBlocks % (16u * Base::kNumSplits) == 0u);
+
     static constexpr std::uint32_t kSfAtomBytes = 512u;
 
     __device__ static void build_sfa_table(
@@ -606,13 +606,7 @@ struct LatentDownProjection<KernelTraits, true>
         if constexpr (LatentDownGemm::kNumSplits > 1u) {
             Base::join_split_k(workspace, smem);
         }
-        if constexpr (LatentDownGemm::OutputQuant::kMethod ==
-                      QuantMethod::kMXFP8) {
-            quantize_latent_down_output_mxfp8<KernelTraits>(workspace, smem,
-                                                            batch_size);
-        } else {
-            quantize_output(workspace, smem, batch_size);
-        }
+        quantize_output(workspace, smem, batch_size);
         if constexpr (LatentDownGemm::kNumSplits > 1u) {
             Base::release_split_partner();
         }

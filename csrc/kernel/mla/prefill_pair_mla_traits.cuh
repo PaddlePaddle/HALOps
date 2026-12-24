@@ -182,11 +182,10 @@ struct PairSchedTraits {
     static constexpr int kTileCost = 4;
 };
 
-// Pre-dequant (predq_kernel) launch shape and workspace limit.
+// Pre-dequant (predq_kernel) launch shape.
 struct PredqTraits {
     static constexpr int kThreads = 256;
     static constexpr int kWarps = kThreads / KernelBase::WarpSize;
-    static constexpr int64_t kMaxBytes = int64_t(512) << 20;
 };
 
 }  // namespace halops::mla::prefill_pair

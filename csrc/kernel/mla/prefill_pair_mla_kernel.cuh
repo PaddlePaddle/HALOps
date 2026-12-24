@@ -251,6 +251,14 @@ CUTE_DEVICE int request_of(const PredqParams& p, int t) {
     return lo;
 }
 
+CUTE_DEVICE int2 c128_span(const PredqParams& p, int r) {
+    if (p.c128_cu_rows) {
+        return {__ldg(p.c128_cu_rows + r), __ldg(p.c128_cu_rows + r + 1)};
+    }
+    const int base = r * p.c128_rows;
+    return {base, base + p.c128_rows};
+}
+
 template <class C>
 static __global__ void __launch_bounds__(PredqTraits::kThreads)
     predq_kernel(const __grid_constant__ PredqParams p) {
@@ -267,17 +275,30 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             const int2 tok = request_tokens(p, r);
             const int ref = tok.y - 1;
             const int len = c128_len(p, t);
+            const int ref_len = c128_len(p, ref);
+            const int2 cspan = c128_span(p, r);
+            const int c_cap = cspan.y - cspan.x;
             const int raw0 = __ldg(p.len[0] + t), raw1 = __ldg(p.len[1] + t);
             const int sl = max(min(raw1, p.ld[1]), 0);
             if (lane == 0) {
-                p.c128_base[t] = r * p.c128_rows;
-                p.swa_base[t] = p.n_req * p.c128_rows + t * p.swa_shift +
+                p.c128_base[t] = cspan.x;
+                p.swa_base[t] = p.c128_total_rows + t * p.swa_shift +
                                 r * (p.ld[1] - p.swa_shift) + p.ld[1] - sl;
             }
-            // Raw lengths drive the c128 row reads: they must nest and fit the
-            // index width.  Bad key ids need no check -- predq zeroes the row.
-            bool bad =
-                len > c128_len(p, ref) || raw0 > p.ld[0] || raw1 > p.ld[1];
+            // Raw lengths drive the c128 row reads: they must nest, fit the
+            // index width, and fit the segment's tile-aligned workspace span.
+            // Bad key ids need no check -- predq zeroes the row.
+            const int ref_aligned =
+                (ref_len + C::kTile - 1) / C::kTile * C::kTile;
+            bool bad = len > ref_len || raw0 > p.ld[0] || raw1 > p.ld[1] ||
+                       cspan.x < 0 || cspan.y > p.c128_total_rows ||
+                       (cspan.x % C::kTile) != 0 || (c_cap % C::kTile) != 0 ||
+                       ref_aligned > c_cap;
+            if (t == 0 && p.c128_cu_rows &&
+                (__ldg(p.c128_cu_rows) != 0 ||
+                 __ldg(p.c128_cu_rows + p.n_req) != p.c128_total_rows)) {
+                bad = true;
+            }
             // Tail anchor: two loads catch a resized or shifted list.
             if (!bad && len > 0 && t != ref && lane == 0) {
                 const int mine =
@@ -306,13 +327,32 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
     }
     const int64_t g =
         int64_t(blockIdx.x - check_blocks) * PredqTraits::kWarps + warp;
-    const int64_t c_rows = int64_t(p.n_req) * p.c128_rows;
+    const int64_t c_rows = p.c128_total_rows;
     if (g >= c_rows + p.swa_rows) return;
     const int seg = g < c_rows ? 0 : 1;
     int key = -1;
     uint4* dst;
     if (seg == 0) {
-        const int r = int(g / p.c128_rows), j = int(g % p.c128_rows);
+        int r = 0, j = 0;
+        if (p.c128_cu_rows) {
+            if (lane == 0) {
+                int lo = 0, hi = p.n_req;
+                while (hi - lo > 1) {
+                    const int mid = (lo + hi) / 2;
+                    if (__ldg(p.c128_cu_rows + mid) <= int(g))
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                r = lo;
+                j = int(g) - __ldg(p.c128_cu_rows + lo);
+            }
+            r = __shfl_sync(~0u, r, 0);
+            j = __shfl_sync(~0u, j, 0);
+        } else {
+            r = int(g / p.c128_rows);
+            j = int(g % p.c128_rows);
+        }
         const int2 tok = request_tokens(p, r);
         if (tok.y <= tok.x || j >= c128_len(p, tok.y - 1)) return;
         key = __ldg(p.idx[0] + int64_t(tok.y - 1) * p.ld[0] + j);

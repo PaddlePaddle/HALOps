@@ -90,8 +90,8 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     sched.begin_phase(BlockPhase::kDown, smem->routing.active_expert_count);
     collective_mainloop.run_down(mainloop_params, smem, sched);
 
-    // Run TP latent publication and the latent moe tail.
-    collective_mainloop.run_tail(mainloop_params, smem, sched.cta_group());
+    // Combine routed outputs and run the latent MoE tail.
+    collective_mainloop.run_tail(mainloop_params, smem);
 
     pdl_trigger();
     __syncthreads();

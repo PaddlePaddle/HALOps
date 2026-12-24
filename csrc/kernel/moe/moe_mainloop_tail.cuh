@@ -40,7 +40,11 @@ struct TailPhase {
     template <class P>
     __device__ static void prefetch_weights(P const& params) {
         constexpr std::uint32_t kCtasPerGroup = Geometry::kCtasPerGroup;
+        constexpr std::uint32_t kWeightLd = Geometry::kLatentUpLd;
+        constexpr std::uint32_t kScaleCols = Geometry::kScaleCols;
         constexpr std::uint32_t kPrefetchChunk = Geometry::kPrefetchChunk;
+        [[maybe_unused]] constexpr std::uint32_t kScaleBlock =
+            Geometry::kScaleBlock;
         if (blockIdx.x >= kCtasPerGroup) return;
         if (threadIdx.x != WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp)
             return;
@@ -51,24 +55,22 @@ struct TailPhase {
             Geometry::Chunks::chunk_start(chunk);
         constexpr std::uint32_t kChunkRows = Geometry::Chunks::kChunkRows;
         constexpr std::uint32_t kWeightBytes =
-            kChunkRows * Geometry::kWRowBytes;
+            kChunkRows * kWeightLd * Geometry::kElementBytes;
         const std::uint8_t* w =
             reinterpret_cast<const std::uint8_t*>(params.latent_up_weight) +
-            row0 * Geometry::kWRowBytes;
+            row0 * kWeightLd * Geometry::kElementBytes;
         for (std::uint32_t off = 0; off < kWeightBytes; off += kPrefetchChunk) {
             prefetch_l2_bulk(w + off, (kWeightBytes - off) < kPrefetchChunk
                                           ? (kWeightBytes - off)
                                           : kPrefetchChunk);
         }
         if constexpr (!Geometry::kNoQuant) {
-            constexpr std::uint32_t kScaleCols = Geometry::kScaleCols;
             const std::uint8_t* sf_begin;
             std::uint64_t sf_bytes;
             if constexpr (Geometry::kMxfp8) {
                 sf_begin = params.latent_up_weight_scale + row0 * kScaleCols;
-                sf_bytes = static_cast<std::uint64_t>(kChunkRows) * kScaleCols;
+                sf_bytes = std::uint64_t(kChunkRows) * kScaleCols;
             } else {
-                constexpr std::uint32_t kScaleBlock = Geometry::kScaleBlock;
                 const std::uint64_t first = row0 / kScaleBlock;
                 const std::uint64_t last =
                     (row0 + kChunkRows - 1) / kScaleBlock;
@@ -95,38 +97,32 @@ struct TailPhase {
     }
 
     template <class P>
-    __device__ static __forceinline__ bool prepare_latent_up(
-        const typename Body<P>::Ctx& c, SharedStorage* smem) {
-        if (c.cta >= Geometry::kNumCtas) return false;
-        wait_shared(reinterpret_cast<Workspace*>(c.p.scratchpad), smem,
-                    c.p.tail_shared_ctas);
-        const bool active = c.t0 < c.m;
-        if (active) Body<P>::stage_weights(c);
-        Body<P>::clear_xbuf(c);
-        return active;
-    }
-
-    template <class P>
     __device__ static void run(P const& params,
                                SharedStorage* __restrict__ smem,
-                               std::uint32_t tid, LatentInput& input) {
+                               std::uint32_t tid, const LatentInput& input) {
+        // Finish routed down scale reads before reusing the union for the tail.
+        WarpRole::sync_calc_threads();
+
         using Group = Body<P>;
         const auto c = Group::make_ctx(params, blockIdx.x, tid, smem->tail,
                                        smem->tail_parity);
 
-        if constexpr (Geometry::kTpSize == 1) {
-            // Spare CTAs must publish their tokens before exiting.
-            if (input.token < c.m) {
-                Group::normalize_and_publish(c, input);
-            }
-            if (!prepare_latent_up<P>(c, smem)) return;
+        // A token CTA must publish even if it has no latent_up work.
+        if (input.token < c.m) {
+            Group::normalize_and_publish(c, input);
+        }
+
+        if (c.cta >= Geometry::kNumCtas) {
+            return;
+        }
+        wait_shared(reinterpret_cast<Workspace*>(params.scratchpad), smem,
+                    params.tail_shared_ctas);
+        if (c.t0 < c.m) {
+            Group::stage_weights(c);
+            Group::clear_xbuf(c);
         } else {
-            // Overlap latent_up weight staging with the latent AllReduce.
-            if (!prepare_latent_up<P>(c, smem)) return;
-            if (input.token < c.m) {
-                Group::allreduce_latent(c, input);
-                Group::normalize_and_publish(c, input);
-            }
+            Group::clear_xbuf(c);
+            return;
         }
 
         Group::run_latent_up(c);
