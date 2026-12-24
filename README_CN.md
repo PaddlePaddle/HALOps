@@ -108,16 +108,18 @@ dense_gemm(a, b, None, None, output, mode="bf16")
 print(output.shape, output.dtype)
 ```
 
-做解码推理时，可以在 CUDA Graph 捕获前将 BF16 权重打包一次。保留原权重以供大批量回退使用，权重更新后需重新打包。
+使用 NF12 时，在 CUDA Graph 捕获前将 BF16 权重打包一次。N 和 K 须为 8 的正整数倍。权重更新后需重新打包。
 
 ```python
 from halops import nf12_pack
 
 packed = nf12_pack(b)
-dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)
+dense_gemm(a, packed, None, None, output, mode="bf16")
 ```
 
-N 和 K 须为 8 的正整数倍。传入 `nf12_weight` 后，M < 256 时使用 NF12 内核，M ≥ 256 时使用原始 BF16 权重调用 `torch.matmul`。内核在线还原 BF16 权重，以 FP32 累加并输出 BF16。可通过 `packed.bits_per_weight` 查看计入填充和异常值后的平均存储位数，通过 `halops.nf12_unpack(packed)` 还原权重。保留原始权重时，打包副本会额外占用显存。
+直接将 `packed` 作为权重传入时，所有 M 都使用 NF12 内核，打包后即可释放 `b`。内核从压缩块和溢出缓冲区还原离群值，以 FP32 累加并输出 BF16。用 `packed.bits_per_weight` 查看计入填充和离群值的平均存储位数，用 `halops.nf12_unpack(packed)` 还原原始 BF16 权重。
+
+如需在 M ≥ 256 时回退到 `torch.matmul`，请保留两份权重并调用 `dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)`。只有回退时才会读取 `b` 的数据。
 
 ## 路线图
 

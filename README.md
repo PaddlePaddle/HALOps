@@ -108,16 +108,18 @@ dense_gemm(a, b, None, None, output, mode="bf16")
 print(output.shape, output.dtype)
 ```
 
-For decode, optionally pack the BF16 weight once before CUDA graph capture. Keep the original weight for the large-batch fallback and repack after any weight change.
+For NF12, pack the BF16 weight once before CUDA graph capture. N and K must be positive multiples of 8. Repack after any weight change.
 
 ```python
 from halops import nf12_pack
 
 packed = nf12_pack(b)
-dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)
+dense_gemm(a, packed, None, None, output, mode="bf16")
 ```
 
-Both N and K must be positive multiples of 8. With `nf12_weight`, M < 256 uses the NF12 kernel and M ≥ 256 uses `torch.matmul` on the original BF16 weight. The kernel decodes compressed weights into BF16, accumulates in FP32 and writes BF16. Use `packed.bits_per_weight` to inspect the cost of padding and exceptional values, and `halops.nf12_unpack(packed)` to recover the weight. The packed copy consumes additional memory while the original weight is retained.
+Passing `packed` as the weight uses NF12 for all M. You can release `b` after packing. The kernel restores exceptional groups from the packed tiles and overflow buffer, accumulates in FP32 and writes BF16. Use `packed.bits_per_weight` to check storage including padding and exceptions, or `halops.nf12_unpack(packed)` to recover the original BF16 weight.
+
+To use `torch.matmul` for M ≥ 256, keep both weights and call `dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)`. Only the fallback reads `b`.
 
 ## Roadmap
 

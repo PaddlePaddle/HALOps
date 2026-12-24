@@ -12,25 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// NF12 dense GEMM: D[M, N] = X[M, K] * W[N, K]^T with W stored as
-// NyoomFloat12 (12 bits per weight, lossless w.r.t. the BF16 weight).
-//
-// Swap-AB tiling (the weight's n-block is the UMMA M side, tokens the N side)
-// and a static persistent schedule; the weight tile goes through the decoder:
-//   HBM --bulk copy--> SMEM comp[s] --LDS.128--> decode thread (1 row each)
-//       --tcgen05.st--> TMEM A[s] --tcgen05.mma [D], [A], desc_x
-// Per CTA:
-//   warp 0       bulk copies of the compressed tiles (never waits for PDL)
-//   warp 1       UMMA issuer
-//   warp 2       TMEM allocator
-//   warp 3       TMA of X (after the PDL wait)
-//   warps 4-7    epilogue: TMEM -> registers -> SMEM -> TMA store
-//   warps 8-23   four decode warpgroups, taking turns on k-blocks
-//
-// BLOCK_M >= 32 runs on CTA pairs (cta_group::2): each CTA
-// decodes its own n-block into its TMEM and loads half of the X tile, and the
-// leader issues M = 256 UMMAs over both, which halves the X L2 / SMEM traffic.
-
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -50,11 +31,9 @@ struct Nf12Config {
     static constexpr uint32_t kNumEpilogueWarps = 4;
     static constexpr uint32_t kNumDecodeWGs = 4;
     static constexpr uint32_t kNumThreads = 256 + 128 * kNumDecodeWGs;
-    // Escaped groups stored verbatim at the end of each tile; further ones
-    // live in the global escape buffer.
     static constexpr uint32_t kTileEscapes = 8;
-    // A tile is 128 rows x 64 K: metas [2][128 rows][4 x u32], then lows
-    // [4][128 rows][2 x u64], then the tile escapes.
+    // Tile layout: metadata [2,128,4] u32, lows [4,128,2] u64, then inline
+    // escapes.
     static constexpr uint32_t kMetaBytes = kBlockN * kBlockK / 2;
     static constexpr uint32_t kDenseTileBytes = kBlockN * kBlockK * 3 / 2;
     static constexpr uint32_t kTileBytes = kDenseTileBytes + kTileEscapes * 16;
@@ -64,9 +43,6 @@ struct Nf12Config {
     static constexpr uint32_t kMaxCompStages = 24;
 };
 
-// NF12-TC decode of one group: 4 meta bytes + 8 low bytes -> 8 BF16, with
-// weight 2i in the low half of word i.  `mask` is 0x87878787 (see the decode
-// loop for why it is an argument).
 __device__ __forceinline__ uint4 nf12_decode8(uint32_t meta, uint32_t l0,
                                               uint32_t l1, uint32_t mask) {
     const uint32_t ha = (meta & mask) | 0x38383838u;
@@ -82,16 +58,12 @@ struct Ring {
         idx = idx + 1 == kStages ? 0 : idx + 1;
         phase ^= idx == 0;
     }
-    // Advance by step <= kStages slots at once.
     __device__ __forceinline__ void advance_by(uint32_t step) {
         idx += step;
         if (idx >= kStages) idx -= kStages, phase ^= 1;
     }
 };
 
-// D staging buffers per epilogue warp: 2 in turns, or with the sliding
-// accumulator (BLOCK_M = 256) one per chunk of the larger of the two parts
-// (shared with the next tile / not), which are staged and stored at once.
 template <uint32_t BLOCK_M, uint32_t kAStages>
 constexpr uint32_t nf12_cd_stages() {
     using C = Nf12Config;
@@ -102,16 +74,11 @@ constexpr uint32_t nf12_cd_stages() {
     return shared > rest ? shared : rest;
 }
 
-// Each CTA of a pair loads half of the X tile.
 template <uint32_t BLOCK_M>
 constexpr uint32_t nf12_num_ctas() {
     return BLOCK_M >= 32 ? 2 : 1;
 }
 
-// Pairs per cluster: at BLOCK_M = 64 / 128 two pairs on the same m-block
-// share each X tile: every CTA loads a quarter of it and multicasts it to the
-// CTA of the same pair rank in the other pair.  At BLOCK_M = 256 the lockstep
-// of the two pairs costs more than the X traffic saves.
 template <uint32_t BLOCK_M>
 constexpr uint32_t nf12_num_pairs() {
     return nf12_num_ctas<BLOCK_M>() == 2 && BLOCK_M >= 64 && BLOCK_M <= 128 ? 2
@@ -122,9 +89,7 @@ template <uint32_t BLOCK_M, uint32_t kCompStages, uint32_t kXStages,
           uint32_t kAStages>
 struct alignas(1024) Nf12SharedStorage {
     using C = Nf12Config;
-    // This CTA's share of the X tile.
     __nv_bfloat16 x[kXStages][BLOCK_M / nf12_num_ctas<BLOCK_M>() * C::kBlockK];
-    // 64B-swizzled, so 512 B aligned (x is a multiple of 2 KB).
     __nv_bfloat16 cd[C::kNumEpilogueWarps][nf12_cd_stages<BLOCK_M, kAStages>()]
                     [C::kStoreM * 32];
     uint4 comp[kCompStages][C::kTileBytes / 16];
@@ -139,18 +104,11 @@ struct alignas(1024) Nf12SharedStorage {
     uint32_t tmem_ptr;
 };
 
-// X hits L2, so its ring is shallow; the compressed ring takes the rest of
-// SMEM (a multiple of the decode warpgroups, see the static_assert in the
-// kernel).  At BLOCK_M = 128 a k-block of UMMAs takes ~0.25 us, so 4 X stages
-// do not cover the L2 latency; on CTA pairs 8 stages still leave 12
-// compressed ones.  At BLOCK_M = 256, X = 8 would cost compressed stages.
 template <uint32_t BLOCK_M>
 constexpr uint32_t nf12_x_stages() {
     return BLOCK_M < 128 ? 6 : BLOCK_M == 128 ? 8 : 4;
 }
 
-// BLOCK_M <= 128: the A ring takes what the two accumulator stages leave.
-// BLOCK_M = 256: one sliding accumulator (see the kernel) and 4 A stages.
 template <uint32_t BLOCK_M>
 constexpr uint32_t nf12_a_stages() {
     return BLOCK_M > 128 ? 4
@@ -183,7 +141,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                      const uint32_t last_escape, const uint32_t m,
                      const uint32_t n, const uint32_t num_k_blocks,
                      const float alpha) {
-// Only compile this path for targets with the required tensor instructions.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
     using C = Nf12Config;
     using Storage = Nf12SharedStorage<BLOCK_M, kCompStages, kXStages, kAStages>;
@@ -195,12 +152,8 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     constexpr uint32_t kXBytes = BLOCK_M / kNumCtas * C::kBlockK * 2;
     constexpr uint32_t kNumPairs = nf12_num_pairs<BLOCK_M>();
     constexpr uint32_t kClusterSize = kNumCtas * kNumPairs;
-    constexpr uint32_t kXRows = BLOCK_M / kClusterSize;  // rows loaded per CTA
-    // TMEM: the A ring takes the last columns, the accumulators the rest.
-    // Tile t accumulates at column (t % 2) * kAccOdd.  When two BLOCK_M
-    // stages do not fit (BLOCK_M = 256), consecutive tiles share
-    // kOverlapChunks 16-column chunks: the epilogue reads those first and
-    // then frees the accumulator, so one barrier pair is used.
+    constexpr uint32_t kXRows = BLOCK_M / kClusterSize;
+    // Sliding accumulators must release the overlapping columns first.
     constexpr uint32_t kAColBase = C::kTmemCols - kAStages * C::kAStageCols;
     constexpr uint32_t kAccOdd =
         kAColBase - BLOCK_M < BLOCK_M ? kAColBase - BLOCK_M : BLOCK_M;
@@ -213,10 +166,7 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     static_assert(!kSliding ||
                   (kOverlapChunks % kEpiBatch == 0 &&
                    (kNumChunks - kOverlapChunks) % kEpiBatch == 0));
-    // The warpgroup waiting on k-block i must find the previous round of its
-    // compressed slot (k-block i - kCompStages) landed, or the parity wait
-    // aliases it: either that k-block was its own, or the A ring keeps it far
-    // enough behind.  `a_empty` has the same issue.
+    // A parity wait must never alias a previous generation of the same slot.
     static_assert(kAStages >= C::kNumDecodeWGs &&
                   (kCompStages % C::kNumDecodeWGs == 0 ||
                    kCompStages >= kAStages + C::kNumDecodeWGs));
@@ -228,9 +178,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     using Allocator =
         cute::conditional_t<kNumCtas == 1, cute::TMEM::Allocator1Sm,
                             cute::TMEM::Allocator2Sm>;
-    // Pair: the leader (rank 0) issues the UMMAs, whose commits arrive on both
-    // CTAs' barriers; `x_full`, `a_full` and `tmem_empty` of the leader count
-    // the arrivals of both CTAs.
     const uint32_t cluster_rank =
         kClusterSize == 1 ? 0 : cute::block_rank_in_cluster();
     const uint32_t cta_rank = cluster_rank % kNumCtas;
@@ -251,7 +198,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
             umma_commit_2sm(bar, pair_mask);
     };
 
-    // A cluster works on n-blocks (c j, ..., c j + c - 1) of one m-block.
     const uint32_t num_m_blocks = ceil_div(m, BLOCK_M);
     const uint32_t num_n_blocks = ceil_div(n, C::kBlockN);
     const uint32_t num_jobs =
@@ -260,15 +206,13 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     const uint32_t num_units = gridDim.x / kClusterSize;
     const uint32_t num_my_tiles =
         first_job < num_jobs ? (num_jobs - first_job - 1) / num_units + 1 : 0;
-    // n_block may be past the end in the last cluster: such a CTA decodes
-    // the last n-block and its stores are clipped.
+    // Extra CTAs decode the last valid block and rely on clipped TMA stores.
     auto tile_coords = [&](uint32_t t, uint32_t &m_block, uint32_t &n_block) {
         const uint32_t job = first_job + t * num_units;
         m_block = job % num_m_blocks;
         n_block = job / num_m_blocks * kClusterSize + cluster_rank;
     };
 
-    // Both CTAs must have started before the 2-CTA TMEM allocation.
     if constexpr (kNumCtas > 1)
         cute::cluster_arrive_relaxed(), cute::cluster_wait();
     if (warp == 0 && cute::elect_one_sync()) {
@@ -299,7 +243,7 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     }
     __syncwarp();
     tcgen05_before_thread_sync();
-    // The peer's first remote arrivals need the leader's barriers initialized.
+    // Initialize the leader's barriers before any remote arrivals.
     if constexpr (kNumCtas > 1)
         cute::cluster_arrive(), cute::cluster_wait();
     else
@@ -309,7 +253,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     pdl_trigger();
 
     if (warp == 0) {
-        // The weights do not depend on the previous kernel.
         if (cute::elect_one_sync()) {
             Ring<kCompStages> r;
             for (uint32_t t = 0; t < num_my_tiles; ++t) {
@@ -344,7 +287,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                         tma_load_2d(&tmap_x, s.x_full[r.idx], s.x[r.idx],
                                     kb * C::kBlockK, m_row, kEvictLast);
                     } else {
-                        // Both halves complete on the leader's barrier.
                         if (is_leader)
                             s.x_full[r.idx].arrive_and_expect_tx(kXBytes *
                                                                  kNumCtas);
@@ -399,7 +341,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                                 tmem_d, tmem_a + kk * (C::kUmmaK / 2),
                                 desc_x + 2 * kk, kIdesc, (kb | kk) != 0);
                     }
-                    // The X slot is refilled by both pairs' loads.
                     if constexpr (kNumPairs == 1)
                         commit(s.x_empty[xr.idx]);
                     else
@@ -411,8 +352,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
         }
         __syncwarp();
     } else if (warp >= 8) {
-        // Thread `row` of a decode warpgroup owns TMEM lane / weight row
-        // `row`; warp w can only reach lanes [32 (w % 4), 32 (w % 4) + 32).
         const uint32_t wg = (threadIdx.x - 256) / 128;
         const uint32_t row = threadIdx.x % 128;
         const uint32_t tmem_lane = tmem_base + (((warp % 4) * 32) << 16);
@@ -420,9 +359,8 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
         Ring<kAStages> ar;
         cr.advance_by(wg), ar.advance_by(wg);
         const uint32_t total = num_my_tiles * num_k_blocks;
-        // LOP3 takes one immediate, so ptxas otherwise rematerializes the
-        // second constant with an IMAD.MOV before each of the 16 LOP3s per
-        // k-block; a value it cannot fold stays in one register.
+        // The checked zero high bit prevents ptxas from rematerializing the
+        // mask.
         const uint32_t decode_mask = 0x87878787u ^ (total >> 31);
         for (uint32_t it = wg; it < total; it += C::kNumDecodeWGs,
                       cr.advance_by(C::kNumDecodeWGs),
@@ -452,9 +390,8 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                 out[4 * g] = o.x, out[4 * g + 1] = o.y;
                 out[4 * g + 2] = o.z, out[4 * g + 3] = o.w;
             }
-            // Escaped groups (zero meta): L0 indexes the tile's escape area,
-            // or the global buffer when bit 31 is set.  Rare, so one branch
-            // per row skips the whole patch loop.
+            // Zero metadata selects an escape. Bit 31 of L0 selects global
+            // storage.
             uint32_t meta_min = meta[0];
 #    pragma unroll
             for (uint32_t g = 1; g < 8; ++g) meta_min = min(meta_min, meta[g]);
@@ -463,8 +400,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                 for (uint32_t g = 0; g < 8; ++g) {
                     if (meta[g] == 0u) {
                         const uint32_t l0 = low[2 * g];
-                        // Match nf12_unpack and keep both reads in bounds even
-                        // if a caller passes inconsistent packed buffers.
                         const uint4 o =
                             (l0 >> 31) == 0
                                 ? comp[C::kDenseTileBytes / 16 +
@@ -482,19 +417,15 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
             tmem_store_wait();
             tcgen05_before_thread_sync();
             __syncwarp();
-            // Released only now: the arrive does not wait for in-flight LDS
-            // whose result is not consumed yet (an escape read feeding only
-            // the tcgen05.st), so an earlier release lets the next bulk copy
-            // overwrite the slot under it.
+            // Keep the slot until TMEM stores have consumed all shared escape
+            // loads.
             if (lane == 0) {
                 s.comp_empty[cr.idx].arrive();
                 leader_arrive(s.a_full[ar.idx]);
             }
         }
     } else if (warp >= 4) {
-        // Thread i of epilogue warp w owns TMEM lane / weight row 32 w + i.
         const uint32_t ew = warp - 4;
-        // D may still be read by the previous kernel.
         pdl_wait();
         uint32_t cd = 0;
         for (uint32_t t = 0; t < num_my_tiles; ++t) {
@@ -513,17 +444,11 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                 __syncwarp();
                 if (lane == 0) leader_arrive(s.tmem_empty[accum]);
             };
-            // Chunk c (32 rows x 16 tokens) in the MMA fragment layout, see
-            // tmem_load_16x256b_x2.
             auto load_chunk = [&](uint32_t c, uint32_t(&v)[16]) {
                 tmem_load_16x256b_x2(taddr + c * C::kStoreM, v);
                 tmem_load_16x256b_x2(taddr + (16 << 16) + c * C::kStoreM,
                                      v + 8);
             };
-            // Registers -> the 16 x 32 staging buffer, token-major with the
-            // TMA's 64B swizzle: 16-byte chunk k of token row r sits at
-            // chunk k ^ (r / 2 % 4).  stmatrix p covers tokens 8 p + [0, 8),
-            // its matrix i rows 8 i + [0, 8).
             auto write_chunk = [&](const uint32_t(&v)[16],
                                    __nv_bfloat16 *stage) {
                 const uint32_t base = cute::cast_smem_ptr_to_uint(stage);
@@ -542,7 +467,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                         r[0], r[1], r[2], r[3]);
                 }
             };
-            // TMEM chunk c -> registers (-> release) -> D staging buffer.
             auto stage_chunk = [&](uint32_t c, __nv_bfloat16 *stage,
                                    bool last) {
                 uint32_t v[16];
@@ -557,11 +481,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                                               m0 + c * C::kStoreM);
             };
             if constexpr (kSliding) {
-                // The chunks shared with the next tile (the top ones of an
-                // even tile, the bottom ones of an odd tile) are staged first
-                // with no store in between, then the accumulator is freed and
-                // they are stored; the other chunks follow the same way.  The
-                // stores of the previous part had a tile's mainloop to drain.
 #    pragma unroll
                 for (uint32_t part = 0; part < 2; ++part) {
                     const uint32_t first = part == 0 ? 0 : kOverlapChunks;
@@ -570,8 +489,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
                                                : kNumChunks - kOverlapChunks;
                     if (lane == 0) cute::tma_store_wait<0>();
                     __syncwarp();
-                    // kEpiBatch chunks per TMEM load wait; chunks past the
-                    // valid tokens are staged but not stored.
 #    pragma unroll 1
                     for (uint32_t i = 0; i < count; i += kEpiBatch) {
                         uint32_t v[kEpiBatch][16];
@@ -621,8 +538,7 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
     }
 
     tcgen05_before_thread_sync();
-    // Pair: neither CTA may free its TMEM or exit while the other can still
-    // touch its SMEM / TMEM (UMMA operands, remote arrivals).
+    // Peer CTAs may still reference our SMEM and TMEM.
     if constexpr (kNumCtas > 1)
         cute::cluster_arrive(), cute::cluster_wait();
     else
@@ -634,8 +550,6 @@ __global__ void __launch_bounds__(Nf12Config::kNumThreads, 1)
 #endif
 }
 
-/// \brief Build the 2-D TMA descriptor the kernel reads `input` / writes
-/// `output` through. `cols` is the row pitch in elements.
 static CUtensorMap MakeNf12TensorMap2d(const void *ptr, uint64_t rows,
                                        uint64_t cols, uint32_t box_rows,
                                        uint32_t box_cols,
@@ -655,8 +569,6 @@ static CUtensorMap MakeNf12TensorMap2d(const void *ptr, uint64_t rows,
     return desc;
 }
 
-/// \brief One block_m specialisation: pick the pipeline depth, cap the grid at
-/// the clusters that fit, and launch `nf12_gemm_kernel`.
 template <uint32_t BLOCK_M>
 void Launch(const torch::Tensor &input, const torch::Tensor &tiles,
             const torch::Tensor &escapes, torch::Tensor &output, float alpha,
@@ -667,7 +579,6 @@ void Launch(const torch::Tensor &input, const torch::Tensor &tiles,
     constexpr uint32_t kCompStages = nf12_comp_stages<BLOCK_M>();
     constexpr uint32_t kXStages = nf12_x_stages<BLOCK_M>();
     constexpr uint32_t kAStages = nf12_a_stages<BLOCK_M>();
-    // CTAs per cluster: a pair, or two pairs sharing X.
     constexpr uint32_t kNumCtas =
         nf12_num_ctas<BLOCK_M>() * nf12_num_pairs<BLOCK_M>();
     using Storage = Nf12SharedStorage<BLOCK_M, kCompStages, kXStages, kAStages>;
@@ -682,8 +593,6 @@ void Launch(const torch::Tensor &input, const torch::Tensor &tiles,
 
     auto kernel = nf12_gemm_kernel<BLOCK_M, kCompStages, kXStages, kAStages>;
     constexpr uint32_t kSmemBytes = sizeof(Storage);
-    // Cache only for the current device. Cluster occupancy can differ across
-    // devices, even for identical block shapes.
     static thread_local int cached_device = -1;
     static thread_local uint32_t max_ctas = 0;
     const int device = input.get_device();
@@ -715,7 +624,7 @@ void Launch(const torch::Tensor &input, const torch::Tensor &tiles,
         ceil_div(ceil_div(n, Nf12Config::kBlockN), kNumCtas);
     const auto limit = num_sms ? std::min(num_sms, max_ctas) : max_ctas;
     const auto units = std::min(num_jobs, std::max(1u, limit / kNumCtas));
-    // A decode warpgroup uses the high bit of its iteration count as zero.
+    // The decode mask assumes a zero high bit.
     TORCH_CHECK(
         uint64_t(ceil_div(num_jobs, units)) * num_k_blocks < (1ull << 31),
         "NF12 GEMM: too many K blocks per cluster");

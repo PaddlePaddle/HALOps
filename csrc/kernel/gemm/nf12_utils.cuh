@@ -44,11 +44,7 @@ __device__ __forceinline__ void tmem_store_wait() {
     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
 }
 
-/// \brief K-major SWIZZLE_128B UMMA operand descriptor of a tile whose rows are
-/// 128 B (64 BF16) apart and whose 8-row swizzle atoms are 1024 B apart.
-///
-/// The tile must be 1024 B aligned; adding 2 to the result advances K by 16
-/// elements.
+// The tile must be 1024 B aligned.
 __device__ __forceinline__ uint64_t make_sw128_desc(const void *smem) {
     cute::UMMA::SmemDescriptor desc;
     desc.start_address_ = cute::cast_smem_ptr_to_uint(smem) >> 4;
@@ -62,8 +58,6 @@ __device__ __forceinline__ uint64_t make_sw128_desc(const void *smem) {
     return desc.desc_;
 }
 
-/// \brief D[tmem] (+)= A[tmem] * B[smem]^T, BF16 in, FP32 accumulate: A is 128
-/// lanes x 8 columns (2 BF16 per column) per K = 16, B is K-major.
 __device__ __forceinline__ void umma_bf16_ts(uint32_t tmem_d, uint32_t tmem_a,
                                              uint64_t desc_b, uint32_t idesc,
                                              uint32_t accumulate) {
@@ -76,9 +70,6 @@ __device__ __forceinline__ void umma_bf16_ts(uint32_t tmem_d, uint32_t tmem_a,
         "r"(tmem_a), "l"(desc_b), "r"(idesc), "r"(accumulate));
 }
 
-/// \brief cta_group::2 form, issued by the leader CTA of a pair: A and D are
-/// split by lanes over the two CTAs' TMEM, B by rows over their SMEM (same
-/// addresses).
 __device__ __forceinline__ void umma_bf16_ts_2sm(uint32_t tmem_d,
                                                  uint32_t tmem_a,
                                                  uint64_t desc_b,
@@ -93,8 +84,6 @@ __device__ __forceinline__ void umma_bf16_ts_2sm(uint32_t tmem_d,
         "r"(tmem_a), "l"(desc_b), "r"(idesc), "r"(accumulate));
 }
 
-/// \brief Arrive on `bar` once every previously issued tcgen05.mma of this
-/// thread is complete.
 __device__ __forceinline__ void umma_commit(const Barrier &bar) {
     asm volatile(
         "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 "
@@ -102,8 +91,6 @@ __device__ __forceinline__ void umma_commit(const Barrier &bar) {
         : "memory");
 }
 
-/// \brief cta_group::2 form: arrives on `bar` in every CTA of `mask` (cluster
-/// ranks).
 __device__ __forceinline__ void umma_commit_2sm(const Barrier &bar,
                                                 uint16_t mask) {
     asm volatile(
@@ -127,8 +114,6 @@ __device__ __forceinline__ uint32_t leader_barrier_addr(Barrier &bar) {
     return cute::cast_smem_ptr_to_uint(&bar) & ~(1u << 24);
 }
 
-/// \brief 2D TMA into this CTA's SMEM whose bytes complete on the barrier at
-/// the same offset in the leader CTA of the pair.
 __device__ __forceinline__ void tma_load_2d_2sm(const CUtensorMap *desc,
                                                 Barrier &bar, void *smem,
                                                 int32_t crd0, int32_t crd1,
@@ -146,8 +131,6 @@ __device__ __forceinline__ void tma_load_2d_2sm(const CUtensorMap *desc,
         : "memory");
 }
 
-/// \brief tma_load_2d_2sm multicast to the CTAs of `mask` (same SMEM offset),
-/// whose bytes complete on the barrier of their pair leaders.
 __device__ __forceinline__ void tma_load_2d_2sm_mc(const CUtensorMap *desc,
                                                    Barrier &bar, void *smem,
                                                    uint16_t mask, int32_t crd0,
@@ -166,7 +149,6 @@ __device__ __forceinline__ void tma_load_2d_2sm_mc(const CUtensorMap *desc,
         : "memory");
 }
 
-/// \brief Contiguous GMEM -> SMEM bulk copy, completion counted on `bar`.
 __device__ __forceinline__ void bulk_load(void *smem, const void *gmem,
                                           uint32_t bytes, Barrier &bar) {
     asm volatile(
@@ -176,7 +158,6 @@ __device__ __forceinline__ void bulk_load(void *smem, const void *gmem,
         : "memory");
 }
 
-/// \brief 32 lanes x 32 columns: thread i writes lane `(addr >> 16) + i`.
 __device__ __forceinline__ void tmem_store_32(uint32_t addr,
                                               const uint32_t (&v)[32]) {
     asm volatile(
@@ -193,9 +174,6 @@ __device__ __forceinline__ void tmem_store_32(uint32_t addr,
           "r"(v[31]));
 }
 
-/// \brief 16 lanes x 16 columns of 32-bit TMEM words in the MMA fragment
-/// layout: thread t gets lanes (addr >> 16) + t / 4 (v[0..1], v[4..5]) and + 8
-/// (v[2..3], v[6..7]), columns 2 (t % 4) + {0, 1} and + 8 (v[4..7]).
 __device__ __forceinline__ void tmem_load_16x256b_x2(uint32_t addr,
                                                      uint32_t *v) {
     asm volatile(
@@ -206,8 +184,6 @@ __device__ __forceinline__ void tmem_load_16x256b_x2(uint32_t addr,
         : "r"(addr));
 }
 
-/// \brief Four 8 x 8 BF16 matrices stored transposed; thread 8 i + j gives the
-/// address of row j of matrix i.
 __device__ __forceinline__ void stmatrix_x4_trans(uint32_t smem, uint32_t r0,
                                                   uint32_t r1, uint32_t r2,
                                                   uint32_t r3) {
