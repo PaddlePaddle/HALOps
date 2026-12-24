@@ -20,13 +20,12 @@
 #include "moe_tail_prims.cuh"
 
 namespace halops::moe {
-
 template <int Rows, int LeadingDim, int Padding>
 constexpr int stage_smem_bytes() {
     return Rows * (LeadingDim + Padding);
 }
 
-template <class Geometry, int PaddedLatentSize>
+template <class Geometry>
 struct Fp8Block128 {
     using Scale = float;
     static constexpr int kTigStride = Geometry::kKSuperBlockSize / 4;
@@ -37,12 +36,12 @@ struct Fp8Block128 {
     static constexpr int kStepsPerScale =
         kScaleBlock / Geometry::kKSuperBlockSize;
     static constexpr int kElementsPerKSplit =
-        PaddedLatentSize / Geometry::kKSplitCount;
+        Geometry::kKTileCols / Geometry::kKSplitCount;
     static constexpr int kScaleGroupsPerKSplit =
         kElementsPerKSplit / kScaleBlock;
     static_assert(kScaleBlock == 128 && (Geometry::kKSuperBlockSize == 32 ||
                                          Geometry::kKSuperBlockSize == 64),
-                  "a 128-K scale group uses four 32-K or two 64-K steps");
+                  "a blockwise scale covers four 32-K or two 64-K steps");
     static_assert(kElementsPerKSplit % kScaleBlock == 0 &&
                       (kElementsPerKSplit / Geometry::kKSuperBlockSize) %
                               Geometry::kSuperBlocksPerKChunk ==
@@ -51,16 +50,20 @@ struct Fp8Block128 {
 
     struct State {
         const float* scale_row;
+        int scale_columns;
         int first_group;
         float4 g0;
         float4 g1;
     };
 
     __device__ static State init(const float* scale, int row, int ks,
-                                 uint32_t /*tig*/, int grow) {
+                                 uint32_t /*tig*/, int grow, int hidden_size,
+                                 int scale_columns) {
         State s;
-        s.scale_row =
-            scale + ((grow + row) / kScaleBlock) * Geometry::kScaleCols;
+        const int r =
+            (grow + row < hidden_size) ? (grow + row) : (hidden_size - 1);
+        s.scale_row = scale + (r / kScaleBlock) * scale_columns;
+        s.scale_columns = scale_columns;
         s.first_group = ks * kScaleGroupsPerKSplit;
         s.g0 = make_float4(0.f, 0.f, 0.f, 0.f);
         s.g1 = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -68,7 +71,9 @@ struct Fp8Block128 {
     }
 
     __device__ static int x_row(uint32_t grp, uint32_t /*tig*/) {
-        return grp < uint32_t(Geometry::kTokensPerGroup) ? int(grp) : -1;
+        return grp < static_cast<uint32_t>(Geometry::kTokensPerGroup)
+                   ? static_cast<int>(grp)
+                   : -1;
     }
 
     __device__ static void finish(float4& /*total*/) {}
@@ -121,10 +126,8 @@ struct Fp8Block128 {
         }
         if ((sb + 1) % kStepsPerScale == 0) {
             const int group = s.first_group + sb / kStepsPerScale;
-            const float sc = (PaddedLatentSize == Geometry::kLatentSize ||
-                              group < Geometry::kScaleCols)
-                                 ? __ldg(s.scale_row + group)
-                                 : 0.f;
+            const float sc =
+                group < s.scale_columns ? __ldg(s.scale_row + group) : 0.f;
             total.x += sc * (s.g0.x + s.g1.x);
             total.y += sc * (s.g0.y + s.g1.y);
             total.z += sc * (s.g0.z + s.g1.z);
@@ -135,7 +138,7 @@ struct Fp8Block128 {
     }
 };
 
-template <class Geometry, int PaddedLatentSize>
+template <class Geometry>
 struct Mxfp8 {
     using Scale = uint8_t;
     static constexpr int kTigStride = Geometry::kKSuperBlockSize / 4;
@@ -144,7 +147,7 @@ struct Mxfp8 {
         uint32_t words[kTigStride / sizeof(uint32_t)];
     };
     static constexpr int kElementsPerKSplit =
-        PaddedLatentSize / Geometry::kKSplitCount;
+        Geometry::kKTileCols / Geometry::kKSplitCount;
     static constexpr int kScaleGroupsPerKSplit = kElementsPerKSplit / 32;
     static_assert(Geometry::kTokensPerGroup * kGroupsPerStep <= 8,
                   "token and scale groups must fit the 8 mma columns");
@@ -160,24 +163,31 @@ struct Mxfp8 {
     };
 
     __device__ static uint32_t parity(uint32_t tig) {
-        if constexpr (kGroupsPerStep == 1) return 0;
-        return (2u * tig / uint32_t(Geometry::kTokensPerGroup)) & 1u;
+        if constexpr (kGroupsPerStep == 1) return 0u;
+        return (2u * tig / static_cast<uint32_t>(Geometry::kTokensPerGroup)) &
+               1u;
     }
 
     __device__ static State init(const uint8_t* sf, int row, int ks,
-                                 uint32_t tig, int /*grow*/) {
-        const uint8_t* const a = sf + row * (PaddedLatentSize / 32) +
+                                 uint32_t tig, int /*grow*/,
+                                 int /*hidden_size*/, int /*scale_columns*/) {
+        const uint8_t* const a = sf + row * (Geometry::kKTileCols / 32) +
                                  ks * kScaleGroupsPerKSplit + parity(tig);
-        return State{a, a + 8 * (PaddedLatentSize / 32)};
+        return State{a, a + 8 * (Geometry::kKTileCols / 32)};
     }
 
     __device__ static int x_row(uint32_t grp, uint32_t tig) {
-        constexpr uint32_t kTokensPerGroup = Geometry::kTokensPerGroup;
-        if constexpr (kGroupsPerStep == 1)
-            return grp < kTokensPerGroup ? int(grp) : -1;
-        return grp < 2u * kTokensPerGroup && grp / kTokensPerGroup == tig / 2u
-                   ? int(grp % kTokensPerGroup)
-                   : -1;
+        if constexpr (kGroupsPerStep == 1) {
+            return grp < static_cast<uint32_t>(Geometry::kTokensPerGroup)
+                       ? static_cast<int>(grp)
+                       : -1;
+        } else {
+            constexpr uint32_t kTokensPerGroup = Geometry::kTokensPerGroup;
+            return grp < 2u * kTokensPerGroup &&
+                           grp / kTokensPerGroup == tig / 2u
+                       ? static_cast<int>(grp % kTokensPerGroup)
+                       : -1;
+        }
     }
 
     template <bool Staged>
@@ -214,7 +224,8 @@ struct Mxfp8 {
     }
 
     __device__ static float scale_of(const uint8_t* sf, int sb) {
-        return __uint_as_float(uint32_t(sf[kGroupsPerStep * sb]) << 23);
+        return __uint_as_float(static_cast<uint32_t>(sf[kGroupsPerStep * sb])
+                               << 23);
     }
 
     __device__ static void step(State& s, float4& total, int sb, const Frag& A,
@@ -249,21 +260,20 @@ struct Mxfp8 {
     }
 };
 
-template <template <class, int> class Recipe, class Geometry,
-          int PaddedLatentSize, bool Staged = false,
-          int WeightLd = PaddedLatentSize, int LatentSize = PaddedLatentSize>
+template <template <class> class Recipe, class Geometry, bool Staged>
 __device__ __forceinline__ void run_mma_gemv(
     const uint8_t* __restrict__ w,
-    const typename Recipe<Geometry, PaddedLatentSize>::Scale* __restrict__ sf,
+    const typename Recipe<Geometry>::Scale* __restrict__ sf,
     const uint16_t* s_x, const uint8_t* s_w, float* s_part, int x_stride,
-    int w_stride, uint32_t warp, uint32_t lane, int grow) {
+    int w_stride, uint32_t warp, uint32_t lane, int grow, int rows_in_tile,
+    int part_row_stride, int hidden_size, int latent_size, int scale_columns) {
     constexpr int kElementsPerKSplit =
-        PaddedLatentSize / Geometry::kKSplitCount;
+        Geometry::kKTileCols / Geometry::kKSplitCount;
     constexpr int kSuperBlocksPerKSplit =
         kElementsPerKSplit / Geometry::kKSuperBlockSize;
     constexpr int kChunksPerKSplit =
         kSuperBlocksPerKSplit / Geometry::kSuperBlocksPerKChunk;
-    constexpr bool kMask = !Staged && LatentSize < PaddedLatentSize;
+    constexpr bool kMask = !Staged;
     constexpr bool kExactMmaWork =
         Geometry::kTotalMmaWorkItems % Geometry::kWarps == 0;
     static_assert(
@@ -272,75 +282,67 @@ __device__ __forceinline__ void run_mma_gemv(
 
     const uint32_t grp = lane >> 2;
     const uint32_t tig = lane & 3;
-    const int x_row = Recipe<Geometry, PaddedLatentSize>::x_row(grp, tig);
+    const int x_row = Recipe<Geometry>::x_row(grp, tig);
     const bool has_x = x_row >= 0;
 #pragma unroll
     for (int i = 0; i < Geometry::kMmaWorkItemsPerWarp; ++i) {
-        const int item = int(warp) + i * int(Geometry::kWarps);
+        const int item =
+            static_cast<int>(warp) + i * static_cast<int>(Geometry::kWarps);
         if constexpr (!kExactMmaWork) {
             if (item >= Geometry::kTotalMmaWorkItems) continue;
         }
         const int tile = item % Geometry::kHiddenMmaTiles;
         const int ks = item / Geometry::kHiddenMmaTiles;
-        const int row = tile * 16 + int(grp);
-        const int row_stride = Staged ? w_stride : WeightLd;
+        const int row = tile * 16 + static_cast<int>(grp);
+        if constexpr (!Staged) {
+            if (row >= rows_in_tile) continue;
+        }
+        const int row_stride = Staged ? w_stride : latent_size;
         const uint8_t* wa =
-            (Staged ? s_w : w) + int64_t(row) * row_stride +
-            ks * kElementsPerKSplit +
-            tig * Recipe<Geometry, PaddedLatentSize>::kTigStride;
-        const uint8_t* wb = wa + int64_t(8) * row_stride;
-        const uint16_t* xs =
-            s_x + (has_x ? x_row : 0) * x_stride + ks * kElementsPerKSplit +
-            tig * Recipe<Geometry, PaddedLatentSize>::kTigStride;
+            (Staged ? s_w : w) + static_cast<int64_t>(row) * row_stride +
+            ks * kElementsPerKSplit + tig * Recipe<Geometry>::kTigStride;
+        const uint8_t* wb = wa + static_cast<int64_t>(8) * row_stride;
+        const uint16_t* xs = s_x + (has_x ? x_row : 0) * x_stride +
+                             ks * kElementsPerKSplit +
+                             tig * Recipe<Geometry>::kTigStride;
         float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
         auto load_chunk = [&](int c,
-                              typename Recipe<Geometry, PaddedLatentSize>::Frag(
+                              typename Recipe<Geometry>::Frag(
                                   &da)[Geometry::kSuperBlocksPerKChunk],
-                              typename Recipe<Geometry, PaddedLatentSize>::Frag(
+                              typename Recipe<Geometry>::Frag(
                                   &db)[Geometry::kSuperBlocksPerKChunk]) {
 #pragma unroll
             for (int k = 0; k < Geometry::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * Geometry::kSuperBlocksPerKChunk + k;
                 const int col =
                     ks * kElementsPerKSplit +
-                    int(tig) * Recipe<Geometry, PaddedLatentSize>::kTigStride +
+                    static_cast<int>(tig) * Recipe<Geometry>::kTigStride +
                     sb * Geometry::kKSuperBlockSize;
-                if (kMask && col >= LatentSize) {
+                if (kMask && col >= latent_size) {
                     da[k] = {};
                     db[k] = {};
                 } else {
-                    da[k] =
-                        Recipe<Geometry,
-                               PaddedLatentSize>::template load_w<Staged>(wa,
-                                                                          sb);
-                    db[k] =
-                        Recipe<Geometry,
-                               PaddedLatentSize>::template load_w<Staged>(wb,
-                                                                          sb);
+                    da[k] = Recipe<Geometry>::template load_w<Staged>(wa, sb);
+                    db[k] = Recipe<Geometry>::template load_w<Staged>(wb, sb);
                 }
             }
         };
-        typename Recipe<Geometry, PaddedLatentSize>::Frag
-            ca[Geometry::kSuperBlocksPerKChunk];
-        typename Recipe<Geometry, PaddedLatentSize>::Frag
-            cb[Geometry::kSuperBlocksPerKChunk];
+        typename Recipe<Geometry>::Frag ca[Geometry::kSuperBlocksPerKChunk];
+        typename Recipe<Geometry>::Frag cb[Geometry::kSuperBlocksPerKChunk];
         load_chunk(0, ca, cb);
-        typename Recipe<Geometry, PaddedLatentSize>::State state =
-            Recipe<Geometry, PaddedLatentSize>::init(sf, row, ks, tig, grow);
+        typename Recipe<Geometry>::State state = Recipe<Geometry>::init(
+            sf, row, ks, tig, grow, hidden_size, scale_columns);
 #pragma unroll 2
         for (int c = 0; c < kChunksPerKSplit; ++c) {
-            typename Recipe<Geometry, PaddedLatentSize>::Frag
-                na[Geometry::kSuperBlocksPerKChunk];
-            typename Recipe<Geometry, PaddedLatentSize>::Frag
-                nb[Geometry::kSuperBlocksPerKChunk];
+            typename Recipe<Geometry>::Frag na[Geometry::kSuperBlocksPerKChunk];
+            typename Recipe<Geometry>::Frag nb[Geometry::kSuperBlocksPerKChunk];
             if (c + 1 < kChunksPerKSplit) load_chunk(c + 1, na, nb);
 #pragma unroll
             for (int k = 0; k < Geometry::kSuperBlocksPerKChunk; ++k) {
                 const int sb = c * Geometry::kSuperBlocksPerKChunk + k;
                 uint32_t xb[8];
-                Recipe<Geometry, PaddedLatentSize>::load_x(xs, sb, has_x, xb);
-                Recipe<Geometry, PaddedLatentSize>::step(state, total, sb,
-                                                         ca[k], cb[k], xb);
+                Recipe<Geometry>::load_x(xs, sb, has_x, xb);
+                Recipe<Geometry>::step(state, total, sb, ca[k], cb[k], xb);
             }
             if (c + 1 < kChunksPerKSplit) {
 #pragma unroll
@@ -350,234 +352,329 @@ __device__ __forceinline__ void run_mma_gemv(
                 }
             }
         }
-        Recipe<Geometry, PaddedLatentSize>::finish(total);
+        Recipe<Geometry>::finish(total);
         float* dst =
-            s_part + ks * (Geometry::kTokensPerGroup * Geometry::kHiddenRows);
-        const int r = tile * 16 + int(grp);
-        if (2 * int(tig) < Geometry::kTokensPerGroup) {
-            dst[(2 * tig) * Geometry::kHiddenRows + r] = total.x;
-            dst[(2 * tig) * Geometry::kHiddenRows + r + 8] = total.z;
+            s_part + ks * (Geometry::kTokensPerGroup * part_row_stride);
+        const int r = tile * 16 + static_cast<int>(grp);
+        if (2 * static_cast<int>(tig) < Geometry::kTokensPerGroup) {
+            dst[(2 * tig) * part_row_stride + r] = total.x;
+            dst[(2 * tig) * part_row_stride + r + 8] = total.z;
         }
-        if (2 * int(tig) + 1 < Geometry::kTokensPerGroup) {
-            dst[(2 * tig + 1) * Geometry::kHiddenRows + r] = total.y;
-            dst[(2 * tig + 1) * Geometry::kHiddenRows + r + 8] = total.w;
+        if (2 * static_cast<int>(tig) + 1 < Geometry::kTokensPerGroup) {
+            dst[(2 * tig + 1) * part_row_stride + r] = total.y;
+            dst[(2 * tig + 1) * part_row_stride + r + 8] = total.w;
         }
     }
 }
 
-// Per-thread RMSNorm inputs, from either local combine or latent AllReduce.
 template <class Geometry>
 struct LatentInput {
     static constexpr int kNumVectors =
-        Geometry::kLatentSize / kElementsPerVector;
+        Geometry::kKTileCols / kElementsPerVector;
     static constexpr int kVectorsPerThread =
         (kNumVectors + Geometry::kThreads - 1) / Geometry::kThreads;
-    uint32_t token;
+    std::uint32_t token;
     Vec16 latent[kVectorsPerThread];
     Vec16 norm_weight[kVectorsPerThread];
 
     __device__ __forceinline__ void load_norm_weights(
-        const DataType::ElementA* weights, uint32_t tid) {
+        const DataType::ElementA* weights, std::uint32_t tid,
+        std::uint32_t latent_vector_count) {
 #pragma unroll
         for (int i = 0; i < kVectorsPerThread; ++i) {
-            const int v = int(tid) + i * Geometry::kThreads;
-            if (v < kNumVectors) ld_global_16B(norm_weight[i], weights, v);
+            const std::uint32_t vec =
+                tid + static_cast<std::uint32_t>(i * Geometry::kThreads);
+            if (vec < latent_vector_count)
+                ld_global_16B(norm_weight[i], weights, vec);
         }
     }
 };
 
-template <int TpSize, int LatentSize, int HiddenSize, int MaxTokens,
-          class Geometry, class P>
+template <int TpSize, int MaxTokens, class Geometry, class P>
 struct TailGroup {
-    // Round-A latent input and x-buffer geometry.
-    using Input = LatentInput<Geometry>;
-    static constexpr int kPaddedLatentVectors =
-        Geometry::kPaddedLatentSize / int(kElementsPerVector);
-    static constexpr int kXBufferBytes = MaxTokens * LatentSize * 2;
+    // Latent input and x-buffer geometry.
+    static constexpr int kXBufferBytes = MaxTokens * Geometry::kKTileCols * 2;
     static constexpr int kXBufferVectors = kXBufferBytes / kVectorBytes;
     static constexpr int kXBufferVectorsPerCta =
-        (kXBufferVectors + int(Geometry::kNumCtas) - 1) /
-        int(Geometry::kNumCtas);
-    static constexpr int kLatentVectors = Input::kNumVectors;
-    static constexpr int kLatentVectorsPerThread = Input::kVectorsPerThread;
+        (kXBufferVectors + static_cast<int>(Geometry::kNumCtas) - 1) /
+        static_cast<int>(Geometry::kNumCtas);
+    static constexpr int kLatentVectorsPerThread =
+        Geometry::kInputVectorsPerThread;
 
-    // Round-B weight staging and scale-factor geometry.
+    // Weight staging and scale-factor geometry.
     static constexpr bool kStageSf = Geometry::kMxfp8;
     static constexpr bool kStaged = Geometry::kStage != 0 || kStageSf;
-    static constexpr int kSfStride = Geometry::kPaddedLatentSize / 32;
+    static constexpr int kSfStride = Geometry::kKTileCols / 32;
 
-    // Round-C output prefetch geometry.
-    static constexpr int kOutputVectorsPerToken =
-        Geometry::kOwnedOutputVectors + Geometry::kNonOwnedOutputVectors;
-    static constexpr bool kPrefetchShared =
-        Geometry::kTokensPerGroup * kOutputVectorsPerToken <=
-        int(Geometry::kThreads);
-
-    static_assert(
-        TpSize == Geometry::kTpSize && LatentSize == Geometry::kLatentSize &&
-            HiddenSize == Geometry::kHiddenSize &&
-            Geometry::kXStride == Geometry::kPaddedLatentSize + Geometry::kXPad,
-        "geometry must match the TP size, latent size, and hidden size");
+    static_assert(TpSize == Geometry::kTpSize &&
+                      Geometry::kXStride ==
+                          Geometry::kKTileCols + Geometry::kXPad,
+                  "tail geometry must match TpSize and the fixed K tile");
     static_assert(kElementsPerVector * sizeof(__nv_bfloat16) == sizeof(Vec16),
                   "kElementsPerVector bf16 fill exactly one 16B vector");
     static_assert(MaxTokens % Geometry::kTokensPerGroup == 0, "group tiling");
+    static_assert(Geometry::kTokensPerGroup <= Geometry::kCtasPerGroup &&
+                      Geometry::kTokensPerGroup <= 8,
+                  "latent input needs one CTA per token; mma N = 8");
     static_assert(Geometry::kStage == 0 ||
                       (Geometry::kStage == 1 &&
                        Geometry::kSmemWStageBytes <=
-                           uint32_t(Geometry::kMaxStageSmemBytes)),
+                           static_cast<uint32_t>(Geometry::kMaxStageSmemBytes)),
                   "weight staging: the buffers must fit in shared memory");
 
     struct Ctx {
         const P& p;
         const DataType::ElementOut* shared;
-        uint8_t* xbuf;
-        uint8_t* s_wstage;
-        uint64_t* s_wbar;
-        uint8_t* s_sf;
-        __nv_bfloat16* s_x;
-        float* s_warp;
-        float* s_part;
-        float* s_col;
+        uint8_t* scratch;
         uint32_t m;
         uint32_t cta;
         uint32_t tid;
+        uint32_t grank;
         uint32_t t0;
         uint32_t own_beg;
-        uint32_t non_beg;
-        uint32_t shard_beg;
+        uint32_t hidden_rows;
+        uint32_t padded_rows;
+        uint32_t num_tiles;
         int launch_parity;
     };
 
-    __device__ static __forceinline__ Ctx make_ctx(const P& p, uint32_t cta,
-                                                   uint32_t tid,
-                                                   uint8_t* scratch,
-                                                   uint32_t launch_parity) {
-        const int rank = int(p.tail_rank);
-        const int grank = int(cta % Geometry::kCtasPerGroup);
-        const int chunk = rank * Geometry::kCtasPerGroup + grank;
+    __device__ static __forceinline__ uint32_t latent_columns(const Ctx& c) {
+        return c.p.problem_size.latent_size;
+    }
+
+    __device__ static __forceinline__ uint32_t hidden_columns(const Ctx& c) {
+        return c.p.problem_size.hidden_size;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    latent_up_scale_columns(const Ctx& c) {
+        return c.p.tail_runtime.latent_up_scale_columns;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    latent_up_sf_atom_bytes(const Ctx& c) {
+        return c.p.tail_runtime.latent_up_sf_atom_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t xbuf_row_bytes(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_row_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t xbuf_parity_bytes(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_parity_bytes;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    xbuf_total_vectors(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_vector_count;
+    }
+
+    __device__ static __forceinline__ uint32_t
+    xbuf_slice_vectors(const Ctx& c) {
+        return c.p.tail_runtime.xbuf_vectors_per_cta;
+    }
+
+    __device__ static __forceinline__ float inverse_latent_size(const Ctx& c) {
+        return c.p.tail_runtime.inverse_latent_size;
+    }
+
+    __device__ static __forceinline__ uint8_t* s_wstage(const Ctx& c) {
+        return c.scratch + Geometry::kSmemWStage;
+    }
+    __device__ static __forceinline__ uint64_t* s_wbar(const Ctx& c) {
+        return reinterpret_cast<uint64_t*>(c.scratch + Geometry::kSmemWBar);
+    }
+    __device__ static __forceinline__ __nv_bfloat16* s_x(const Ctx& c) {
+        return reinterpret_cast<__nv_bfloat16*>(c.scratch + Geometry::kSmemX);
+    }
+    __device__ static __forceinline__ float* s_warp(const Ctx& c) {
+        return reinterpret_cast<float*>(c.scratch + Geometry::kSmemWarp);
+    }
+    __device__ static __forceinline__ uint8_t* s_sf(const Ctx& c) {
+        return c.scratch + Geometry::kSmemSf;
+    }
+    __device__ static __forceinline__ float* s_part(const Ctx& c) {
+        return reinterpret_cast<float*>(c.scratch +
+                                        Geometry::part_offset(c.padded_rows));
+    }
+    __device__ static __forceinline__ float* s_col(const Ctx& c) {
+        return reinterpret_cast<float*>(c.scratch +
+                                        Geometry::col_offset(c.padded_rows));
+    }
+
+    __device__ static __forceinline__ Ctx
+    make_ctx(const P& p, const DataType::ElementOut* shared, uint32_t cta,
+             uint32_t tid, uint8_t* scratch, uint32_t launch_parity) {
+        const uint32_t grank = cta % Geometry::kCtasPerGroup;
+        const uint32_t chunk = p.tail_rank * Geometry::kCtasPerGroup + grank;
+        const uint32_t own_beg = p.tail_runtime.chunk_start_vector(chunk);
+        const uint32_t hidden_rows = p.tail_runtime.chunk_row_count(chunk);
+        const uint32_t num_tiles =
+            (hidden_rows + Geometry::kHiddenTileRows - 1u) /
+            Geometry::kHiddenTileRows;
+        const uint32_t padded_rows = num_tiles * Geometry::kHiddenTileRows;
         return Ctx{p,
-                   p.shared_out,
-                   p.tail_uc_base[p.tail_rank] + Geometry::kSlotRegionBytes,
-                   scratch + Geometry::kSmemWStage,
-                   reinterpret_cast<uint64_t*>(scratch + Geometry::kSmemWBar),
-                   scratch + Geometry::kSmemSf,
-                   reinterpret_cast<__nv_bfloat16*>(scratch + Geometry::kSmemX),
-                   reinterpret_cast<float*>(scratch + Geometry::kSmemWarp),
-                   reinterpret_cast<float*>(scratch + Geometry::kSmemPart),
-                   reinterpret_cast<float*>(scratch + Geometry::kSmemCol),
-                   p.num_tokens,
+                   shared,
+                   scratch,
+                   p.problem_size.num_tokens,
                    cta,
                    tid,
+                   grank,
                    (cta / Geometry::kCtasPerGroup) * Geometry::kTokensPerGroup,
-                   uint32_t(Geometry::Chunks::chunk_start(chunk)),
-                   uint32_t(grank * Geometry::kNonOwnedOutputVectors),
-                   uint32_t(Geometry::Chunks::shard_start(rank)),
-                   int(launch_parity & 1u)};
+                   own_beg,
+                   hidden_rows,
+                   padded_rows,
+                   num_tiles,
+                   static_cast<int>(launch_parity & 1u)};
     }
 
     __device__ static __forceinline__ int64_t row0(const Ctx& c) {
-        return int64_t(kElementsPerVector) * c.own_beg;
+        return static_cast<int64_t>(kElementsPerVector) * c.own_beg;
+    }
+
+    __device__ static __forceinline__ uint32_t tile_rows(const Ctx& c,
+                                                         uint32_t tile) {
+        const uint32_t rem = c.hidden_rows - tile * Geometry::kHiddenTileRows;
+        return rem < Geometry::kHiddenTileRows ? rem
+                                               : Geometry::kHiddenTileRows;
     }
 
     __device__ static __forceinline__ bool gathers_sf(const Ctx& c) {
-        return kStageSf && (!Geometry::kSfBulk || c.p.layouts.latent_up_scale ==
-                                                      ScaleLayout::kSfAtom);
+        return kStageSf &&
+               (c.p.tail_runtime.stage_padding_vectors != 0u ||
+                c.p.layouts.latent_up_scale == ScaleLayout::kSfAtom);
+    }
+
+    __device__ static __forceinline__ void arm_block_w(const Ctx& c, int tile,
+                                                       int buf) {
+        const int rows = tile_rows(c, tile);
+        mbar_expect_tx(s_wbar(c) + buf,
+                       Geometry::kStage != 0
+                           ? static_cast<uint32_t>(rows) * latent_columns(c)
+                           : 0u);
     }
 
     __device__ static __forceinline__ void arm_block(const Ctx& c, int tile,
                                                      int buf) {
+        const int rows = tile_rows(c, tile);
         const bool gather_sf = tile == 0 && gathers_sf(c);
-        mbar_expect_tx(
-            c.s_wbar + buf,
-            (Geometry::kStage != 0
-                 ? uint32_t(Geometry::kHiddenTileRows) * Geometry::kLatentUpLd
-                 : 0u) +
-                (kStageSf && tile == 0 && !gather_sf ? Geometry::kSmemSfBytes
-                                                     : 0u));
+        mbar_expect_tx(s_wbar(c) + buf,
+                       (Geometry::kStage != 0
+                            ? static_cast<uint32_t>(rows) * latent_columns(c)
+                            : 0u) +
+                           (kStageSf && tile == 0 && !gather_sf
+                                ? static_cast<uint32_t>(c.hidden_rows) *
+                                      latent_up_scale_columns(c)
+                                : 0u));
     }
 
-    __device__ static __forceinline__ void load_block(const Ctx& c, int tile,
-                                                      int buf) {
-        uint64_t* const bar = c.s_wbar + buf;
-        const bool with_sf = kStageSf && tile == 0;
+    __device__ static __forceinline__ void load_block_w(const Ctx& c, int tile,
+                                                        int buf) {
         if constexpr (Geometry::kStage != 0) {
-            constexpr int kWeightLd = Geometry::kLatentUpLd;
-            const int r =
-                int(c.tid & 31u) * int(Geometry::kWarps) + int(c.tid >> 5);
-            if (r < Geometry::kHiddenTileRows)
+            const uint32_t latent_size = latent_columns(c);
+            const int rows = tile_rows(c, tile);
+            const int r = static_cast<int>(c.tid & 31u) *
+                              static_cast<int>(Geometry::kWarps) +
+                          static_cast<int>(c.tid >> 5);
+            if (r < rows) {
+                const uint32_t output_row =
+                    static_cast<uint32_t>(row0(c)) +
+                    static_cast<uint32_t>(tile) * Geometry::kHiddenTileRows +
+                    static_cast<uint32_t>(r);
                 bulk_g2s(
-                    c.s_wstage + buf * Geometry::kStageBufferBytes +
+                    s_wstage(c) + buf * Geometry::kStageBufferBytes +
                         r * (Geometry::kStageLd + Geometry::kWStagePad),
                     reinterpret_cast<const uint8_t*>(c.p.latent_up_weight) +
-                        (row0(c) + int64_t(tile) * Geometry::kHiddenTileRows +
-                         r) *
-                            kWeightLd,
-                    kWeightLd, bar);
+                        static_cast<uint64_t>(output_row) * latent_size,
+                    latent_size, s_wbar(c) + buf);
+            }
         }
-        if (!with_sf) return;
+    }
+
+    __device__ static __forceinline__ void load_sf(const Ctx& c) {
+        if constexpr (!kStageSf) return;
+        uint8_t* const sf_dst = s_sf(c);
         if (gathers_sf(c)) {
-            constexpr int kGroups = Geometry::kScaleCols;
-            constexpr int kAtomBytes = (Geometry::kSfAtomGroups / 4) * 512;
+            const uint32_t scale_columns = latent_up_scale_columns(c);
+            const uint32_t atom_bytes = latent_up_sf_atom_bytes(c);
             const auto* sf =
                 reinterpret_cast<const uint8_t*>(c.p.latent_up_weight_scale);
             const bool atom =
                 c.p.layouts.latent_up_scale == ScaleLayout::kSfAtom;
 #pragma unroll 1
-            for (int i = int(c.tid); i < Geometry::kHiddenRows * kSfStride;
-                 i += int(Geometry::kThreads)) {
-                const int r = i / kSfStride;
-                const int64_t row = row0(c) + r;
-                const int g = i % kSfStride;
+            for (uint32_t i = c.tid; i < c.hidden_rows * kSfStride;
+                 i += Geometry::kThreads) {
+                const uint32_t r = i / kSfStride;
+                const uint32_t row =
+                    static_cast<uint32_t>(row0(c)) + static_cast<uint32_t>(r);
+                const uint32_t g = i % kSfStride;
                 std::uint8_t s = 0;
-                if (g < kGroups) {
-                    s = atom ? sf[(row / 128) * kAtomBytes +
-                                  sf_atom_offset(uint32_t(row % 128),
-                                                 uint32_t(g))]
-                             : sf[row * kGroups + g];
+                if (g < scale_columns) {
+                    s = atom
+                            ? sf[static_cast<uint64_t>(row / 128) * atom_bytes +
+                                 sf_atom_offset(
+                                     static_cast<uint32_t>(row % 128),
+                                     static_cast<uint32_t>(g))]
+                            : sf[static_cast<uint64_t>(row) * scale_columns +
+                                 g];
                 }
-                c.s_sf[i] = s;
+                sf_dst[i] = s;
             }
         } else if (c.tid == 0u) {
-            bulk_g2s(c.s_sf,
-                     c.p.latent_up_weight_scale + row0(c) * (LatentSize / 32),
-                     Geometry::kSmemSfBytes, bar);
+            bulk_g2s(sf_dst,
+                     c.p.latent_up_weight_scale +
+                         row0(c) * latent_up_scale_columns(c),
+                     static_cast<uint32_t>(c.hidden_rows) *
+                         latent_up_scale_columns(c),
+                     s_wbar(c));
         }
     }
 
     __device__ static __forceinline__ void zero_stage_padding(const Ctx& c) {
-        if constexpr (Geometry::kStage != 0 &&
-                      Geometry::kStageLd > Geometry::kLatentUpLd) {
-            constexpr int kPaddingVectors =
-                (Geometry::kStageLd - Geometry::kLatentUpLd) / kVectorBytes;
+        if constexpr (Geometry::kStage != 0) {
+            const uint32_t padding_vectors =
+                c.p.tail_runtime.stage_padding_vectors;
+            if (padding_vectors == 0u) return;
             constexpr int kRowStride =
                 Geometry::kStageLd + Geometry::kWStagePad;
-            for (int i = int(c.tid);
-                 i < Geometry::kNumStageBuffers * Geometry::kHiddenTileRows *
-                         kPaddingVectors;
-                 i += int(Geometry::kThreads)) {
-                const int row = i / kPaddingVectors;
-                const int j = i % kPaddingVectors;
-                const int buf = row / Geometry::kHiddenTileRows;
-                const int r = row % Geometry::kHiddenTileRows;
-                *reinterpret_cast<uint4*>(
-                    c.s_wstage + buf * Geometry::kStageBufferBytes +
-                    r * kRowStride + Geometry::kLatentUpLd + j * kVectorBytes) =
-                    make_uint4(0u, 0u, 0u, 0u);
+            const int stage_buffers = c.num_tiles < Geometry::kMaxStageBuffers
+                                          ? c.num_tiles
+                                          : Geometry::kMaxStageBuffers;
+            const uint32_t lane_index = c.tid & 31u;
+            const uint32_t warp_index = c.tid >> 5;
+            for (int buf = 0; buf < stage_buffers; ++buf) {
+#pragma unroll
+                for (uint32_t row = lane_index; row < Geometry::kHiddenTileRows;
+                     row += WarpRole::kThreadsPerWarp) {
+                    for (uint32_t vector_index = warp_index;
+                         vector_index < padding_vectors;
+                         vector_index += Geometry::kWarps) {
+                        *reinterpret_cast<uint4*>(
+                            s_wstage(c) + buf * Geometry::kStageBufferBytes +
+                            row * kRowStride + c.p.problem_size.latent_size +
+                            vector_index * kVectorBytes) =
+                            make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
             }
         }
     }
 
     __device__ static __forceinline__ void stage_weights(const Ctx& c) {
         if constexpr (kStaged) {
-            if (c.tid < uint32_t(Geometry::kNumStageBuffers)) {
-                mbar_init_1(c.s_wbar + c.tid);
-                arm_block(c, int(c.tid), int(c.tid));
+            const uint32_t stage_buffers =
+                c.num_tiles < Geometry::kMaxStageBuffers
+                    ? static_cast<uint32_t>(c.num_tiles)
+                    : static_cast<uint32_t>(Geometry::kMaxStageBuffers);
+            if (c.tid < stage_buffers) {
+                mbar_init_1(s_wbar(c) + c.tid);
+                arm_block(c, static_cast<int>(c.tid), static_cast<int>(c.tid));
             }
             zero_stage_padding(c);
             WarpRole::sync_calc_threads();
-#pragma unroll
-            for (int b = 0; b < Geometry::kNumStageBuffers; ++b)
-                load_block(c, b, b);
+            load_block_w(c, 0, 0);
+            load_sf(c);
+            if (c.num_tiles >= 2) load_block_w(c, 1, 1);
             if (kStageSf && gathers_sf(c)) WarpRole::sync_calc_threads();
         }
     }
@@ -587,283 +684,335 @@ struct TailGroup {
         z.fill(__nv_bfloat162{get_pos_zero<__nv_bfloat16>(),
                               get_pos_zero<__nv_bfloat16>()});
 #pragma unroll
-        for (int i = 0;
-             i < (kXBufferVectorsPerCta + int(Geometry::kThreads) - 1) /
-                     int(Geometry::kThreads);
+        for (int i = 0; i < (kXBufferVectorsPerCta +
+                             static_cast<int>(Geometry::kThreads) - 1) /
+                                static_cast<int>(Geometry::kThreads);
              ++i) {
-            const int v = int(c.tid) + i * int(Geometry::kThreads);
-            const int idx = int(c.cta) * kXBufferVectorsPerCta + v;
-            if (v < kXBufferVectorsPerCta && idx < kXBufferVectors)
-                st_global_16B(
-                    z, c.xbuf + int64_t(c.launch_parity ^ 1) * kXBufferBytes,
-                    idx);
+            const uint32_t vector_index =
+                c.tid + static_cast<uint32_t>(i) * Geometry::kThreads;
+            const uint32_t idx = c.cta * kXBufferVectorsPerCta + vector_index;
+            if (vector_index < kXBufferVectorsPerCta &&
+                idx < xbuf_total_vectors(c))
+                st_global_16B(z,
+                              c.p.tail_runtime.xbuf +
+                                  static_cast<uint32_t>(c.launch_parity ^ 1) *
+                                      xbuf_parity_bytes(c),
+                              idx);
         }
     }
 
+    template <class Input>
     __device__ static __forceinline__ void normalize_and_publish(
-        const Ctx& c, const Input& input) {
-        const P& p = c.p;
-        const uint32_t tid = c.tid;
+        const P& p, const Input& input, uint32_t tid, uint8_t* scratch,
+        uint32_t launch_parity) {
         float sq = 0.f;
 #pragma unroll
-        for (int i = 0; i < kLatentVectorsPerThread; ++i) {
-            const int v = int(tid) + i * int(Geometry::kThreads);
-            if (v >= kLatentVectors) continue;
+        for (int i = 0; i < Input::kVectorsPerThread; ++i) {
+            const uint32_t vec =
+                tid + static_cast<uint32_t>(i * Geometry::kThreads);
+            if (vec >= p.tail_runtime.latent_vector_count) continue;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const auto f = cast<float2>(input.latent[i][j]);
-                const float a = float(__nv_bfloat16(f.x));
-                const float b = float(__nv_bfloat16(f.y));
-                sq += a * a + b * b;
+                const auto value = cast<float2>(input.latent[i][j]);
+                sq += value.x * value.x + value.y * value.y;
             }
         }
         sq = warp_reduce_sum(sq);
-        if ((tid & 31) == 0) c.s_warp[tid >> 5] = sq;
+        auto* const warp_sums =
+            reinterpret_cast<float*>(scratch + Geometry::kSmemWarp);
+        if ((tid & 31u) == 0u) warp_sums[tid >> 5] = sq;
         WarpRole::sync_calc_threads();
+
         float total = 0.f;
 #pragma unroll
-        for (int w = 0; w < Geometry::kWarps; ++w) total += c.s_warp[w];
-        const float inv = rsqrtf(total / float(LatentSize) + p.tail_eps);
+        for (int warp = 0; warp < Geometry::kWarps; ++warp)
+            total += warp_sums[warp];
+        const float inv =
+            rsqrtf(total * p.tail_runtime.inverse_latent_size + p.tail_eps);
+
+        uint8_t* const xbuf = p.tail_runtime.xbuf +
+                              static_cast<uint64_t>(launch_parity & 1u) *
+                                  p.tail_runtime.xbuf_parity_bytes +
+                              input.token * p.tail_runtime.xbuf_row_bytes;
 #pragma unroll
-        for (int i = 0; i < kLatentVectorsPerThread; ++i) {
-            const int v = int(tid) + i * int(Geometry::kThreads);
-            if (v >= kLatentVectors) continue;
+        for (int i = 0; i < Input::kVectorsPerThread; ++i) {
+            const uint32_t vec =
+                tid + static_cast<uint32_t>(i * Geometry::kThreads);
+            if (vec >= p.tail_runtime.latent_vector_count) continue;
             Vec16 normed;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const auto x = cast<float2>(input.latent[i][j]);
-                const auto g = cast<float2>(input.norm_weight[i][j]);
+                const auto value = cast<float2>(input.latent[i][j]);
+                const auto weight = cast<float2>(input.norm_weight[i][j]);
                 normed[j] = cast<__nv_bfloat162>(
-                    float2{x.x * inv * g.x, x.y * inv * g.y});
+                    float2{value.x * inv * weight.x, value.y * inv * weight.y});
             }
-            uint4 h;
-            uint32_t* hw = reinterpret_cast<uint32_t*>(&h);
+            uint4 half_values;
+            uint32_t* words = reinterpret_cast<uint32_t*>(&half_values);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const auto f = cast<float2>(normed[j]);
-                const __half2 h2 = __floats2half2_rn(f.x, f.y);
-                hw[j] = *reinterpret_cast<const uint32_t*>(&h2);
+                const auto value = cast<float2>(normed[j]);
+                const __half2 half = __floats2half2_rn(value.x, value.y);
+                words[j] = *reinterpret_cast<const uint32_t*>(&half);
             }
-            Vec16 pv = *reinterpret_cast<const Vec16*>(&h);
-            // Each 32-bit word signals its own readiness to CTAs on this GPU.
-            sanitize(pv);
-            st_relaxed_gpu_16B(
-                pv,
-                c.xbuf + (int64_t(c.launch_parity) * MaxTokens + input.token) *
-                             (LatentSize * 2),
-                v);
+            Vec16 published = *reinterpret_cast<const Vec16*>(&half_values);
+            sanitize(published);
+            st_relaxed_gpu_16B(published, xbuf, vec);
         }
     }
 
     __device__ static __forceinline__ void gather_latent_group(const Ctx& c) {
-        const auto* xbuf =
-            c.xbuf +
-            (int64_t(c.launch_parity) * MaxTokens + c.t0) * (LatentSize * 2);
-#pragma unroll
-        for (int iter = 0; iter < kLatentVectorsPerThread; ++iter) {
-            const int vec_idx = int(c.tid) + iter * int(Geometry::kThreads);
-            if (vec_idx >= kLatentVectors) continue;
-            uint4 rows[Geometry::kTokensPerGroup]{};
-            bool ready;
+        static_assert(Geometry::kWarps % Geometry::kTokensPerGroup == 0);
+        constexpr uint32_t kThreadsPerRow =
+            Geometry::kThreads / Geometry::kTokensPerGroup;
+        constexpr uint32_t kVectors =
+            kLatentVectorsPerThread * Geometry::kTokensPerGroup;
+        const uint32_t row = c.tid / kThreadsPerRow;
+        const uint32_t token = c.t0 + row;
+        const uint32_t first = c.tid % kThreadsPerRow;
+        uint4 values[kVectors]{};
+        if (token < c.m) {
+            const uint8_t* const xbuf = c.p.tail_runtime.xbuf +
+                                        c.launch_parity * xbuf_parity_bytes(c) +
+                                        token * xbuf_row_bytes(c);
+            bool waiting;
             do {
+                waiting = false;
 #pragma unroll
-                for (int row = 0; row < Geometry::kTokensPerGroup; ++row) {
-                    if (c.t0 + row < c.m) {
-                        ld_relaxed_gpu_16B(
-                            rows[row], xbuf + row * (LatentSize * 2), vec_idx);
-                    }
+                for (uint32_t index = 0; index < kVectors; ++index) {
+                    const uint32_t vector = first + index * kThreadsPerRow;
+                    if (vector < c.p.tail_runtime.latent_vector_count)
+                        ld_relaxed_gpu_16B(values[index], xbuf, vector);
                 }
-                ready = true;
 #pragma unroll
-                for (int row = 0; row < Geometry::kTokensPerGroup; ++row) {
-                    const auto& value = rows[row];
-                    ready &=
-                        (c.t0 + row >= c.m) | ((value.x != 0) & (value.y != 0) &
-                                               (value.z != 0) & (value.w != 0));
+                for (uint32_t index = 0; index < kVectors; ++index) {
+                    const uint32_t vector = first + index * kThreadsPerRow;
+                    const uint4 data = values[index];
+                    if (vector < c.p.tail_runtime.latent_vector_count)
+                        waiting |= (data.x == 0) | (data.y == 0) |
+                                   (data.z == 0) | (data.w == 0);
                 }
-            } while (!ready);
+            } while (waiting);
+        }
+        auto* dst = reinterpret_cast<uint4*>(s_x(c) + row * Geometry::kXStride);
 #pragma unroll
-            for (int row = 0; row < Geometry::kTokensPerGroup; ++row) {
-                *reinterpret_cast<uint4*>(c.s_x + row * Geometry::kXStride +
-                                          vec_idx * kElementsPerVector) =
-                    rows[row];
-            }
+        for (uint32_t index = 0; index < kVectors; ++index) {
+            dst[first + index * kThreadsPerRow] = values[index];
         }
     }
 
-    __device__ static __forceinline__ uint32_t combine_vec(const Ctx& c,
-                                                           uint32_t j) {
-        if (j < Geometry::kOwnedOutputVectors) return c.own_beg + j;
-        const uint32_t q = c.non_beg + (j - Geometry::kOwnedOutputVectors);
-        return q < c.shard_beg ? q : q + Geometry::Chunks::kVectorsPerShard;
+    struct OutputPlan {
+        uint32_t own_hv;
+        uint32_t non_beg;
+        uint32_t per;
+        bool prefetch_shared;
+    };
+
+    __device__ static __forceinline__ OutputPlan
+    make_output_plan(const Ctx& c) {
+        const uint32_t own_hv =
+            static_cast<uint32_t>(c.hidden_rows / kElementsPerVector);
+        const uint32_t non_beg =
+            c.p.tail_runtime.non_owned_start_vector(c.grank);
+        const uint32_t non_own_hv =
+            c.p.tail_runtime.non_owned_vector_count(c.grank);
+        const uint32_t per = own_hv + non_own_hv;
+        return OutputPlan{
+            own_hv, non_beg, per,
+            static_cast<uint32_t>(Geometry::kTokensPerGroup) * per <=
+                static_cast<uint32_t>(Geometry::kThreads)};
     }
 
-    // Load this CTA's slice of the partial shared expert output so the load
-    // overlaps the latent_up GEMV.
+    __device__ static __forceinline__ uint32_t
+    output_vec(const Ctx& c, const OutputPlan& plan, uint32_t j) {
+        if (j < plan.own_hv) return c.own_beg + j;
+        const uint32_t q = plan.non_beg + (j - plan.own_hv);
+        const uint32_t shard_vectors = c.p.tail_runtime.rank_shard_vector_count;
+        const uint32_t shard_start = c.p.tail_runtime.rank_shard_start_vector;
+        return q < shard_start ? q : q + shard_vectors;
+    }
+
+    __device__ static __forceinline__ void decode_output_idx(uint32_t i,
+                                                             uint32_t per,
+                                                             uint32_t& tt,
+                                                             uint32_t& j) {
+        tt = i / per;
+        j = i - tt * per;
+    }
+
+    // Prefetch the shared output.
     __device__ static __forceinline__ Vec16 prefetch_shared(const Ctx& c) {
-        Vec16 vpre{};
-        if constexpr (kPrefetchShared) {
-            if (c.tid < Geometry::kTokensPerGroup * kOutputVectorsPerToken) {
-                const uint32_t tt = c.tid / kOutputVectorsPerToken;
-                const uint32_t j = c.tid % kOutputVectorsPerToken;
-                if (c.t0 + tt < c.m)
-                    ld_global_16B(vpre,
-                                  c.shared + int64_t(c.t0 + tt) * HiddenSize,
-                                  combine_vec(c, j));
+        Vec16 vpre;
+        const OutputPlan plan = make_output_plan(c);
+        if (plan.prefetch_shared &&
+            c.tid <
+                static_cast<uint32_t>(Geometry::kTokensPerGroup) * plan.per) {
+            uint32_t tt;
+            uint32_t j;
+            decode_output_idx(c.tid, plan.per, tt, j);
+            if (c.t0 + tt < c.m) {
+                ld_global_16B(vpre,
+                              c.shared + static_cast<int64_t>(c.t0 + tt) *
+                                             hidden_columns(c),
+                              output_vec(c, plan, j));
             }
         }
         return vpre;
     }
 
     __device__ static __forceinline__ void gemv_output_tile(const Ctx& c,
-                                                            const uint16_t* s_x,
+                                                            const uint16_t* sx,
+                                                            float* part_base,
                                                             int tile, int buf) {
         const P& p = c.p;
-        constexpr int kWeightLd = Geometry::kLatentUpLd;
+        const int latent_size = static_cast<int>(latent_columns(c));
+        const int scale_columns = static_cast<int>(latent_up_scale_columns(c));
         constexpr int kWStride = Geometry::kStageLd + Geometry::kWStagePad;
         const uint8_t* w_global =
             reinterpret_cast<const uint8_t*>(p.latent_up_weight) +
-            (row0(c) + int64_t(tile) * Geometry::kHiddenTileRows) * kWeightLd;
-        const uint8_t* s_w = c.s_wstage + buf * Geometry::kStageBufferBytes;
-        const int grow = int(row0(c)) + tile * Geometry::kHiddenTileRows;
-        float* const part = c.s_part + tile * Geometry::kHiddenTileRows;
+            (row0(c) + static_cast<int64_t>(tile) * Geometry::kHiddenTileRows) *
+                latent_size;
+        const uint8_t* s_w = s_wstage(c) + buf * Geometry::kStageBufferBytes;
+        const int grow =
+            static_cast<int>(row0(c)) + tile * Geometry::kHiddenTileRows;
+        const int rows = tile_rows(c, tile);
+        const int H = static_cast<int>(hidden_columns(c));
+        float* const part = part_base + tile * (Geometry::kKSplitCount *
+                                                Geometry::kTokensPerGroup *
+                                                Geometry::kHiddenTileRows);
         const uint32_t warp = c.tid >> 5;
         const uint32_t lane = c.tid & 31;
         if constexpr (Geometry::kMxfp8) {
             const uint8_t* sf =
-                c.s_sf + tile * Geometry::kHiddenTileRows * kSfStride;
+                s_sf(c) + tile * Geometry::kHiddenTileRows * kSfStride;
             if constexpr (Geometry::kStage != 0) {
-                run_mma_gemv<Mxfp8, Geometry, Geometry::kPaddedLatentSize, true,
-                             Geometry::kPaddedLatentSize, LatentSize>(
-                    nullptr, sf, s_x, s_w, part, Geometry::kXStride, kWStride,
-                    warp, lane, grow);
+                run_mma_gemv<Mxfp8, Geometry, true>(
+                    nullptr, sf, sx, s_w, part, Geometry::kXStride, kWStride,
+                    warp, lane, grow, rows, Geometry::kHiddenTileRows, H,
+                    latent_size, scale_columns);
             } else {
-                run_mma_gemv<Mxfp8, Geometry, Geometry::kPaddedLatentSize,
-                             false, kWeightLd, LatentSize>(
-                    w_global, sf, s_x, nullptr, part, Geometry::kXStride, 0,
-                    warp, lane, grow);
+                run_mma_gemv<Mxfp8, Geometry, false>(
+                    w_global, sf, sx, nullptr, part, Geometry::kXStride, 0,
+                    warp, lane, grow, rows, Geometry::kHiddenTileRows, H,
+                    latent_size, scale_columns);
             }
         } else {
             const float* sf = p.latent_up_weight_scale;
             if constexpr (Geometry::kStage != 0) {
-                run_mma_gemv<Fp8Block128, Geometry, Geometry::kPaddedLatentSize,
-                             true, Geometry::kPaddedLatentSize, LatentSize>(
-                    nullptr, sf, s_x, s_w, part, Geometry::kXStride, kWStride,
-                    warp, lane, grow);
+                run_mma_gemv<Fp8Block128, Geometry, true>(
+                    nullptr, sf, sx, s_w, part, Geometry::kXStride, kWStride,
+                    warp, lane, grow, rows, Geometry::kHiddenTileRows, H,
+                    latent_size, scale_columns);
             } else {
-                run_mma_gemv<Fp8Block128, Geometry, Geometry::kPaddedLatentSize,
-                             false, kWeightLd, LatentSize>(
-                    w_global, sf, s_x, nullptr, part, Geometry::kXStride, 0,
-                    warp, lane, grow);
+                run_mma_gemv<Fp8Block128, Geometry, false>(
+                    w_global, sf, sx, nullptr, part, Geometry::kXStride, 0,
+                    warp, lane, grow, rows, Geometry::kHiddenTileRows, H,
+                    latent_size, scale_columns);
             }
         }
     }
 
     __device__ static __forceinline__ void latent_up_gemv(const Ctx& c) {
-        const uint16_t* s_x = reinterpret_cast<const uint16_t*>(c.s_x);
+        const uint16_t* sx = reinterpret_cast<const uint16_t*>(s_x(c));
+        float* const part_base = s_part(c);
+        const uint32_t num_tiles = c.num_tiles;
 #pragma unroll 1
-        for (int tile = 0; tile < Geometry::kNumHiddenTiles; ++tile) {
-            const int buf = tile % Geometry::kNumStageBuffers;
+        for (uint32_t tile = 0; tile < num_tiles; ++tile) {
+            const uint32_t buf = tile & 1u;
             if constexpr (kStaged) {
-                mbar_wait_parity(
-                    c.s_wbar + buf,
-                    uint32_t(tile / Geometry::kNumStageBuffers) & 1u);
+                mbar_wait_parity(s_wbar(c) + buf,
+                                 static_cast<uint32_t>(tile >> 1) & 1u);
             }
-            gemv_output_tile(c, s_x, tile, buf);
-            if (tile + Geometry::kNumStageBuffers < Geometry::kNumHiddenTiles) {
-                // Refill `buf` once every warp is done with it. Arming ahead
-                // of the sync is safe: only the copies after it complete the
-                // phase.
-                if (c.tid == 0u)
-                    arm_block(c, tile + Geometry::kNumStageBuffers, buf);
-                WarpRole::sync_calc_threads();
-                load_block(c, tile + Geometry::kNumStageBuffers, buf);
+            gemv_output_tile(c, sx, part_base, tile, buf);
+            if (tile + Geometry::kMaxStageBuffers < num_tiles) {
+                if constexpr (Geometry::kStage != 0) {
+                    if (c.tid == 0u)
+                        arm_block_w(c, tile + Geometry::kMaxStageBuffers, buf);
+                    WarpRole::sync_calc_threads();
+                    load_block_w(c, tile + Geometry::kMaxStageBuffers, buf);
+                }
             }
         }
         WarpRole::sync_calc_threads();
-        for (int i = c.tid;
-             i < Geometry::kTokensPerGroup * Geometry::kHiddenRows;
-             i += Geometry::kThreads) {
+        float* const col_base = s_col(c);
+        constexpr uint32_t kTileElements =
+            Geometry::kTokensPerGroup * Geometry::kHiddenTileRows;
+        const uint32_t n = Geometry::kTokensPerGroup * c.padded_rows;
+#pragma unroll 1
+        for (uint32_t i = c.tid; i < n; i += Geometry::kThreads) {
+            const uint32_t part_index =
+                (i / kTileElements) * (Geometry::kKSplitCount * kTileElements) +
+                i % kTileElements;
             float a = 0.f;
 #pragma unroll
             for (int ks = 0; ks < Geometry::kKSplitCount; ++ks) {
-                a += c.s_part[ks * (Geometry::kTokensPerGroup *
-                                    Geometry::kHiddenRows) +
-                              i];
+                a += part_base[part_index + ks * kTileElements];
             }
-            c.s_col[i] = a;
+            col_base[i] = a;
         }
         WarpRole::sync_calc_threads();
     }
 
-    // Add this CTA's latent_up results to the rank's partial shared expert
-    // output, AllReduce the sums over the ranks and store the output.
+    // Combine latent_up results with shared output and AllReduce.
     __device__ static __forceinline__ void combine_allreduce(
         const Ctx& c, const Vec16& vpre) {
         const P& p = c.p;
-        for (uint32_t i = c.tid;
-             i < Geometry::kTokensPerGroup * kOutputVectorsPerToken;
-             i += Geometry::kThreads) {
-            const uint32_t tt = i / kOutputVectorsPerToken;
-            const uint32_t j = i % kOutputVectorsPerToken;
+        const uint32_t H = hidden_columns(c);
+        const OutputPlan plan = make_output_plan(c);
+        const float* const col_base = s_col(c);
+        const uint32_t total =
+            static_cast<uint32_t>(Geometry::kTokensPerGroup) * plan.per;
+#pragma unroll 1
+        for (uint32_t i = c.tid; i < total;
+             i += static_cast<uint32_t>(Geometry::kThreads)) {
+            uint32_t tt;
+            uint32_t j;
+            decode_output_idx(i, plan.per, tt, j);
             const uint32_t t = c.t0 + tt;
             if (t >= c.m) continue;
-            const bool owned = j < Geometry::kOwnedOutputVectors;
-            const uint32_t hv = combine_vec(c, j);
-            Vec16 v{};
-            if constexpr (kPrefetchShared) {
+            const bool owned = j < plan.own_hv;
+            const uint32_t hv = output_vec(c, plan, j);
+            Vec16 v;
+            if (plan.prefetch_shared) {
                 v = vpre;
             } else {
-                ld_global_16B(v, c.shared + int64_t(t) * HiddenSize, hv);
+                ld_global_16B(v, c.shared + static_cast<int64_t>(t) * H, hv);
             }
             if (owned) {
+                const uint32_t row =
+                    j * static_cast<uint32_t>(kElementsPerVector);
+                const float* col = col_base +
+                                   (row / Geometry::kHiddenTileRows *
+                                        Geometry::kTokensPerGroup +
+                                    tt) *
+                                       Geometry::kHiddenTileRows +
+                                   row % Geometry::kHiddenTileRows;
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const auto a = cast<float2>(v[e]);
-                    v[e] = cast<__nv_bfloat162>(float2{
-                        a.x + c.s_col[tt * Geometry::kHiddenRows +
-                                      j * kElementsPerVector + 2 * e],
-                        a.y + c.s_col[tt * Geometry::kHiddenRows +
-                                      j * kElementsPerVector + 2 * e + 1]});
+                    v[e] = cast<__nv_bfloat162>(
+                        float2{a.x + col[2 * e], a.y + col[2 * e + 1]});
                 }
             }
-            if constexpr (TpSize == 1) {
-                // One rank: the AllReduce is the identity. Its fp32 sum turns
-                // -0.0 into +0.0, so do the same to keep the output bits.
-#pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const auto a = cast<float2>(v[e]);
-                    v[e] = cast<__nv_bfloat162>(float2{0.f + a.x, 0.f + a.y});
-                }
-            } else {
-                v = OneShotAllReduce<Geometry>::push_reduce(
-                    p, v, Reduction::kOutput, c.launch_parity, t, hv);
-            }
-            st_global_16B(v, p.tail_out + int64_t(t) * HiddenSize, hv);
+            v = OneShotAllReduce<Geometry>::push_reduce(
+                p, v, Reduction::kOutput, c.launch_parity, t, H, hv);
+            st_global_16B(v, p.tail_out + static_cast<int64_t>(t) * H, hv);
         }
     }
 
-    __device__ static __forceinline__ void zero_x_padding(const Ctx& c) {
-        if constexpr (kPaddedLatentVectors > kLatentVectors) {
-#pragma unroll
-            for (int r = 0; r < Geometry::kTokensPerGroup; ++r) {
-                for (int v = kLatentVectors + int(c.tid);
-                     v < kPaddedLatentVectors; v += int(Geometry::kThreads)) {
-                    *reinterpret_cast<uint4*>(
-                        reinterpret_cast<uint8_t*>(
-                            &c.s_x[r * Geometry::kXStride]) +
-                        v * kVectorBytes) = make_uint4(0u, 0u, 0u, 0u);
-                }
-            }
-        }
-    }
+    __device__ static __forceinline__ void run(
+        const P& p, const DataType::ElementOut* shared, uint32_t cta,
+        uint32_t tid, uint8_t* scratch, uint32_t launch_parity) {
+        const Ctx c = make_ctx(p, shared, cta, tid, scratch, launch_parity);
+        const bool active = c.t0 < c.m;
+        if (active && c.num_tiles > 0) stage_weights(c);
+        clear_xbuf(c);
+        if (!active) return;
 
-    __device__ static __forceinline__ void run_latent_up(const Ctx& c) {
-        zero_x_padding(c);
+        const Vec16 vpre = prefetch_shared(c);
         gather_latent_group(c);
         WarpRole::sync_calc_threads();
-        const Vec16 vpre = prefetch_shared(c);
-        latent_up_gemv(c);
+        if (c.num_tiles > 0) latent_up_gemv(c);
         combine_allreduce(c, vpre);
     }
 };

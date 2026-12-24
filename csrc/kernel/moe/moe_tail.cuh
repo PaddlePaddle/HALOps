@@ -20,23 +20,175 @@
 
 namespace halops::moe {
 
-// Partition the hidden dimension into whole 16B vectors.
-template <int HiddenSize, int TpSize, int CtasPerGroup>
+// Partition hidden rows into whole 16-row MMA chunks.
+template <int TpSize, int CtasPerGroup>
 struct OutputChunkLayout {
-    static_assert(HiddenSize % kElementsPerVector == 0,
-                  "hidden size must contain whole 16B vectors");
+    static_assert(TpSize > 0 && CtasPerGroup > 0,
+                  "chunk counts must be positive");
     static constexpr int kChunks = TpSize * CtasPerGroup;
-    static constexpr int kChunkRows = HiddenSize / kChunks;
-    static constexpr int kVectorsPerChunk = kChunkRows / kElementsPerVector;
-    static constexpr int kVectorsPerShard = CtasPerGroup * kVectorsPerChunk;
-    static_assert(HiddenSize % kChunks == 0 && kChunkRows % 16 == 0,
-                  "each Hidden chunk must be a multiple of 16 rows");
+    static constexpr int kChunkRowGran = 16;
+    static constexpr int kVecsPerGran = kChunkRowGran / kElementsPerVector;
+    static_assert(kChunkRowGran % kElementsPerVector == 0,
+                  "each 16-row MMA granule must contain whole 16B vectors");
 
-    __host__ __device__ static constexpr int chunk_start(int c) {
-        return c * kVectorsPerChunk;
+    __host__ __device__ static constexpr int total_grans(int H) {
+        return H / kChunkRowGran;
     }
-    __host__ __device__ static constexpr int shard_start(int rank) {
-        return rank * kVectorsPerShard;
+
+    __host__ __device__ static constexpr int chunk_start(int H, int c) {
+        const int g = total_grans(H);
+        const int base = g / kChunks;
+        const int rem = g % kChunks;
+        return (c * base + (c < rem ? c : rem)) * kVecsPerGran;
+    }
+
+    __host__ __device__ static constexpr int chunk_vecs(int H, int c) {
+        const int g = total_grans(H);
+        const int base = g / kChunks;
+        const int rem = g % kChunks;
+        return (base + (c < rem ? 1 : 0)) * kVecsPerGran;
+    }
+
+    __host__ __device__ static constexpr int chunk_rows(int H, int c) {
+        return chunk_vecs(H, c) * kElementsPerVector;
+    }
+
+    __host__ __device__ static constexpr int shard_start(int H, int rank) {
+        return chunk_start(H, rank * CtasPerGroup);
+    }
+
+    __host__ __device__ static constexpr int shard_vecs(int H, int rank) {
+        return chunk_start(H, (rank + 1) * CtasPerGroup) -
+               chunk_start(H, rank * CtasPerGroup);
+    }
+
+    __host__ __device__ static constexpr int non_own_start(int H, int rank,
+                                                           int grank) {
+        const int total_non = H / kElementsPerVector - shard_vecs(H, rank);
+        const int base = total_non / CtasPerGroup;
+        const int rem = total_non % CtasPerGroup;
+        return grank * base + (grank < rem ? grank : rem);
+    }
+
+    __host__ __device__ static constexpr int non_own_vecs(int H, int rank,
+                                                          int grank) {
+        const int total_non = H / kElementsPerVector - shard_vecs(H, rank);
+        const int base = total_non / CtasPerGroup;
+        const int rem = total_non % CtasPerGroup;
+        return base + (grank < rem ? 1 : 0);
+    }
+
+    __host__ __device__ static constexpr int max_chunk_rows(int H) {
+        const int g = total_grans(H);
+        return ((g + kChunks - 1) / kChunks) * kChunkRowGran;
+    }
+};
+
+template <typename Geometry>
+struct TailRuntime {
+    using ChunkLayout = typename Geometry::Chunks;
+
+    std::uint8_t* xbuf = nullptr;
+    std::uint8_t* local_mailbox = nullptr;
+    std::int64_t mailbox_rank_stride_bytes = 0;
+    std::int64_t mailbox_slot_stride_bytes = 0;
+    std::uint32_t base_chunk_granules = 0;
+    std::uint32_t chunks_with_extra_granule = 0;
+    std::uint32_t rank_shard_start_vector = 0;
+    std::uint32_t rank_shard_vector_count = 0;
+    std::uint32_t base_non_owned_vectors_per_group = 0;
+    std::uint32_t groups_with_extra_non_owned_vector = 0;
+    std::uint32_t latent_vector_count = 0;
+    std::uint32_t xbuf_row_bytes = 0;
+    std::uint32_t xbuf_parity_bytes = 0;
+    std::uint32_t xbuf_vector_count = 0;
+    std::uint32_t xbuf_vectors_per_cta = 0;
+    std::uint32_t latent_up_scale_columns = 0;
+    std::uint32_t latent_up_sf_atom_bytes = 0;
+    std::uint32_t stage_padding_vectors = 0;
+    float inverse_latent_size = 0.f;
+
+    constexpr TailRuntime() = default;
+
+    __host__ constexpr TailRuntime(std::uint32_t hidden_size,
+                                   std::uint32_t latent_size,
+                                   std::uint32_t tensor_parallel_rank,
+                                   std::uint8_t* local_mailbox_base) {
+        const int hidden_rows = static_cast<int>(hidden_size);
+        const int rank_index = static_cast<int>(tensor_parallel_rank);
+        const int total_hidden_granules = ChunkLayout::total_grans(hidden_rows);
+        const int shard_vector_count =
+            ChunkLayout::shard_vecs(hidden_rows, rank_index);
+        const int non_owned_vectors =
+            hidden_rows / kElementsPerVector - shard_vector_count;
+
+        xbuf = local_mailbox_base + Geometry::slot_region_bytes(hidden_rows);
+        local_mailbox = local_mailbox_base;
+        mailbox_rank_stride_bytes =
+            static_cast<std::int64_t>(Geometry::kMaxTokens) * hidden_rows * 2;
+        mailbox_slot_stride_bytes =
+            Geometry::kTpSize * mailbox_rank_stride_bytes;
+        base_chunk_granules = static_cast<std::uint32_t>(total_hidden_granules /
+                                                         ChunkLayout::kChunks);
+        chunks_with_extra_granule = static_cast<std::uint32_t>(
+            total_hidden_granules % ChunkLayout::kChunks);
+        rank_shard_start_vector = static_cast<std::uint32_t>(
+            ChunkLayout::shard_start(hidden_rows, rank_index));
+        rank_shard_vector_count =
+            static_cast<std::uint32_t>(shard_vector_count);
+        base_non_owned_vectors_per_group = static_cast<std::uint32_t>(
+            non_owned_vectors / Geometry::kCtasPerGroup);
+        groups_with_extra_non_owned_vector = static_cast<std::uint32_t>(
+            non_owned_vectors % Geometry::kCtasPerGroup);
+        latent_vector_count = latent_size / kElementsPerVector;
+        xbuf_row_bytes = latent_size * 2u;
+        xbuf_parity_bytes = Geometry::kMaxTokens * xbuf_row_bytes;
+        xbuf_vector_count = Geometry::kMaxTokens * latent_vector_count;
+        xbuf_vectors_per_cta =
+            (xbuf_vector_count + Geometry::kNumCtas - 1u) / Geometry::kNumCtas;
+        latent_up_scale_columns = latent_size / Geometry::kScaleBlock;
+        latent_up_sf_atom_bytes = ((latent_up_scale_columns + 3u) / 4u) * 512u;
+        stage_padding_vectors =
+            (static_cast<std::uint32_t>(Geometry::kStageLd) - latent_size) /
+            kVectorBytes;
+        inverse_latent_size =
+            latent_size == 0u ? 0.f : 1.f / static_cast<float>(latent_size);
+    }
+
+    __device__ __forceinline__ std::uint32_t chunk_start_vector(
+        std::uint32_t chunk_index) const {
+        const std::uint32_t extra_granules =
+            chunk_index < chunks_with_extra_granule ? chunk_index
+                                                    : chunks_with_extra_granule;
+        return (chunk_index * base_chunk_granules + extra_granules) *
+               ChunkLayout::kVecsPerGran;
+    }
+
+    __device__ __forceinline__ std::uint32_t chunk_vector_count(
+        std::uint32_t chunk_index) const {
+        return (base_chunk_granules +
+                (chunk_index < chunks_with_extra_granule ? 1u : 0u)) *
+               ChunkLayout::kVecsPerGran;
+    }
+
+    __device__ __forceinline__ std::uint32_t chunk_row_count(
+        std::uint32_t chunk_index) const {
+        return chunk_vector_count(chunk_index) * kElementsPerVector;
+    }
+
+    __device__ __forceinline__ std::uint32_t non_owned_start_vector(
+        std::uint32_t group_rank) const {
+        const std::uint32_t extra_vectors =
+            group_rank < groups_with_extra_non_owned_vector
+                ? group_rank
+                : groups_with_extra_non_owned_vector;
+        return group_rank * base_non_owned_vectors_per_group + extra_vectors;
+    }
+
+    __device__ __forceinline__ std::uint32_t non_owned_vector_count(
+        std::uint32_t group_rank) const {
+        return base_non_owned_vectors_per_group +
+               (group_rank < groups_with_extra_non_owned_vector ? 1u : 0u);
     }
 };
 
@@ -53,37 +205,32 @@ struct TailGeometryT {
     static constexpr int kMaxTokens = static_cast<int>(Dims::kNumTokens);
     static constexpr int kTokensPerGroup = Config::kTailTokensPerGroup;
     static constexpr int kCtasPerGroup = Config::kTailCtasPerGroup;
-    static constexpr int kThreads = Config::kTailThreads;
-    static constexpr std::uint32_t kWarps = kThreads / 32;
-    static constexpr int kLatentSize = static_cast<int>(Dims::kLatentSize);
-    static constexpr int kHiddenSize = static_cast<int>(Dims::kHiddenSize);
+    static constexpr std::uint32_t kWarps = WarpRole::kCalcWarpCount;
+    static constexpr int kThreads =
+        static_cast<int>(kWarps * WarpRole::kThreadsPerWarp);
+    static constexpr int kInputVectorsPerThread = 1;
+    static constexpr int kKTileCols =
+        kThreads * kInputVectorsPerThread * kElementsPerVector;
 
     static constexpr std::uint32_t kNumCtas =
         (kMaxTokens / kTokensPerGroup) * kCtasPerGroup;
-    static constexpr std::int64_t kSlotRegionBytes =
-        std::int64_t(2) * 2 * kTpSize * kMaxTokens * kHiddenSize * 2;
-    static constexpr std::int64_t kXbufRegionBytes =
-        std::int64_t(2) * kMaxTokens * kLatentSize * 2;
+    __host__ __device__ static constexpr std::int64_t xbuf_region_bytes(
+        std::uint32_t latent_size) {
+        return static_cast<std::int64_t>(2) * kMaxTokens * latent_size * 2;
+    }
 
-    // Output chunk layout and Round-A geometry.
-    using Chunks = OutputChunkLayout<kHiddenSize, kTpSize, kCtasPerGroup>;
-    static constexpr int kOwnedOutputVectors = Chunks::kVectorsPerChunk;
-    static constexpr int kNonOwnedOutputVectors =
-        (kTpSize - 1) * Chunks::kVectorsPerChunk;
-    static constexpr int kHiddenRows = Chunks::kChunkRows;
+    __host__ __device__ static constexpr std::int64_t slot_region_bytes(int H) {
+        return static_cast<std::int64_t>(2) * 2 * kTpSize * kMaxTokens * H * 2;
+    }
 
-    // Round-B Hidden/M decomposition.
+    // Output chunk layout.
+    using Chunks = OutputChunkLayout<kTpSize, kCtasPerGroup>;
+
+    // Hidden/M decomposition (fixed tile height, runtime tile count).
     static constexpr int kStage = Config::kTailStage;
-    static constexpr int kLatentUpLd = kLatentSize;
     static constexpr int kWStagePad = Config::kTailWStagePad;
-    static constexpr int kHiddenTileRows =
-        kStage != 0 ? (kHiddenRows % Config::kTailHiddenTileRows == 0
-                           ? Config::kTailHiddenTileRows
-                           : 16)
-                    : kHiddenRows;
-    static constexpr int kNumHiddenTiles = kHiddenRows / kHiddenTileRows;
-    static constexpr int kNumStageBuffers =
-        kTpSize == 1 || kNumHiddenTiles < 2 ? kNumHiddenTiles : 2;
+    static constexpr int kHiddenTileRows = Config::kTailHiddenTileRows;
+    static constexpr int kMaxStageBuffers = 2;
     static constexpr int kHiddenMmaTiles = kHiddenTileRows / 16;
     static constexpr int kKSplitCount =
         kHiddenMmaTiles >= static_cast<int>(kWarps)
@@ -94,7 +241,7 @@ struct TailGeometryT {
         (kTotalMmaWorkItems + static_cast<int>(kWarps) - 1) /
         static_cast<int>(kWarps);
 
-    // Round-B K/scale decomposition.
+    // K/scale decomposition.
     static constexpr int kSuperBlocksPerKChunk =
         Config::kTailSuperBlocksPerKChunk;
     static constexpr int kKSuperBlockSize = kTpSize == 1 ? 32 : 64;
@@ -103,18 +250,14 @@ struct TailGeometryT {
     static constexpr int kXPad = Config::kTailXPad;
     static constexpr int kKAlignment =
         kKSplitCount * kSuperBlocksPerKChunk * kKSuperBlockSize;
-    static constexpr int kPaddedLatentSize =
-        (kLatentSize + kKAlignment - 1) / kKAlignment * kKAlignment;
-    static constexpr int kXStride = kPaddedLatentSize + kXPad;
-    static constexpr int kScaleCols = kLatentSize / kScaleBlock;
-    static constexpr int kSfAtomGroups = (kScaleCols + 3) / 4 * 4;
-    static constexpr int kStageLd = kPaddedLatentSize;
-    static constexpr bool kSfBulk = kPaddedLatentSize == kLatentSize;
+    static constexpr int kXStride = kKTileCols + kXPad;
+    static constexpr int kStageLd = kKTileCols;
 
-    // Shared-memory layout.
+    // Shared-memory layout (fixed buffers + runtime-sized sf/part/col).
     static constexpr int kMaxStageSmemBytes = Config::kTailMaxStageSmemBytes;
     static constexpr std::uint32_t kPrefetchChunk = Config::kTailPrefetchChunk;
-    static constexpr std::uint32_t align_up(std::uint32_t v, std::uint32_t a) {
+    __host__ __device__ static constexpr std::uint32_t align_up(
+        std::uint32_t v, std::uint32_t a) {
         return (v + a - 1) / a * a;
     }
     static constexpr std::uint32_t kSmemWStage = 0;
@@ -122,57 +265,67 @@ struct TailGeometryT {
         static_cast<std::uint32_t>(
             stage_smem_bytes<kHiddenTileRows, kStageLd, kWStagePad>());
     static constexpr std::uint32_t kSmemWStageBytes =
-        kStage == 0 ? 0u : kNumStageBuffers * kStageBufferBytes;
+        kStage == 0 ? 0u : kMaxStageBuffers * kStageBufferBytes;
     static constexpr std::uint32_t kSmemWBar =
         align_up(kSmemWStage + kSmemWStageBytes, 16);
-    static constexpr std::uint32_t kSmemSf =
-        align_up(kSmemWBar + 8u * kNumStageBuffers, 16);
-    static constexpr std::uint32_t kSmemSfBytes =
-        kMxfp8
-            ? static_cast<std::uint32_t>(kHiddenRows) * (kPaddedLatentSize / 32)
-            : 0u;
     static constexpr std::uint32_t kSmemX =
-        align_up(kSmemSf + kSmemSfBytes, 16);
-    static constexpr std::uint32_t kSmemWarp =
-        align_up(kSmemX + std::uint32_t(kTokensPerGroup * kXStride) * 2, 16);
-    static constexpr std::uint32_t kSmemPart =
-        align_up(kSmemWarp + kWarps * 4, 16);
-    static constexpr std::uint32_t kSmemCol = align_up(
-        kSmemPart +
-            std::uint32_t(kKSplitCount * kTokensPerGroup * kHiddenRows) * 4,
+        align_up(kSmemWBar + 8u * kMaxStageBuffers, 16);
+    static constexpr std::uint32_t kSmemWarp = align_up(
+        kSmemX + static_cast<std::uint32_t>(kTokensPerGroup * kXStride) * 2,
         16);
-    static constexpr std::uint32_t kSmemBytes = align_up(
-        kSmemCol + std::uint32_t(kTokensPerGroup * kHiddenRows) * 4, 128);
+    static constexpr std::uint32_t kSmemSf =
+        align_up(kSmemWarp + kWarps * 4, 16);
 
-    static_assert(kHiddenSize % kElementsPerVector == 0 &&
-                      (kMxfp8 || kHiddenSize % kScaleBlock == 0),
-                  "hidden size must be 16B-vector aligned and, for block-wise "
-                  "FP8, a multiple "
-                  "of the scale block");
-    static_assert(kLatentSize <= kHiddenSize && kLatentSize % kScaleBlock == 0,
-                  "latent size must fit in hidden-size mailbox slots and be a "
-                  "multiple of the "
-                  "latent_up scale block (block-wise FP8: 128, MXFP8: 32)");
+    __host__ __device__ static constexpr std::uint32_t sf_bytes(
+        std::uint32_t padded_rows) {
+        return kMxfp8
+                   ? static_cast<std::uint32_t>(padded_rows) * (kKTileCols / 32)
+                   : 0u;
+    }
+    __host__ __device__ static constexpr std::uint32_t part_offset(
+        std::uint32_t padded_rows) {
+        return kSmemSf + sf_bytes(padded_rows);
+    }
+    __host__ __device__ static constexpr std::uint32_t col_offset(
+        std::uint32_t padded_rows) {
+        return part_offset(padded_rows) +
+               static_cast<std::uint32_t>(kKSplitCount * kTokensPerGroup *
+                                          padded_rows) *
+                   4u;
+    }
+    __host__ __device__ static constexpr std::uint32_t smem_bytes(int H) {
+        const int max_rows = Chunks::max_chunk_rows(H);
+        const int padded_rows =
+            ((max_rows + kHiddenTileRows - 1) / kHiddenTileRows) *
+            kHiddenTileRows;
+        return align_up(
+            col_offset(padded_rows) +
+                static_cast<std::uint32_t>(kTokensPerGroup * padded_rows) * 4u,
+            128u);
+    }
+
+    static_assert(kKTileCols % kKAlignment == 0 &&
+                      kKTileCols % kScaleBlock == 0,
+                  "the tail K tile must satisfy the MMA and scale alignment");
     static_assert(
         kMxfp8
             ? (kScaleBlock == 32 && kKSuperBlockSize % kScaleBlock == 0)
             : (kScaleBlock == 128 &&
                kSuperBlocksPerKChunk % (kScaleBlock / kKSuperBlockSize) == 0),
         "K splits must satisfy the quantization scale alignment");
-    static_assert(kHiddenRows % kHiddenTileRows == 0 &&
-                      kHiddenTileRows % 16 == 0,
-                  "passes must tile the CTA's rows in mma M tiles");
+    static_assert(kHiddenTileRows % 16 == 0 &&
+                      kHiddenTileRows % kElementsPerVector == 0,
+                  "passes must tile rows in 16-row mma M tiles");
     static_assert(kMaxTokens % kTokensPerGroup == 0,
                   "tail groups tile the token capacity");
-    static_assert(kThreads == static_cast<int>(WarpRole::kCalcWarpCount *
-                                               WarpRole::kThreadsPerWarp),
-                  "the tail runs on exactly the calc warps");
 };
 
 template <typename Dims>
-constexpr std::int64_t tail_region_bytes() {
-    return TailGeometryT<Dims>::kSlotRegionBytes +
-           TailGeometryT<Dims>::kXbufRegionBytes;
+constexpr std::int64_t tail_region_bytes(std::uint32_t hidden_size,
+                                         std::uint32_t latent_size) {
+    return TailGeometryT<Dims>::slot_region_bytes(
+               static_cast<int>(hidden_size)) +
+           TailGeometryT<Dims>::xbuf_region_bytes(latent_size);
 }
 
 }  // namespace halops::moe

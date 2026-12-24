@@ -15,9 +15,11 @@
 #pragma once
 
 #include <cutlass/array.h>
+#include <cutlass/fast_math.h>
 
 #include <cute/tensor.hpp>
 
+#include "kernel/moe/moe_cluster.cuh"
 #include "kernel/moe/moe_shared_storage.cuh"
 #include "kernel/moe/moe_tma.cuh"
 #include "kernel/moe/moe_traits.cuh"
@@ -42,11 +44,6 @@ struct GatedActFunctor {
         inv_linear_beta = (up_scale > 0.0f) ? (1.0f / up_scale) : 0.0f;
     }
 
-    // tanh(z) = 1 - 2/(1 + e^{2z}), safe at both saturating ends.
-    __device__ static __forceinline__ float fast_tanh(float z) {
-        return 1.0f - 2.0f / (1.0f + __expf(2.0f * z));
-    }
-
     // Combine one (gate, up) pair with the routing weight.
     __device__ __forceinline__ float operator()(float gate, float up,
                                                 float rw) const {
@@ -55,11 +52,12 @@ struct GatedActFunctor {
         } else {
             const float sigmoid_gate = 1.0f / (1.0f + __expf(-gate));
             const float capped_gate =
-                (beta > 0.0f) ? beta * fast_tanh(gate * inv_beta) * sigmoid_gate
-                              : gate * sigmoid_gate;
+                (beta > 0.0f)
+                    ? beta * cutlass::fast_tanh(gate * inv_beta) * sigmoid_gate
+                    : gate * sigmoid_gate;
             const float capped_up =
                 (linear_beta > 0.0f)
-                    ? linear_beta * fast_tanh(up * inv_linear_beta)
+                    ? linear_beta * cutlass::fast_tanh(up * inv_linear_beta)
                     : up;
             return rw * capped_gate * capped_up;
         }
@@ -80,13 +78,13 @@ struct UpProjectionBase {
     using TiledMma = typename UpGemm::TiledMma;
     using UpScaleTraits = typename UpGemm::ScaleTraits;
 
-    static constexpr std::uint32_t kNumSplits = UpGemm::kNumSplits;
-    static constexpr std::uint32_t kNumTilesK = UpGemm::kNumTilesK;
-    static constexpr std::uint32_t kNumWeightSlots = UpGemm::kNumWeightSlots;
-    static constexpr std::uint32_t kNumAccSlots = UpGemm::kNumAccSlots;
+    static constexpr std::uint32_t kNumSlots =
+        GemmSlots<Dims, UpGemm>::kNumSlots;
+    static constexpr std::uint32_t kTmemAccSlots =
+        GemmSlots<Dims, UpGemm>::kTmemAccSlots;
     static constexpr std::uint32_t kAccColumns = get_gemm_acc_columns<UpGemm>();
     static constexpr std::uint32_t kUpSfaTmemOffset =
-        kNumAccSlots * kAccColumns;
+        kTmemAccSlots * kAccColumns;
     static constexpr std::uint32_t kUpSfbTmemOffset =
         kUpSfaTmemOffset + UpScaleTraits::kSfaTmemColumns;
 
@@ -106,10 +104,9 @@ struct UpProjectionBase {
     static constexpr std::uint32_t kQuantGroups = kOutputFeatureBlock / 32u;
 
     using Accumulator = cutlass::Array<float, kAccColsPerThread>;
-    using OutputQuant =
-        QuantSpec<UpGemm::InputQuant::kMethod, kOutputQuantBlock>;
-    using OutputQuantizer =
-        GroupWiseQuantizer<OutputQuant, kOutputFeatureBlock>;
+    using OutputQuantizer = RegisterQuantizer<
+        QuantSpec<UpGemm::InputQuant::kMethod, kOutputQuantBlock>,
+        kOutputFeatureBlock>;
 
     static_assert(UpGemm::kTileShapeM / 16u <= WarpRole::kCalcWarpCount,
                   "the tile's 16-row groups must fit the calc warps");
@@ -179,16 +176,15 @@ struct UpProjectionBase {
 
     __device__ static void load_weight_scale_tile(
         const typename UpGemm::ElementScale* scale, std::uint32_t row_atom,
-        std::uint32_t k_tile, std::uint8_t* dest, std::uint64_t* barrier) {
+        std::uint32_t k_tile, std::uint8_t* dest, std::uint64_t* barrier,
+        std::uint32_t k_slabs) {
         static_assert(MmaCore::kUseBlockscaled,
                       "scale tiles are only loaded for blockscaled MMA");
         constexpr std::uint32_t kSfAtomBytes = 512u;
-        constexpr std::uint32_t kSfKBlocksPerRow = UpGemm::kGemmK / 128u;
         constexpr std::uint32_t kSlabsPerTileK = UpGemm::kTileShapeK / 128u;
         const auto* sfa = reinterpret_cast<const std::uint8_t*>(scale);
         tma_load_1d(
-            sfa + (row_atom * kSfKBlocksPerRow + k_tile * kSlabsPerTileK) *
-                      kSfAtomBytes,
+            sfa + (row_atom * k_slabs + k_tile * kSlabsPerTileK) * kSfAtomBytes,
             UpScaleTraits::kSfaSmemBytes, dest, barrier);
     }
 
@@ -266,48 +262,30 @@ struct UpProjectionBase {
         }
     }
 
-    __device__ static void quantize_output_row(
-        const float (&act)[kOutputFeatureBlock][UpGemm::kTileShapeN + 1u],
-        std::uint32_t token,
-        typename OutputQuant::ElementType (&quantized)[kQuantGroups],
-        typename OutputQuantizer::ScaleArray& scales) {
-        typename OutputQuantizer::Values values;
-#pragma unroll
-        for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
-            values[i] = act[WarpRole::get_lane_idx() + i * 32u][token];
-        }
-        OutputQuantizer::quantize(values, quantized, scales);
-    }
-
-    __device__ static void store_up_partial_sums(
-        float (*partial)[kOutputFeatureBlock][UpGemm::kTileShapeN],
-        const Accumulator& gate, const Accumulator& up) {
-        const std::uint32_t warp = WarpRole::get_warp_idx();
-        if (!owns_up_rows(warp)) return;
-        const std::uint32_t lane = WarpRole::get_lane_idx();
-        const std::uint32_t feature = 8u * up_group_idx(warp) + (lane >> 2);
-#pragma unroll
-        for (std::uint32_t group = 0; group < kTokenGroups; ++group) {
-#pragma unroll
-            for (std::uint32_t i = 0; i < 2u; ++i) {
-                const std::uint32_t token = group * 8u + 2u * (lane & 3u) + i;
-                partial[0][feature][token] = gate[group * 2u + i];
-                partial[1][feature][token] = up[group * 2u + i];
-            }
-        }
-    }
-
     // Every CTA thread joins when partial sums are shared across splits.
     __device__ static void join_up_split_k(
         float (*partial)[kOutputFeatureBlock][UpGemm::kTileShapeN],
-        const Accumulator& gate, const Accumulator& up) {
-        if constexpr (kNumSplits > 1u) {
-            if (WarpRole::is_calc_warp(WarpRole::get_warp_idx())) {
-                store_up_partial_sums(partial, gate, up);
+        const Accumulator& gate, const Accumulator& up,
+        std::uint32_t num_splits) {
+        if (num_splits <= 1u) return;
+        // Stage this split's sums: plane 0 holds gate, plane 1 holds up.
+        const std::uint32_t warp = WarpRole::get_warp_idx();
+        if (WarpRole::is_calc_warp(warp) && owns_up_rows(warp)) {
+            const std::uint32_t lane = WarpRole::get_lane_idx();
+            const std::uint32_t feature = 8u * up_group_idx(warp) + (lane >> 2);
+#pragma unroll
+            for (std::uint32_t group = 0; group < kTokenGroups; ++group) {
+#pragma unroll
+                for (std::uint32_t i = 0; i < 2u; ++i) {
+                    const std::uint32_t token =
+                        group * 8u + 2u * (lane & 3u) + i;
+                    partial[0][feature][token] = gate[group * 2u + i];
+                    partial[1][feature][token] = up[group * 2u + i];
+                }
             }
-            __syncthreads();
-            cluster_arrive_and_wait();
         }
+        __syncthreads();
+        ClusterSplitK<Dims>::sync();
     }
 
     // Split 0 calls after reduction. Null partials mean no split-K; null
@@ -316,15 +294,16 @@ struct UpProjectionBase {
         const float (*partial)[kOutputFeatureBlock][UpGemm::kTileShapeN],
         float (*act)[UpGemm::kTileShapeN + 1u], const Accumulator& gate,
         const Accumulator& up, Activation activation, float situ_beta,
-        float situ_linear_beta, const Accumulator* weights = nullptr,
+        float situ_linear_beta, std::uint32_t num_splits = 1u,
+        const Accumulator* weights = nullptr,
         std::uint32_t token_mask = 0xFFFFFFFFu) {
         if (activation == Activation::kSitu) {
             combine_gated_activation_impl(
-                partial, act, gate, up, weights, token_mask,
+                partial, act, gate, up, weights, token_mask, num_splits,
                 GatedActFunctor<true>{situ_beta, situ_linear_beta});
         } else {
             combine_gated_activation_impl(
-                partial, act, gate, up, weights, token_mask,
+                partial, act, gate, up, weights, token_mask, num_splits,
                 GatedActFunctor<false>{situ_beta, situ_linear_beta});
         }
     }
@@ -334,21 +313,17 @@ struct UpProjectionBase {
         const float (*partial)[kOutputFeatureBlock][UpGemm::kTileShapeN],
         float (*act)[UpGemm::kTileShapeN + 1u], const Accumulator& acc_gate,
         const Accumulator& acc_up, const Accumulator* weights,
-        std::uint32_t token_mask, const ActFunctor& act_functor) {
+        std::uint32_t token_mask, std::uint32_t num_splits,
+        const ActFunctor& act_functor) {
         const std::uint32_t warp = WarpRole::get_warp_idx();
         if (!owns_up_rows(warp)) return;
         const std::uint32_t lane = WarpRole::get_lane_idx();
         const std::uint32_t feature = 8u * up_group_idx(warp) + (lane >> 2);
         constexpr std::uint32_t kPlaneElems =
             kOutputFeatureBlock * UpGemm::kTileShapeN;
-        std::uint32_t shares[kNumSplits > 1u ? kNumSplits - 1u : 1u];
-        if constexpr (kNumSplits > 1u) {
-            const std::uint32_t first_rank = blockIdx.x % Traits::kClusterSize;
-#pragma unroll
-            for (std::uint32_t r = 1u; r < kNumSplits; ++r) {
-                shares[r - 1u] =
-                    cluster_map_shared_rank(&partial[0][0][0], first_rank + r);
-            }
+        ClusterSplitK<Dims> cluster(num_splits);
+        if (num_splits > 1u) {
+            cluster.map_from_leader(&partial[0][0][0]);
         }
 #pragma unroll
         for (std::uint32_t group = 0; group < kTokenGroups; ++group) {
@@ -359,17 +334,11 @@ struct UpProjectionBase {
                 const float rw = weights ? (*weights)[group * 2u + i] : 1.0f;
                 float gate;
                 float up;
-                if constexpr (kNumSplits > 1u) {
-                    gate = partial[0][feature][token];
-                    up = partial[1][feature][token];
+                if (num_splits > 1u) {
                     const std::uint32_t at =
                         feature * UpGemm::kTileShapeN + token;
-#pragma unroll
-                    for (std::uint32_t n = 0; n < kNumSplits - 1u; ++n) {
-                        gate += cluster_load_f32(shares[n] + 4u * at);
-                        up += cluster_load_f32(shares[n] +
-                                               4u * (kPlaneElems + at));
-                    }
+                    gate = cluster.split_sum(at);
+                    up = cluster.split_sum(kPlaneElems + at);
                 } else {
                     gate = acc_gate[group * 2u + i];
                     up = acc_up[group * 2u + i];
@@ -397,8 +366,8 @@ struct DownProjectionBase {
     using Accumulator = cutlass::Array<float, DownGemm::kTileShapeN>;
 
     static constexpr std::uint32_t kTileShapeM = DownGemm::kTileShapeM;
-    static constexpr std::uint32_t kNumTilesK = DownGemm::kNumTilesK;
-    static constexpr std::uint32_t kNumWeightSlots = DownGemm::kNumWeightSlots;
+    static constexpr std::uint32_t kNumSlots =
+        GemmSlots<Dims, DownGemm>::kNumSlots;
     static constexpr std::uint32_t kAccColumns =
         get_gemm_acc_columns<DownGemm>();
     static constexpr std::uint32_t kTokenGroups = DownGemm::kTileShapeN / 8u;
@@ -443,7 +412,8 @@ struct DownProjectionBase {
     __device__ static void load_weight_scale_tile(
         const typename DownGemm::ElementScale* scale, std::uint32_t row_atom,
         std::uint32_t k_tile, std::uint8_t* dest, std::uint64_t* barrier,
-        ScaleLayout scale_layout, const CUtensorMap* tma_scale_desc = nullptr) {
+        ScaleLayout scale_layout, std::uint32_t k_slabs,
+        const CUtensorMap* tma_scale_desc = nullptr) {
         static_assert(MmaCore::kUseBlockscaled,
                       "scale tiles are only loaded for blockscaled MMA");
         static_assert(DownGemm::kTileShapeK == 128u,
@@ -453,7 +423,6 @@ struct DownProjectionBase {
             return;
         }
         constexpr std::uint32_t kSfAtomBytes = DownScaleTraits::kSfaAtomBytes;
-        constexpr std::uint32_t kSfKBlocksPerRow = DownGemm::kGemmK / 128u;
         if (tma_scale_desc != nullptr) {
             tma_load_3d(*tma_scale_desc, /*coord0=*/0u, /*coord1=*/k_tile,
                         /*coord2=*/row_atom, dest, barrier);
@@ -464,7 +433,7 @@ struct DownProjectionBase {
              ++atom) {
             const auto* sfa =
                 reinterpret_cast<const std::uint8_t*>(scale) +
-                ((row_atom + atom) * kSfKBlocksPerRow + k_tile) * kSfAtomBytes;
+                ((row_atom + atom) * k_slabs + k_tile) * kSfAtomBytes;
             tma_load_1d(sfa, kSfAtomBytes, dest + atom * kSfAtomBytes, barrier);
         }
     }
@@ -530,14 +499,12 @@ struct DownProjectionBase {
     // A lane owns one output row and all of the tile's token columns.
     template <std::size_t NumSubBlocks>
     __device__ static void load_accumulator_fragment(
-        std::uint32_t tmem_base, std::uint32_t acc_col, std::uint32_t atom,
-        std::uint32_t lane_base,
+        std::uint32_t tmem_base, std::uint32_t acc_col, std::uint32_t lane_base,
         float (&values)[NumSubBlocks][DownGemm::kTileShapeN]) {
 #pragma unroll
         for (std::uint32_t sub = 0; sub < NumSubBlocks; ++sub) {
             tmem_ld_tokens(tmem_addr(tmem_base, lane_base,
-                                     acc_col + (atom * NumSubBlocks + sub) *
-                                                   DownGemm::kTileShapeN),
+                                     acc_col + sub * DownGemm::kTileShapeN),
                            values[sub]);
         }
         cutlass::arch::fence_view_async_tmem_load();

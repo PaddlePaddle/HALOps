@@ -87,8 +87,8 @@ __device__ __forceinline__ void sanitize(Vec16& v) {
 }
 
 enum class Reduction : uint32_t {
-    kLatent = 0,  // the routed experts' summed latent rows
-    kOutput = 1,  // the output rows: latent_up plus the shared expert
+    kLatent = 0,
+    kOutput = 1,
 };
 
 // One-shot push AllReduce.
@@ -97,17 +97,13 @@ struct OneShotAllReduce {
   private:
     static constexpr int kTpSize = Geometry::kTpSize;
 
-    // Both regions reserve hidden-width slots, but latent rows are packed.
+    template <class P>
     __device__ static __forceinline__ int64_t
-    row_offset_bytes(Reduction reduction, int parity, int src, int token) {
-        const int64_t slot =
-            (static_cast<int>(reduction) * 2 + parity) * kTpSize + src;
-        const int width = reduction == Reduction::kLatent
-                              ? Geometry::kLatentSize
-                              : Geometry::kHiddenSize;
-        return (slot * Geometry::kMaxTokens * Geometry::kHiddenSize +
-                int64_t(token) * width) *
-               sizeof(DataType::ElementOut);
+    slot_offset_bytes(const P& p, Reduction reduction, int parity, int token,
+                      uint32_t width) {
+        return (static_cast<int>(reduction) * 2 + parity) *
+                   p.tail_runtime.mailbox_slot_stride_bytes +
+               static_cast<int64_t>(token) * width * 2;
     }
 
   public:
@@ -115,27 +111,35 @@ struct OneShotAllReduce {
     __device__ static __forceinline__ void push_only(const P& p, Vec16 v,
                                                      Reduction reduction,
                                                      int parity, int token,
+                                                     uint32_t width,
                                                      uint32_t vid) {
         sanitize(v);
-        auto* dst = p.tail_mc_base +
-                    row_offset_bytes(reduction, parity, p.tail_rank, token);
-        st_multimem_16B(v, dst, vid);
+        uint8_t* const dst =
+            p.tail_publish_base +
+            slot_offset_bytes(p, reduction, parity, token, width);
+        if constexpr (kTpSize == 1) {
+            st_global_16B(v, dst, vid);
+        } else {
+            st_multimem_16B(v, dst, vid);
+        }
     }
 
     template <class P>
     __device__ static __forceinline__ Vec16 poll_reduce(const P& p,
                                                         Reduction reduction,
                                                         int parity, int token,
+                                                        uint32_t width,
                                                         uint32_t vid) {
+        const int64_t stride = p.tail_runtime.mailbox_rank_stride_bytes;
+        uint8_t* const local =
+            p.tail_runtime.local_mailbox +
+            slot_offset_bytes(p, reduction, parity, token, width);
         Vec16 acc[kTpSize];
-        uint8_t* local = p.tail_uc_base[p.tail_rank];
         do {
             bool has_zero = false;
 #pragma unroll
             for (int s = 0; s < kTpSize; ++s) {
-                const auto offset =
-                    row_offset_bytes(reduction, parity, s, token);
-                ld_relaxed_16B(acc[s], local + offset, vid);
+                ld_relaxed_16B(acc[s], local + s * stride, vid);
                 const auto b = *reinterpret_cast<const uint4*>(&acc[s]);
                 has_zero |= (b.x == 0) | (b.y == 0) | (b.z == 0) | (b.w == 0);
             }
@@ -146,8 +150,7 @@ struct OneShotAllReduce {
                                  get_pos_zero<__nv_bfloat16>()});
 #pragma unroll
         for (int s = 0; s < kTpSize; ++s) {
-            const auto offset = row_offset_bytes(reduction, parity, s, token);
-            st_global_16B(zero, local + offset, vid);
+            st_global_16B(zero, local + s * stride, vid);
         }
         Vec16 r;
 #pragma unroll
@@ -165,13 +168,11 @@ struct OneShotAllReduce {
     }
 
     template <class P>
-    __device__ static __forceinline__ Vec16 push_reduce(const P& p,
-                                                        const Vec16& mine,
-                                                        Reduction reduction,
-                                                        int parity, int token,
-                                                        uint32_t vid) {
-        push_only(p, mine, reduction, parity, token, vid);
-        return poll_reduce(p, reduction, parity, token, vid);
+    __device__ static __forceinline__ Vec16
+    push_reduce(const P& p, const Vec16& mine, Reduction reduction, int parity,
+                int token, uint32_t width, uint32_t vid) {
+        push_only(p, mine, reduction, parity, token, width, vid);
+        return poll_reduce(p, reduction, parity, token, width, vid);
     }
 };
 
