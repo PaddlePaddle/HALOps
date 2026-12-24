@@ -86,12 +86,19 @@ CUTE_DEVICE void rescale_o_all(float scale_factor) {
     }
 }
 
+CUTE_DEVICE void tma_store_wait_read_0() {
+    asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+}
+
 // WG0 (Warps 0..3): Softmax + O Rescale + TMA Epilogue shared by P and D.
-template <int kNumBufs, bool kUseSwizzle, class Params, class Smem>
+template <int kNumBufs, bool kUseSwizzle, int kNumIndexBufs = kNumBufs,
+          bool kDirectStageMask = false, class Params, class Smem>
 CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                                          int cta_id, int g_start, int g_end,
-                                         int local_tid, int lane_idx) {
+                                         int local_tid = threadIdx.x & 127,
+                                         int lane_idx = threadIdx.x & 31) {
     const int l_warp = cutlass::canonical_warp_idx_sync();
+    const uint32_t pair_bar = NamedBarIds::kWg0Warp02 + (l_warp & 1);
     const float scale_log2 = params.sm_scale * CUDART_L2E_F;
     const float2 vscale = {scale_log2, scale_log2};
     const float attn_sink =
@@ -99,34 +106,78 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             ? -CUDART_INF_F
             : (__ldg(params.sink_ptr + (local_tid & 63)) * CUDART_L2E_F);
 
-    bf16* sS_base = smem.sS + lane_idx * 8 + (l_warp & 1) * 32 * 8 +
-                    (l_warp >> 1) * 64 * 16;
+    bf16* sS_base0 = &smem.sS[0][0] + lane_idx * 8 + (l_warp & 1) * 32 * 8 +
+                     (l_warp >> 1) * 64 * 16;
 
     RingState<kNumBufs> r;
+    RingState<kNumIndexBufs> r_idx;
+    RingState<2> r_s;
+    int tok_iter = 0;
 
-    for_each_tok<kUseSwizzle>(
+    for_each_tok<kUseSwizzle, WideMlaDims::kBlockTopk, kDirectStageMask>(
         params, cta_id, g_start, g_end, [&](const TokJob& job) {
-            cute::tma_store_wait<0>();
+            const int num_b = job.end_b - job.start_b;
+            if constexpr (kDirectStageMask) {
+                if (num_b <= 0) {
+                    if (!job.is_no_split) {
+                        if (local_tid < WideMlaDims::kHeads) {
+                            params.lse_accum_ptr[static_cast<int64_t>(
+                                                     job.accum_slot) *
+                                                     WideMlaDims::kHeads +
+                                                 local_tid] = -CUDART_INF_F;
+                        }
+                    } else {
+                        const int head = local_tid & 63;
+                        const int half = local_tid >> 6;
+                        bf16* row_dst = params.out_ptr +
+                                        (static_cast<int64_t>(job.tok) *
+                                             WideMlaDims::kHeads +
+                                         head) *
+                                            WideMlaDims::kDimV +
+                                        half * (WideMlaDims::kDimV / 2);
+                        const uint4 zero4{0, 0, 0, 0};
+                        CUTE_UNROLL
+                        for (int i = 0; i < 40; ++i) {
+                            reinterpret_cast<uint4*>(row_dst)[i] = zero4;
+                        }
+                    }
+                    if (job.is_last_tok) {
+                        halops::pdl_trigger();
+                    }
+                    return;
+                }
+            }
+            if (tok_iter > 0) {
+                tma_store_wait_read_0();
+            }
+            ++tok_iter;
             smem.bar_last_store_done.arrive();
 
             float mi = WideMlaDims::kMaxInitVal;
             float li = 0.0f;
             float real_mi = -CUDART_INF_F;
-            const int num_b = job.end_b - job.start_b;
 
             CUTE_NO_UNROLL
             for (int b = 0; b < num_b; ++b) {
                 const int st = r.idx();
                 const bool bp = r.phase();
 
-                smem.bar_coord_ready[st].wait(bp);
-                const uint32_t vmask32 = smem.valid_mask[st];
-                smem.bar_coord_free[st].arrive();
+                uint32_t vmask32 = 0;
+                if constexpr (kDirectStageMask) {
+                    smem.bar_qk_done[st].wait(bp);
+                    vmask32 = smem.stage_vmask[st];
+                } else {
+                    const int ist = r_idx.idx();
+                    const bool ibp = r_idx.phase();
+                    smem.bar_coord_ready[ist].wait(ibp);
+                    vmask32 = smem.valid_mask[ist];
+                    smem.bar_coord_free[ist].arrive();
+                    r_idx.step();
+                    smem.bar_qk_done[st].wait(bp);
+                }
                 const uint16_t vmask16 =
                     (l_warp >= 2) ? static_cast<uint16_t>(vmask32 >> 16)
                                   : static_cast<uint16_t>(vmask32 & 0xffffu);
-
-                smem.bar_qk_done[st].wait(bp);
                 tcgen05_after_thread_sync();
 
                 float p[16];
@@ -144,8 +195,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 float cur_max = fmaxf(max0, max1) * scale_log2;
 
                 smem.rowwise_max_buf[local_tid] = cur_max;
-                NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
-                                          NamedBarIds::kWg0Sync);
+                NamedBar::arrive_and_wait(64, pair_bar);
                 cur_max = fmaxf(cur_max, smem.rowwise_max_buf[local_tid ^ 64]);
                 real_mi = fmaxf(real_mi, cur_max);
 
@@ -173,35 +223,45 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 }
                 li = fmaf(li, alpha, sum2.x + sum2.y);
 
-                if (b > 0) {
-                    smem.bar_sv_done[r.prev_idx()].wait(r.prev_phase());
-                    tcgen05_after_thread_sync();
+                const int sst = r_s.idx();
+                const bool sbp = r_s.phase();
+                if (r_s.count >= 2) {
+                    smem.bar_s_free[sst].wait(!sbp);
                 }
 
-                *reinterpret_cast<__int128_t*>(sS_base + 0) =
+                bf16* sS_cur = sS_base0 + sst * (WideMlaDims::kHeads *
+                                                 WideMlaDims::kBlockTopk);
+                *reinterpret_cast<__int128_t*>(sS_cur + 0) =
                     *reinterpret_cast<const __int128_t*>(s_bf16 + 0);
-                *reinterpret_cast<__int128_t*>(sS_base + 64 * 8) =
+                *reinterpret_cast<__int128_t*>(sS_cur + 64 * 8) =
                     *reinterpret_cast<const __int128_t*>(s_bf16 + 4);
 
                 if (b > 0 && should_scale_o) {
+                    smem.bar_sv_done[r.prev_idx()].wait(r.prev_phase());
+                    tcgen05_after_thread_sync();
                     rescale_o_all(alpha);
                     tcgen05_before_thread_sync();
                 }
 
                 cutlass::arch::fence_view_async_shared();
-                smem.bar_so_ready.arrive();
+                smem.bar_so_ready[sst].arrive();
 
                 r.step();
+                r_s.step();
             }
 
             if (real_mi == -CUDART_INF_F) {
                 li = 0.0f;
                 mi = -CUDART_INF_F;
             }
-            smem.rowwise_max_buf[local_tid] = li;
-            NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
-                                      NamedBarIds::kWg0Sync);
-            li += smem.rowwise_max_buf[local_tid ^ 64];
+            smem.rowwise_li_buf[local_tid] = li;
+            if constexpr (kDirectStageMask) {
+                NamedBar::arrive_and_wait(64, pair_bar);
+            } else {
+                NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
+                                          NamedBarIds::kWg0Sync);
+            }
+            li += smem.rowwise_li_buf[local_tid ^ 64];
 
             if (!job.is_no_split && local_tid < WideMlaDims::kHeads) {
                 const float lse =
@@ -251,6 +311,9 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             for (int ch = 0; ch < 5; ++ch) {
                 tmem_ld_32dp32bNx<64>(ch * 64, o);
                 cutlass::arch::fence_view_async_tmem_load();
+                if (ch == 4) {
+                    tcgen05_before_thread_sync();
+                }
                 if (ch < 4) {
                     const uint32_t col_byte_off = static_cast<uint32_t>(
                         ((ch >= 2 ? 256 : 0) + (ch & 1) * 64) *
@@ -296,6 +359,11 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
             cute::tma_store_arrive();
         });
 
+    if (tok_iter > 0) {
+        tma_store_wait_read_0();
+    }
+    NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
+                              NamedBarIds::kWg0Sync);
     if (l_warp == 0) {
         cute::TMEM::Allocator1Sm().free(smem.tmem_start_addr, TmemCols::kTotal);
     }

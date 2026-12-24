@@ -36,22 +36,28 @@
 namespace halops::mla::wide_sparse {
 
 struct WideSplitWorkspace {
-    torch::Tensor o_accum;
-    torch::Tensor lse_accum;
+    torch::Tensor holder;
+    bf16* o_accum_ptr = nullptr;
+    float* lse_accum_ptr = nullptr;
     int64_t slots = 0;
 };
 
 inline WideSplitWorkspace allocate_split_workspace(const torch::Tensor& q,
                                                    int64_t slots) {
     WideSplitWorkspace ws{};
-    if (slots > 0) {
-        ws.o_accum =
-            torch::empty({slots, WideMlaDims::kHeads, WideMlaDims::kDimV},
-                         q.options().dtype(torch::kBFloat16));
-        ws.lse_accum = torch::empty({slots, WideMlaDims::kHeads},
-                                    q.options().dtype(torch::kFloat32));
-        ws.slots = slots;
-    }
+    if (slots <= 0) return ws;
+
+    constexpr int64_t kOBytesPerSlot =
+        WideMlaDims::kHeads * WideMlaDims::kDimV * sizeof(bf16);
+    constexpr int64_t kLseBytesPerSlot = WideMlaDims::kHeads * sizeof(float);
+    constexpr int64_t kBytesPerSlot = kOBytesPerSlot + kLseBytesPerSlot;
+
+    ws.holder =
+        torch::empty({slots * kBytesPerSlot}, q.options().dtype(torch::kByte));
+    uint8_t* base = ws.holder.data_ptr<uint8_t>();
+    ws.o_accum_ptr = reinterpret_cast<bf16*>(base);
+    ws.lse_accum_ptr = reinterpret_cast<float*>(base + slots * kOBytesPerSlot);
+    ws.slots = slots;
     return ws;
 }
 
@@ -167,10 +173,8 @@ inline void populate_common_params_and_qo_tma(
     params.sink_ptr =
         attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
     params.out_ptr = reinterpret_cast<bf16*>(out.data_ptr());
-    params.o_accum_ptr =
-        ws.slots > 0 ? reinterpret_cast<bf16*>(ws.o_accum.data_ptr()) : nullptr;
-    params.lse_accum_ptr =
-        ws.slots > 0 ? ws.lse_accum.data_ptr<float>() : nullptr;
+    params.o_accum_ptr = ws.slots > 0 ? ws.o_accum_ptr : nullptr;
+    params.lse_accum_ptr = ws.slots > 0 ? ws.lse_accum_ptr : nullptr;
     params.T = static_cast<int>(T);
     params.K = static_cast<int>(K);
     params.num_kv_rows = static_cast<int>(num_kv_rows);
