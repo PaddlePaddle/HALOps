@@ -36,8 +36,6 @@ def _weight(shape, device):
 
 def test_nf12_roundtrip():
     weight = _weight(N_TAIL, "cpu")
-    # Cross the packing chunk boundary and force global as well as inline
-    # escapes. Compare bits so that signed zero is checked too.
     weight[:, ::64] = -0.0
     weight[::2, 1::64] = 0.0
     packed = nf12_pack(weight)
@@ -48,8 +46,6 @@ def test_nf12_roundtrip():
 
 
 def test_nf12_zero_metadata():
-    # Eight positive values with exponent 112 have all-zero metadata. The
-    # encoder must reserve that marker for exceptions and store them verbatim.
     _, n, k = DECODE
     w = torch.full((n, k), 2.0**-15, dtype=torch.bfloat16, device="cpu")
     packed = nf12_pack(w, scale=0)
@@ -74,6 +70,12 @@ def test_nf12_invalid_parameters():
         nf12_pack(w, scale=200)
     packed = nf12_pack(w)
     out = torch.empty((m, n), device="cpu", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="only once"):
+        nf12_gemm(x, packed, packed)
+    with pytest.raises(ValueError, match="requires a packed weight"):
+        nf12_gemm(x, w)
+    with pytest.raises(ValueError, match="plain BF16"):
+        dense_gemm(x, packed, None, None, out, mode="bf16", bias=w[:, 0])
     with pytest.raises(ValueError, match="matching K"):
         nf12_gemm(x[:, : k // 2], w, packed)
     with pytest.raises(ValueError, match="output"):
@@ -126,8 +128,6 @@ def test_nf12_exact_decode_cuda(block_m):
     w[:, ::16] = 0
     packed = nf12_pack(w, scale=3)
     assert packed.escapes.shape[0] > 1
-    # Override the fallback, reading every column of the packed matrix once.
-    # One nonzero product per result makes a single wrong bit observable.
     x = torch.zeros((m, k), device="cuda", dtype=torch.bfloat16)
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
     for col in range(0, k, m):
@@ -135,6 +135,23 @@ def test_nf12_exact_decode_cuda(block_m):
         x[:, col : col + m].diagonal().fill_(1)
         assert nf12_gemm(x, w, packed, out, block_m=block_m) is out
         assert torch.equal(out, w[:, col : col + m].T)
+
+
+@pytest.mark.parametrize("shape", [DECODE, FALLBACK])
+def test_nf12_packed_only_cuda(shape):
+    m, n, k = shape
+    w = _weight(shape, "cuda")
+    w[:, ::16] = 0
+    packed = nf12_pack(w, scale=3)
+    assert packed.escapes.shape[0] > 1
+    expected = w[:, :m].T.contiguous()
+    del w
+
+    x = torch.eye(m, k, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    assert dense_gemm(x, packed, None, None, out, mode="bf16") is None
+    assert torch.equal(out, expected)
+    assert torch.equal(nf12_gemm(x, packed), expected)
 
 
 def test_nf12_cuda_graph():

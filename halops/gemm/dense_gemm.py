@@ -44,7 +44,7 @@ def interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
 
 def dense_gemm(
     input: torch.Tensor,
-    weight: torch.Tensor,
+    weight: torch.Tensor | Nf12Weight,
     sfa: Optional[torch.Tensor],
     sfb: Optional[torch.Tensor],
     output: torch.Tensor,
@@ -72,7 +72,9 @@ def dense_gemm(
             - ``w8a8-mxfp8``: dtype float8_e4m3fn.
             - ``w4a4-*``: dtype uint8 (packed FP4, physical shape [M, K // 2]).
 
-        weight: [N, K] CUDA tensor. Same dtype and packing rules as input.
+        weight: [N, K] CUDA tensor with the same dtype and packing as input.
+            For plain BF16 GEMM, pass the result of nf12_pack directly to
+            use NF12 for all M without retaining the original weight.
         sfa: Scale factor for A, dtype uint8, CUTLASS SfAtom 128x4 swizzled
             layout.  The layout covers whole 128-row atoms, so the shape is
             ``[ceil(M / 128) * 128, K // 32]`` (w8a8-mxfp8, w4a4-mxfp4) or
@@ -125,15 +127,13 @@ def dense_gemm(
         >>> out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
         >>> dense_gemm(x, w, sfa, sfb, out, mode="w8a8-mxfp8")
     """
-    if nf12_weight is not None:
+    if nf12_weight is not None or isinstance(weight, Nf12Weight):
         if (
             mode != "bf16"
             or epilogue != EpilogueOp.Identity
             or any(t is not None for t in (sfa, sfb, bias, alpha, output_sf))
         ):
-            raise ValueError(
-                "nf12_weight requires plain BF16 GEMM without bias or scales"
-            )
+            raise ValueError("NF12 requires plain BF16 GEMM without bias or scales")
         nf12_gemm(input, weight, nf12_weight, output, sm_count, use_pdl)
         return
     halops_kernel.dense_gemm(
