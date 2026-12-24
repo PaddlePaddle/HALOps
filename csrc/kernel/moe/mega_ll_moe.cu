@@ -45,24 +45,16 @@ void CheckRouterWeightShape(const torch::Tensor& router_weight) {
 }
 
 template <typename MoEDims>
-void CheckLatentDownShape(
-    const torch::Tensor& latent_down_weight,
-    const std::optional<torch::Tensor>& latent_down_weight_scale) {
+void CheckLatentShape(const torch::Tensor& latent_down_weight,
+                      const torch::Tensor& latent_up_weight) {
     TORCH_CHECK(latent_down_weight.dim() == 2 &&
                     latent_down_weight.size(0) == MoEDims::kLatentSize &&
                     latent_down_weight.size(1) == MoEDims::kHiddenSize,
                 "latent_down_weight must be [kLatentSize, kHiddenSize].");
-    if constexpr (MoEDims::kQuantConfig.kLatentQuant ==
-                  moe::QuantMethod::kNone) {
-        TORCH_CHECK(latent_down_weight.scalar_type() == at::kBFloat16,
-                    "latent_down_weight must be bfloat16 for the BF16 "
-                    "latent configuration.");
-    } else {
-        TORCH_CHECK(latent_down_weight.scalar_type() == at::kFloat8_e4m3fn &&
-                        latent_down_weight_scale.has_value(),
-                    "latent_down_weight must be float8_e4m3fn for the "
-                    "quantized latent configuration.");
-    }
+    TORCH_CHECK(latent_up_weight.dim() == 2 &&
+                    latent_up_weight.size(0) == MoEDims::kHiddenSize &&
+                    latent_up_weight.size(1) == MoEDims::kLatentSize,
+                "latent_up_weight must be [H, L].");
 }
 
 template <typename MoEDims>
@@ -108,31 +100,6 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
         TORCH_CHECK(!v->has_value() || (*v)->numel() == MoEDims::kNumExperts,
                     "correction_bias and per_expert_scale must have "
                     "num_experts elements, or be None.");
-    }
-}
-
-template <typename MoEDims>
-void CheckLatentUpShape(
-    const torch::Tensor& latent_up_weight,
-    const std::optional<torch::Tensor>& latent_up_weight_scale) {
-    using Geometry = moe::TailGeometryT<MoEDims>;
-    constexpr std::int64_t kScaleRows =
-        Geometry::kMxfp8 ? MoEDims::kHiddenSize
-                         : MoEDims::kHiddenSize / Geometry::kScaleBlock;
-    constexpr std::int64_t kScaleCols = Geometry::kScaleCols;
-    TORCH_CHECK(latent_up_weight.dim() == 2 &&
-                    latent_up_weight.size(0) == MoEDims::kHiddenSize &&
-                    latent_up_weight.size(1) == MoEDims::kLatentSize,
-                "latent_up_weight must be [H, L].");
-    if constexpr (Geometry::kNoQuant) {
-        TORCH_CHECK(latent_up_weight.scalar_type() == at::kBFloat16,
-                    "latent_up_weight must be bfloat16 for the BF16 "
-                    "latent configuration.");
-    } else {
-        TORCH_CHECK(latent_up_weight.scalar_type() == at::kFloat8_e4m3fn &&
-                        latent_up_weight_scale.has_value(),
-                    "latent_up_weight must be float8_e4m3fn for the "
-                    "quantized latent configuration.");
     }
 }
 
@@ -233,16 +200,12 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     CheckRouterWeightShape<MoEDims>(router_weight);
     CheckRoutedExpertShape<MoEDims>(expert_up_weights, expert_down_weights);
     if constexpr (MoEDims::kUseLatent) {
-        CheckLatentDownShape<MoEDims>(latent_down_weight,
-                                      latent_down_weight_scale);
-    }
-    CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
-    CheckLatentUpShape<MoEDims>(latent_up_weight, latent_up_weight_scale);
-    if constexpr (MoEDims::kUseLatent) {
         TORCH_CHECK(
             latent_down_weight.scalar_type() == latent_up_weight.scalar_type(),
             "latent_down_weight and latent_up_weight must use the same dtype.");
+        CheckLatentShape<MoEDims>(latent_down_weight, latent_up_weight);
     }
+    CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
     CheckRoutingVectors<MoEDims>(correction_bias, per_expert_scale);
 
     using Traits = moe::MoEKernelTraits<MoEDims>;
@@ -307,13 +270,12 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
             : nullptr;
     using LatentScale =
         typename moe::LatentDownGemmTraits<MoEDims>::ElementScale;
-    constexpr bool kUseLatentScales =
-        MoEDims::kUseLatent &&
-        MoEDims::kQuantConfig.kLatentQuant != moe::QuantMethod::kNone;
+    constexpr bool kUseLatentScale =
+        MoEDims::kUseLatent && !MoEDims::KernelConfig::kLatentUseBfloat16;
     args.latent_down_weight_scale =
-        kUseLatentScales ? static_cast<const LatentScale*>(
-                               latent_down_weight_scale->const_data_ptr())
-                         : nullptr;
+        kUseLatentScale ? static_cast<const LatentScale*>(
+                              latent_down_weight_scale->const_data_ptr())
+                        : nullptr;
 
     args.workspace = static_cast<char*>(workspace.data_ptr());
 
@@ -334,7 +296,7 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
                   latent_up_weight.const_data_ptr())
             : nullptr;
     args.latent_up_weight_scale =
-        kUseLatentScales
+        kUseLatentScale
             ? static_cast<const typename TailGeometry::ElementScale*>(
                   latent_up_weight_scale->const_data_ptr())
             : nullptr;
@@ -407,7 +369,7 @@ struct MoEKernelDispatcher {
 
     template <typename Dims>
     static constexpr bool is_bf16_latent() {
-        return Dims::kQuantConfig.kLatentQuant == kNone;
+        return Dims::KernelConfig::kLatentUseBfloat16;
     }
 
     template <typename... Dims>

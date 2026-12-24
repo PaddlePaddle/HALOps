@@ -43,11 +43,11 @@ struct OutputChunkLayout {
 template <typename Dims>
 struct TailGeometryT {
     using Config = typename Dims::KernelConfig;
-    using WeightQuant =
-        QuantSpec<Dims::kQuantConfig.kTailQuant, Dims::kQuantConfig.kBlockSize>;
-    static constexpr bool kNoQuant = WeightQuant::kMethod == QuantMethod::kNone;
+    using WeightQuant = QuantSpec<Dims::kQuantConfig.kLatentQuant,
+                                  Dims::kQuantConfig.kBlockSize>;
+    static constexpr bool kNoQuant = Config::kLatentUseBfloat16;
     static constexpr bool kMxfp8 =
-        Dims::kQuantConfig.kTailQuant == QuantMethod::kMXFP8;
+        Dims::kQuantConfig.kLatentQuant == QuantMethod::kMXFP8;
     using ElementWeight = typename WeightQuant::ElementType;
     using ElementScale = typename WeightQuant::ScaleType;
     static constexpr int kElementBytes = sizeof(ElementWeight);

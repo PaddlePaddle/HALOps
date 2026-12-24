@@ -115,8 +115,7 @@ struct LatentDownGemmTraits {
     using MmaCore = moe::UmmaCore<WeightQuant, InputQuant, float, TileShape>;
 
     static constexpr std::uint32_t kNumAccSlots =
-        (MmaCore::kUseBlockscaled ||
-         Dims::kQuantConfig.kLatentQuant == QuantMethod::kNone)
+        (MmaCore::kUseBlockscaled || Dims::KernelConfig::kLatentUseBfloat16)
             ? 1u
             : Dims::KernelConfig::kNumAccSlots;
     static constexpr std::uint32_t kMaxWeightSlots =
