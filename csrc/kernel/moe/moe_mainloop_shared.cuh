@@ -156,7 +156,8 @@ struct SharedUpProjectionBase
         // A blockwise tile's scale rows live in its staging slot.
         const SmemTileQuantizer<typename SharedUpGemm::InputQuant,
                                 SharedUpGemm::kTileShapeN, 128u,
-                                kInputSwizzleBoxK, kBlocksPerTile>
+                                kInputSwizzleBoxK, kBlocksPerTile,
+                                SharedUpGemm::MmaCore::kUseBlockscaled>
             tile(slot, blocks_base, /*scale_row_base=*/slot * kBlocksPerTile,
                  /*row_start=*/0u, gemm_n);
         const auto* const act = reinterpret_cast<const DataType::ElementA*>(

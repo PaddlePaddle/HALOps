@@ -108,8 +108,8 @@ def _quant_mxfp8_activation(x):
     amax = blocks.abs().amax(-1).clamp(min=1e-10)
     biased = torch.ceil(torch.log2(amax * (1.0 / 448.0))) + 127.0
     scale = torch.exp2(biased.clamp(0.0, 254.0) - 127.0)
-    q = (blocks / scale[..., None]).clamp(-448.0, 448.0).reshape(shape)
-    return q, scale
+    q = (blocks / scale[..., None]).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+    return q.reshape(shape), scale
 
 
 def _dequant_fp8_block_wise(weight, scale):
@@ -365,6 +365,9 @@ class MoEParams:
         self.per_expert_scale = torch.ones(e, device=dev)
         if "bias" in parts:
             self.correction_bias = torch.randn(e, device=dev, generator=g) * 0.3
+        if "skew" in parts:
+            # Exercise a full expert slab alongside sparsely routed experts.
+            self.correction_bias[0] = 4.0
         if "scale" in parts:
             self.per_expert_scale = 0.5 + 1.5 * torch.rand(e, device=dev, generator=g)
         self.none_bias = "nobias" in parts
@@ -710,9 +713,20 @@ def _check_outputs(ref, x, top_k, out, tol=_TOL):
 def _run_accuracy(p, tp, grid_cap, m, top_k, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(m, p.hidden_size, device="cuda", generator=g).bfloat16()
-    out = MoEFused(p, tp, grid_cap)(x, top_k)
+    # Keep the multicast workspace alive through the launch and the reference
+    # all-gather, so no rank releases its buffers while a peer still uses them.
+    fused = MoEFused(p, tp, grid_cap)
+    out = fused(x, top_k)
     torch.cuda.synchronize()
-    return _check_outputs(MoERef(p), x, top_k, out, p.tol)
+    ok, text = _check_outputs(MoERef(p), x, top_k, out, p.tol)
+    if p.quant_mode == "w8a8-blockwise" and p.intermediate_size == 1024:
+        # Eight Down steps wrap the input ring within the first task. A stale
+        # phase can affect just one row and still pass the reference tolerance.
+        for i in range(8):
+            if not torch.equal(fused(x, top_k), out):
+                ok = False
+                text += f" repeat {i + 1} differed"
+    return ok, text
 
 
 def _run_graph(p, tp, grid_cap, m, top_k, seed):
@@ -802,12 +816,15 @@ def _tail_worker():
 
 def _case_id(item):
     """The worker case of an accuracy / CUDA graph test item; None for the other tests."""
-    if item.name == "test_moe_intermediate_size_1024":
-        return "accuracy-m16-k8-silu-w8a8-blockwise:1024"
     callspec = getattr(item, "callspec", None)
     if callspec is None:
         return None
     p = callspec.params
+    if item.originalname == "test_moe_intermediate_size_1024":
+        return f"accuracy-m{p['num_tokens']}-k8-silu-w8a8-blockwise:1024"
+    if item.originalname == "test_moe_32_tokens":
+        suffix = f"@{p['routing']}" if p["routing"] else ""
+        return f"accuracy-m{p['num_tokens']}-k10-situ-{p['quant_mode']}{suffix}"
     modes = {
         "test_moe_accuracy": "w8a8-blockwise",
         "test_mxfp8_moe_accuracy": "w8a8-mxfp8",
@@ -897,15 +914,112 @@ def test_moe_routing_params(request, moe_run, num_tokens, quant_mode, routing):
     _check_case(moe_run, _case_id(request.node))
 
 
-@pytest.mark.parametrize("num_tokens", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("num_tokens", [1, 2, 4, 8, 16, 32])
 @pytest.mark.parametrize("quant_mode", ["w4a8-mxfp4"])
 @pytest.mark.parametrize("activation", ["situ"])
 def test_moe_cuda_graph_replay(request, moe_run, num_tokens, quant_mode, activation):
     _check_case(moe_run, _case_id(request.node))
 
 
-def test_moe_intermediate_size_1024(request, moe_run):
+@pytest.mark.parametrize("num_tokens,routing", [(17, ""), (32, ""), (32, "skew")])
+@pytest.mark.parametrize("quant_mode", ["w8a8-blockwise", "w8a8-mxfp8", "w4a8-mxfp4"])
+def test_moe_32_tokens(request, moe_run, num_tokens, routing, quant_mode):
+    """Exercise both ends of the BS32 schedule at maximum routing capacity."""
     _check_case(moe_run, _case_id(request.node))
+
+
+@pytest.mark.parametrize("num_tokens", [8, 16, 32])
+def test_moe_intermediate_size_1024(request, moe_run, num_tokens):
+    """Check ring reuse in every token schedule with a two-CTA cluster."""
+    _check_case(moe_run, _case_id(request.node))
+
+
+def test_mxfp4_routed_down_widths():
+    """Compare repeated rows at every eight-column boundary with the BS16 path."""
+    p = MoEParams(quant_mode="w4a8-mxfp4", activation="situ", routing="skew")
+    tp = (None, 0, 1)
+    x = torch.randn(16, p.hidden_size, device="cuda", dtype=torch.bfloat16)
+    reference = MoEFused(p, tp)
+    expected = reference(x, 10)
+    fused = MoEFused(p, tp)
+    # Expert 0 gets all rows. Experts unique to either token get n or 32-n.
+    for n in (8, 9, 16, 17, 24, 25):
+        idx = (torch.arange(32, device=x.device) >= n).long()
+        torch.testing.assert_close(fused(x[idx], 10), expected[idx], atol=0, rtol=0)
+
+
+def test_mxfp4_routed_up_token_windows():
+    """Check each aligned start and end, including gaps between routed rows."""
+    p = MoEParams(quant_mode="w4a8-mxfp4", activation="situ")
+    # With top_k=1 the sign of input column 0 chooses expert 0 or 1.
+    p.router_weight.zero_()
+    p.router_weight[0, 0] = 1
+    p.router_weight[1, 0] = -1
+    tp = (None, 0, 1)
+    reference = MoEFused(p, tp)
+    fused = MoEFused(p, tp)
+    g = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(32, p.hidden_size, device="cuda", generator=g).bfloat16()
+    for first in (0, 8, 16, 24):
+        for last in range(first + 7, 32, 8):
+            x[:, 0] = -1
+            x[first, 0] = x[last, 0] = 1
+            expected = torch.cat([reference(half, 1) for half in x.chunk(2)])
+            torch.testing.assert_close(fused(x, 1), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "gates,intermediate_size,latent_size",
+    [(1, 512, 2048), (2, 512, 2048), (2, 1024, 2048), (2, 512, 1024)],
+)
+def test_mxfp4_router_and_down_tasks(gates, intermediate_size, latent_size):
+    """Compare tiled Down outputs to the BS16 row-major path at both widths."""
+    p = MoEParams(
+        quant_mode="w4a8-mxfp4",
+        activation="situ",
+        routing="bias+scale",
+        intermediate_size=intermediate_size,
+        latent_size=latent_size,
+    )
+    p.num_router_gates = gates
+    p.router_weight = p.router_weight[: gates * p.num_experts]
+    tp = (None, 0, 1)
+    reference = MoEFused(p, tp)
+    fused = MoEFused(p, tp)
+    g = torch.Generator(device="cuda").manual_seed(17)
+    # Vary the inputs and the number of unused slots between consecutive tokens.
+    for n, top_k in ((32, 10), (17, 1), (24, 8), (23, 3), (31, 10), (19, 9), (32, 1)):
+        x = torch.randn(32, p.hidden_size, device="cuda", generator=g).bfloat16()
+        expected = torch.cat([reference(half, top_k) for half in x.chunk(2)])
+        torch.testing.assert_close(fused(x[:n], top_k), expected[:n], atol=0, rtol=0)
+
+
+def test_mxfp8_activation_rounding():
+    x = torch.zeros(1, 64)
+    x[0, :2] = torch.tensor([448.0, 1.1])
+    x[0, 32:34] = torch.tensor([896.0, -2.2])
+    q, scale = _quant_mxfp8_activation(x)
+    assert q.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(scale, torch.tensor([[1.0, 2.0]]))
+    torch.testing.assert_close(q.float()[0, [1, 33]], torch.tensor([1.125, -1.125]))
+
+
+def test_moe_rejects_oversized_cluster():
+    p = MoEParams(quant_mode="w4a8-mxfp4", intermediate_size=256)
+    # Limit the grid so even a missing cluster check cannot launch the kernel.
+    fused = MoEFused(p, (None, 0, 1), grid_cap=8)
+    x = torch.randn(32, p.hidden_size, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="cluster of 8 CTAs, maximum is 4"):
+        fused(x, 10)
+
+
+def test_moe_rejects_wrong_expert_count():
+    p = MoEParams(quant_mode="w4a8-mxfp4")
+    p.router_weight = p.router_weight[: -p.num_router_gates]
+    fused = MoEFused(p, (None, 0, 1))
+    x = torch.zeros(32, p.hidden_size, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="512 experts per gate, got 511"):
+        fused(x, 10)
 
 
 if __name__ == "__main__":

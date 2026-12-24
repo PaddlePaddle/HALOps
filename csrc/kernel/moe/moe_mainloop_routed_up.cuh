@@ -52,6 +52,43 @@ struct RoutedUpProjectionBase
     using typename Base::UpGemm;
     using typename Base::Workspace;
 
+    // Give each activation slot its own TMA issuer for the 32-token MX path.
+    static constexpr std::uint32_t kInputLoaders =
+        UpGemm::kTileShapeN == 32u && UpGemm::MmaCore::kUseBlockscaled
+            ? Base::kNumSlots
+            : 1u;
+    static_assert(kInputLoaders <= WarpRole::kThreadsPerWarp);
+
+    static constexpr bool kUseTokenWindow =
+        Dims::KernelConfig::kTpSize == 1 && UpGemm::kTileShapeN == 32u &&
+        UpGemm::WeightQuant::kMethod == QuantMethod::kMXFP4;
+
+    // Up still uses the original token positions. Cover the first through
+    // last routed token with whole eight-column MMA groups, including gaps.
+    struct TokenWindow {
+        std::uint32_t first = 0u;
+        std::uint32_t groups = UpGemm::kTileShapeN / 8u;
+    };
+
+    __device__ static TokenWindow token_window(SharedStorage* smem,
+                                               std::uint32_t e) {
+        if constexpr (kUseTokenWindow) {
+            // The scheduler enumerates only active experts.
+            const auto mask = smem->routing.token_mask(e);
+            const auto first = (__ffs(mask) - 1u) & ~7u;
+            const auto end = 32u - __clz(mask);
+            return {first, (end - first + 7u) / 8u};
+        }
+        return {};
+    }
+
+    __device__ static bool is_input_loader() {
+        if constexpr (kInputLoaders > 1u) {
+            return WarpRole::is_other_loader_warp(WarpRole::get_warp_idx());
+        }
+        return WarpRole::is_other_loader_thread();
+    }
+
     static_assert(UpGemm::kTileShapeN % WarpRole::kCalcWarpCount == 0u,
                   "every calc warp must publish the same number of tokens");
     static_assert(UpGemm::kTileShapeM / 2u * UpGemm::kTileShapeN ==
@@ -75,25 +112,35 @@ struct RoutedUpProjectionBase
     __device__ static void load_input_tile(
         Workspace const* __restrict__ workspace,
         SharedStorage* __restrict__ smem, std::uint32_t slot,
-        std::uint32_t k_iter) {
+        std::uint32_t k_iter, TokenWindow window = {}) {
         using Quantized = decltype(smem->routed_experts.quantized_input);
         constexpr std::uint32_t kTileBytes =
             static_cast<std::uint32_t>(sizeof(Quantized::data[0]));
         // One slot holds exactly one K tile's scales.
         constexpr std::uint32_t kScaleBytes =
             static_cast<std::uint32_t>(sizeof(Quantized::scale[0]));
+        std::uint32_t scale_offset = 0u;
+        std::uint32_t scale_bytes = kScaleBytes;
+        if constexpr (kUseTokenWindow) {
+            // Both 128-K scale atoms shift by the same row offset. Preserve
+            // their 512-byte spacing and stop at the last needed row.
+            static_assert(kScaleBytes == 2u * 512u);
+            constexpr auto row_bytes = sf_atom_offset(1u, 0u);
+            scale_offset = window.first * row_bytes;
+            scale_bytes = 512u + window.groups * 8u * row_bytes;
+        }
         const auto* const src = reinterpret_cast<const char*>(
                                     workspace->latent_down_out.values.data) +
                                 k_iter * kTileBytes;
         auto* const dst = reinterpret_cast<char*>(
             &smem->routed_experts.quantized_input.data[slot][0][0][0]);
         auto& ready = smem->barriers.routed.up_weight_ready;
-        ready.arrive(slot, kTileBytes + kScaleBytes);
+        ready.arrive(slot, kTileBytes + scale_bytes);
         tma_load_1d(src, kTileBytes, dst, ready.raw(slot));
         tma_load_1d(reinterpret_cast<const char*>(
                         workspace->latent_down_out.scales.data) +
-                        k_iter * kScaleBytes,
-                    kScaleBytes,
+                        k_iter * kScaleBytes + scale_offset,
+                    scale_bytes,
                     reinterpret_cast<char*>(
                         smem->routed_experts.quantized_input.scale_ptr()) +
                         slot * kScaleBytes,
@@ -113,7 +160,8 @@ struct RoutedUpProjectionBase
             m_block_idx * UpGemm::kTileShapeM / 2u;
         const auto& routing = smem->routing;
         const std::uint32_t token_mask =
-            routing.token_mask(e) & ((1u << gemm_n) - 1u);
+            routing.token_mask(e) &
+            (gemm_n == 32u ? UINT32_MAX : (1u << gemm_n) - 1u);
         const float* const expert_weights =
             routing.expert_row_weight + routing.slab_begin(e);
         Accumulator weights{};
@@ -208,6 +256,7 @@ struct RoutedUpProjection<KernelTraits, true>
                   "RoutedUpProjection<true> requires a blockscaled MMA core");
 
     using Base::kTmemAccSlots;
+    using typename Base::TokenWindow;
 
     // Run up-projection over this block's expert sequence.
     __device__ static void run(
@@ -235,14 +284,16 @@ struct RoutedUpProjection<KernelTraits, true>
             const std::uint32_t expert_id =
                 smem->routing.active_experts[task.local_expert_idx];
             const std::uint32_t task_id = task.task_id;
+            const auto window = Base::token_window(smem, task.local_expert_idx);
             if (WarpRole::is_weight_loader_thread()) {
                 run_load_weight_k_loop(
                     smem, tma_up_weights_desc, expert_scales_up, m_block_idx,
                     task_id, expert_id, num_k_tiles, gemm_m, weight_cache_hint);
-            } else if (WarpRole::is_other_loader_thread()) {
-                run_load_input_k_loop(workspace, smem, task_id, num_k_tiles);
+            } else if (Base::is_input_loader()) {
+                run_load_input_k_loop(workspace, smem, task_id, num_k_tiles,
+                                      window);
             } else if (WarpRole::is_mma_issuer_warp(warp_idx)) {
-                run_mma_k_loop(smem, tmem_base, task_id, num_k_tiles);
+                run_mma_k_loop(smem, tmem_base, task_id, num_k_tiles, window);
             } else if (WarpRole::is_calc_warp(warp_idx)) {
                 Accumulator acc_gate_out;
                 Accumulator acc_up_out;
@@ -277,8 +328,11 @@ struct RoutedUpProjection<KernelTraits, true>
     __device__ static void run_mma_k_loop(SharedStorage* __restrict__ smem,
                                           std::uint32_t tmem_base,
                                           std::uint32_t task_id,
-                                          std::uint32_t num_k_tiles) {
+                                          std::uint32_t num_k_tiles,
+                                          TokenWindow window) {
         typename UpGemm::TiledMma tiled_mma{};
+        if constexpr (Base::kUseTokenWindow)
+            tiled_mma.idesc_.n_dim_ = window.groups;
         auto cta_mma = tiled_mma.get_slice(cute::_0{});
         auto tCt = Base::make_accumulator_fragment(cta_mma);
         const std::uint32_t acc_slot = task_id % kTmemAccSlots;
@@ -300,11 +354,11 @@ struct RoutedUpProjection<KernelTraits, true>
                 reinterpret_cast<typename Base::WeightElement*>(
                     &smem->routed_experts.w_up[weight_slot][0]),
                 &smem->routed_experts.quantized_input
-                     .data[ring_iter_id % Base::kNumSlots][0][0][0],
+                     .data[weight_slot][0][window.first][0],
                 tmem_base, acc_slot,
                 smem->routed_experts.w_up_scale[weight_slot],
                 &smem->routed_experts.quantized_input.scale[weight_slot][0],
-                /*accumulate=*/k_iter_id != 0u);
+                /*accumulate=*/k_iter_id != 0u, window.first);
             // The commit covers every async tcgen05 op issued before it.
             cutlass::arch::umma_arrive(
                 smem->barriers.routed.up_weight_empty.raw(weight_slot));
@@ -316,15 +370,19 @@ struct RoutedUpProjection<KernelTraits, true>
     __device__ static void run_load_input_k_loop(
         Workspace const* __restrict__ workspace,
         SharedStorage* __restrict__ smem, std::uint32_t task_id,
-        std::uint32_t num_k_tiles) {
+        std::uint32_t num_k_tiles, TokenWindow window) {
+        const auto first =
+            Base::kInputLoaders == 1u ? 0u : WarpRole::get_lane_idx();
+        if (first >= Base::kInputLoaders) return;
 #pragma unroll 1
-        for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
-             ++k_iter_id) {
+        for (std::uint32_t k_iter_id = first; k_iter_id < num_k_tiles;
+             k_iter_id += Base::kInputLoaders) {
             const std::uint32_t ring_iter_id =
                 task_id * num_k_tiles + k_iter_id;
             wait_weight_empty(smem, ring_iter_id);
             Base::load_input_tile(workspace, smem,
-                                  ring_iter_id % Base::kNumSlots, k_iter_id);
+                                  ring_iter_id % Base::kNumSlots, k_iter_id,
+                                  window);
         }
     }
 

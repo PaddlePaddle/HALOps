@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cute/arch/copy_sm90_desc.hpp>
 #include <cute/tensor.hpp>
+#include <type_traits>
 
 #include "kernel/moe/moe_configs.cuh"
 #include "kernel/moe/moe_smem_plan.cuh"
@@ -41,13 +42,15 @@ struct alignas(16) MoERoutingTables {
     static constexpr std::uint32_t kMaxRoutedPairs = kNumTokens * kMaxTopk;
     static constexpr std::uint32_t kMaxActiveExperts =
         (kNumExperts < kMaxRoutedPairs) ? kNumExperts : kMaxRoutedPairs;
+    using Slot = std::conditional_t<(kMaxRoutedPairs <= 256u), std::uint8_t,
+                                    std::uint16_t>;
 
     ExpertId active_experts[kMaxActiveExperts];
     std::uint32_t active_expert_count;
 
     std::uint16_t expert_token_cumsum[kMaxActiveExperts + 1];
 
-    std::uint8_t expert_row_slot[kMaxRoutedPairs];
+    Slot expert_row_slot[kMaxRoutedPairs];
 
     float expert_row_weight[kMaxRoutedPairs];
 
@@ -294,30 +297,30 @@ struct MoEBarriers {
         GemmSlots<Dims, SharedDownGemmTraits<Dims>>::kTmemAccSlots>;
     SharedDownPipeline shared_down;
 
-    // The top-k's cluster rendezvous: both blocks of the pair arrive.
+    // BS16 cooperates in pairs. BS32 uses the full two- or four-CTA cluster.
     struct RouterCoopBarrier {
         alignas(8) std::uint64_t mbar;
 
         __device__ __forceinline__ void init() {
-            cute::initialize_barrier(mbar, 2);
+            cute::initialize_barrier(
+                mbar, Dims::kNumTokens == 32u ? cute::cluster_shape().x : 2u);
         }
 
-        __device__ __forceinline__ void arrive() { cute::arrive_barrier(mbar); }
-
-        __device__ __forceinline__ std::uint32_t partner(std::uint32_t rank) {
-            return cluster_map_shared_rank(&mbar, rank);
-        }
-
-        __device__ __forceinline__ void wait() {
-            cute::wait_barrier(mbar, 0);
+        template <std::uint32_t NumCtas>
+        __device__ __forceinline__ void sync(std::uint32_t phase) {
+            const auto lane = WarpRole::get_lane_idx();
+            if (lane == 0u) {
+                cute::arrive_barrier(mbar);
+            } else if (lane < NumCtas) {
+                const auto peer = cute::block_rank_in_cluster() ^ lane;
+                const auto addr = cluster_map_shared_rank(&mbar, peer);
+                asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n"
+                             :
+                             : "r"(addr)
+                             : "memory");
+            }
+            cute::wait_barrier(mbar, phase);
             asm volatile("" ::: "memory");
-        }
-
-        __device__ __forceinline__ static void arrive_remote(
-            std::uint32_t mapped_addr) {
-            asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n" ::"r"(
-                             mapped_addr)
-                         : "memory");
         }
     } router_coop;
 
@@ -342,7 +345,7 @@ struct RoutingSmem {
         16) float topk_weights[(Dims::kNumTokens < 8u ? 8u : Dims::kNumTokens) *
                                Dims::kMaxTopk];
 
-    std::uint8_t expert_position[Dims::kNumExperts];
+    typename MoERoutingTables<Dims>::Slot expert_position[Dims::kNumExperts];
 
     // Token masks for all experts; routing tables retain active experts only.
     alignas(16) std::uint32_t expert_token_mask[Dims::kNumExperts];

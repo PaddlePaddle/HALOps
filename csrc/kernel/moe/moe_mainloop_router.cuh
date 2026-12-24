@@ -136,9 +136,15 @@ struct RouterProjectionBase {
         if (lane_idx < first) {
             load_weight_tile(tma_router_weights_desc, smem, lane_idx);
         }
-        // The slot-waiting tiles then load from L2; both token windows of an
-        // M tile read them, so one block prefetches.
-        if (lane_idx == 0u && token_begin() == 0u) {
+        // Only the first token window prefetches the shared weight rows.
+        if constexpr (RouterGemm::kWideHmma) {
+            // The remaining K tiles fit in one warp, one request per lane.
+            const auto j = first + lane_idx;
+            if (token_begin() == 0u && j < num_k_tiles) {
+                tma_prefetch_l2_3d(tma_router_weights_desc, 0u,
+                                   weight_row_begin(), j * kWeightTileChunks);
+            }
+        } else if (lane_idx == 0u && token_begin() == 0u) {
 #pragma unroll 1
             for (std::uint32_t j = first; j < num_k_tiles; ++j) {
                 tma_prefetch_l2_3d(tma_router_weights_desc, /*coord0=*/0u,
@@ -184,7 +190,7 @@ struct RouterProjectionBase {
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         std::uint32_t j = kNumFirstWeightTiles + lane_idx;
 
-        bool pending = j < num_k_tiles;
+        bool pending = lane_idx < kNumFirstWeightTiles && j < num_k_tiles;
         // Slot 0 drains first; poll the slots from then on.
         smem->barriers.router.weight_empty.wait(0u);
         while (__any_sync(0xffffffffu, pending)) {
@@ -425,7 +431,8 @@ struct RouterProjection<KernelTraits, false>
                                            MoEProblemSize const& problem_size) {
         const std::uint32_t warp_idx = WarpRole::get_calc_warp_idx();
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
-        float acc[MmaCore::kNumAtomMs][MmaCore::kAtomElemsC] = {};
+        float acc[MmaCore::kNumAtomMs][MmaCore::kNumAtomNs]
+                 [MmaCore::kAtomElemsC] = {};
         const std::uint32_t num_k_tiles =
             problem_size.hidden_size / RouterGemm::kTileShapeK;
         const std::uint32_t num_k_tiles_per_warp =
@@ -437,6 +444,12 @@ struct RouterProjection<KernelTraits, false>
                 j * WarpRole::kCalcWarpCount + warp_idx;
             if (k_iter_id >= num_k_tiles) break;
             const std::uint32_t slot = k_iter_id % kNumSlots;
+            if constexpr (kNumSlots < WarpRole::kCalcWarpCount) {
+                // Two warps alternate on each slot. Wait for the preceding
+                // consumer before testing the next phase of the ready barriers.
+                static_assert(2u * kNumSlots == WarpRole::kCalcWarpCount);
+                smem->barriers.router.wait_input_empty(k_iter_id);
+            }
             smem->barriers.router.wait_mma_ready(k_iter_id);
             MmaCore::run(
                 cute::make_tensor(
@@ -450,23 +463,32 @@ struct RouterProjection<KernelTraits, false>
             // Every lane fences operand reads before lane 0 releases the
             // slots.
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            if constexpr (MmaCore::kNumAtomNs > 1u) __syncwarp();
             if (WarpRole::get_lane_idx() == 0u) {
                 smem->barriers.router.weight_empty.arrive(k_iter_id);
                 smem->barriers.router.input_empty.arrive(k_iter_id);
             }
+            if constexpr (kNumSlots < WarpRole::kCalcWarpCount) {
+                __syncwarp();
+            }
         }
-        // Each lane holds rows local and local+8 of every atom.
+        // Each N atom adds eight tokens. A lane holds two columns in each
+        // of rows local and local+8, in the same order as the C fragment.
         const std::uint32_t local = lane_idx / 4u;
-        const std::uint32_t col = 2u * (lane_idx & 3u);
         float* const cell = &smem->router.mma_out[warp_idx][0][0];
 #pragma unroll
-        for (std::uint32_t m = 0; m < MmaCore::kNumAtomMs; ++m) {
-            const std::uint32_t row0 = m * MmaCore::kAtomShapeM + local;
-            const std::uint32_t row1 = row0 + MmaCore::kAtomShapeM / 2u;
-            cell[col * kTileShapeM + row0] = acc[m][0];
-            cell[(col + 1u) * kTileShapeM + row0] = acc[m][1];
-            cell[col * kTileShapeM + row1] = acc[m][2];
-            cell[(col + 1u) * kTileShapeM + row1] = acc[m][3];
+        for (std::uint32_t n = 0; n < MmaCore::kNumAtomNs; ++n) {
+            const std::uint32_t col =
+                MmaCore::kAtomShapeN * n + 2u * (lane_idx & 3u);
+#pragma unroll
+            for (std::uint32_t m = 0; m < MmaCore::kNumAtomMs; ++m) {
+                const std::uint32_t row0 = m * MmaCore::kAtomShapeM + local;
+                const std::uint32_t row1 = row0 + MmaCore::kAtomShapeM / 2u;
+                cell[col * kTileShapeM + row0] = acc[m][n][0];
+                cell[(col + 1u) * kTileShapeM + row0] = acc[m][n][1];
+                cell[col * kTileShapeM + row1] = acc[m][n][2];
+                cell[(col + 1u) * kTileShapeM + row1] = acc[m][n][3];
+            }
         }
     }
 

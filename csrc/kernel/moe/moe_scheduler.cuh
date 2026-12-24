@@ -78,6 +78,9 @@ class TaskScheduler {
 
     // Open the sequence for `phase`; `expert_count` is a runtime upper bound.
     __device__ void begin_phase(BlockPhase phase, std::uint32_t expert_count) {
+        // All warps walked the same up sequence. Reuse its length to
+        // continue the weight and accumulator rings in the down phase.
+        if (phase == BlockPhase::kDown) up_tasks_ = task_count_;
         phase_ = phase;
         expert_count_ = expert_count;
         task_count_ = 0u;
@@ -132,13 +135,7 @@ class TaskScheduler {
     __device__ Group const& cta_group() const { return cta_group_; }
 
     // This block's up task count.
-    __device__ std::uint32_t up_task_count() const {
-        const std::uint32_t first = first_up_expert();
-        const std::uint32_t stride = cta_group_.num_groups;
-        return (first >= expert_count_)
-                   ? 0u
-                   : (expert_count_ - first + stride - 1u) / stride;
-    }
+    __device__ std::uint32_t up_task_count() const { return up_tasks_; }
 
   private:
     // Group g owns up experts g, g + num_groups, ...; others get nothing.
@@ -184,6 +181,7 @@ class TaskScheduler {
     BlockPhase phase_ = BlockPhase::kNone;
     std::uint32_t next_ = 0u;
     std::uint32_t expert_count_ = 0u;
+    std::uint32_t up_tasks_ = 0u;
     std::uint32_t task_count_ = 0u;
 };
 

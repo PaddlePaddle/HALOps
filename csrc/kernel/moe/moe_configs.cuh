@@ -146,9 +146,8 @@ struct MoEDims_E512_N512_K2048 {
     static constexpr uint32_t kMaxTopk = 10;
     static constexpr QuantConfig kQuantConfig = Config;
 
-    // The schedule serves a narrow (8-token) or a wide (16-token) batch.
-    static_assert(NumTokens == 8u || NumTokens == 16u,
-                  "the schedule serves 8 or 16 tokens");
+    static_assert(NumTokens == 8u || NumTokens == 16u || NumTokens == 32u,
+                  "the schedule serves 8, 16 or 32 tokens");
 
     struct KernelConfig {
         static constexpr std::uint32_t kBlockSize = 384;

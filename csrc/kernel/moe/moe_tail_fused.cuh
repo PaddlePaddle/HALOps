@@ -674,7 +674,10 @@ struct TailGroup {
             WarpRole::sync_calc_threads();
             load_block_w(c, 0, 0);
             load_sf(c);
-            if (c.num_tiles >= 2) load_block_w(c, 1, 1);
+#pragma unroll
+            for (uint32_t buf = 1; buf < Geometry::kMaxStageBuffers; ++buf) {
+                if (buf < stage_buffers) load_block_w(c, buf, buf);
+            }
             if (kStageSf && gathers_sf(c)) WarpRole::sync_calc_threads();
         }
     }
@@ -918,10 +921,10 @@ struct TailGroup {
         const uint32_t num_tiles = c.num_tiles;
 #pragma unroll 1
         for (uint32_t tile = 0; tile < num_tiles; ++tile) {
-            const uint32_t buf = tile & 1u;
+            const uint32_t buf = tile % Geometry::kMaxStageBuffers;
             if constexpr (kStaged) {
                 mbar_wait_parity(s_wbar(c) + buf,
-                                 static_cast<uint32_t>(tile >> 1) & 1u);
+                                 (tile / Geometry::kMaxStageBuffers) & 1u);
             }
             gemv_output_tile(c, sx, part_base, tile, buf);
             if (tile + Geometry::kMaxStageBuffers < num_tiles) {
@@ -934,6 +937,10 @@ struct TailGroup {
             }
         }
         WarpRole::sync_calc_threads();
+    }
+
+    __device__ static __forceinline__ void reduce_columns(const Ctx& c) {
+        const auto* part_base = s_part(c);
         float* const col_base = s_col(c);
         constexpr uint32_t kTileElements =
             Geometry::kTokensPerGroup * Geometry::kHiddenTileRows;
@@ -952,6 +959,66 @@ struct TailGroup {
         }
         WarpRole::sync_calc_threads();
     }
+
+    // TP1 reduces K splits directly into BF16 output pairs.
+    struct LocalOutput {
+        static constexpr uint32_t kRowPairs = Geometry::kHiddenTileRows / 2;
+        static constexpr uint32_t kTilePairs =
+            Geometry::kTokensPerGroup * kRowPairs;
+
+        __device__ static __forceinline__ bool address(const Ctx& c, uint32_t i,
+                                                       uint32_t& offset) {
+            static_assert(Geometry::kHiddenTileRows ==
+                          Geometry::Chunks::kChunkRowGran);
+            const uint32_t token =
+                c.t0 + i / kRowPairs % Geometry::kTokensPerGroup;
+            const uint32_t tile = i / kTilePairs;
+            offset = token * (hidden_columns(c) / 2u) + row0(c) / 2u +
+                     tile * kRowPairs + i % kRowPairs;
+            return token < c.m && tile < c.num_tiles;
+        }
+
+        __device__ static __forceinline__ __nv_bfloat162
+        prefetch(const Ctx& c) {
+            uint32_t offset;
+            if (!address(c, c.tid, offset)) return {};
+            return reinterpret_cast<const __nv_bfloat162*>(c.shared)[offset];
+        }
+
+        __device__ static __forceinline__ void combine(const Ctx& c,
+                                                       __nv_bfloat162 vpre) {
+            const auto* partial = reinterpret_cast<const float2*>(s_part(c));
+            const auto* shared =
+                reinterpret_cast<const __nv_bfloat162*>(c.shared);
+            auto* out = reinterpret_cast<__nv_bfloat162*>(c.p.tail_out);
+#pragma unroll 1
+            for (uint32_t i = c.tid; i < c.num_tiles * kTilePairs;
+                 i += Geometry::kThreads) {
+                uint32_t offset;
+                if (!address(c, i, offset)) continue;
+                auto v = vpre;
+                if (i != c.tid) v = shared[offset];
+                const uint32_t base =
+                    i / kTilePairs * (Geometry::kKSplitCount * kTilePairs) +
+                    i % kTilePairs;
+                float2 sum{};
+#pragma unroll
+                for (int ks = 0; ks < Geometry::kKSplitCount; ++ks) {
+                    const auto z = partial[base + ks * kTilePairs];
+                    sum.x += z.x;
+                    sum.y += z.y;
+                }
+                const auto x = cast<float2>(v);
+                const auto combined =
+                    cast<__nv_bfloat162>(float2{x.x + sum.x, x.y + sum.y});
+                // Keep the all-reduce identity's +0.0 behavior without
+                // publishing and polling the single-rank mailbox.
+                const auto y = cast<float2>(combined);
+                out[offset] =
+                    cast<__nv_bfloat162>(float2{0.f + y.x, 0.f + y.y});
+            }
+        }
+    };
 
     // Combine latent_up results with shared output and AllReduce.
     __device__ static __forceinline__ void combine_allreduce(
@@ -1009,11 +1076,22 @@ struct TailGroup {
         clear_xbuf(c);
         if (!active) return;
 
-        const Vec16 vpre = prefetch_shared(c);
+        const auto vpre = [&]() {
+            if constexpr (TpSize == 1) {
+                return LocalOutput::prefetch(c);
+            } else {
+                return prefetch_shared(c);
+            }
+        }();
         gather_latent_group(c);
         WarpRole::sync_calc_threads();
         if (c.num_tiles > 0) latent_up_gemv(c);
-        combine_allreduce(c, vpre);
+        if constexpr (TpSize == 1) {
+            LocalOutput::combine(c, vpre);
+        } else {
+            if (c.num_tiles > 0) reduce_columns(c);
+            combine_allreduce(c, vpre);
+        }
     }
 };
 

@@ -42,9 +42,6 @@ moe::MoEProblemSize BuildProblem(const torch::Tensor& input,
                 num_router_gates, ".");
 
     const std::uint32_t num_tokens = static_cast<std::uint32_t>(input.size(0));
-    TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
-                "num_tokens must be in [1, 16].");
-
     const std::uint32_t hidden_size = static_cast<std::uint32_t>(input.size(1));
     const std::uint32_t intermediate_size =
         static_cast<std::uint32_t>(shared_down_weight.size(1));
@@ -192,10 +189,16 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     const auto num_up_rows = 2ull * problem.intermediate_size;
     const auto expert_width = problem.input_size();
     const auto ctas_per_expert = num_up_rows / UpGemm::kTileShapeM;
-    TORCH_CHECK(ctas_per_expert <= MoEDims::KernelConfig::kMaxCtasPerExpert,
-                "routed CTA group exceeds its capacity for intermediate_size=",
-                problem.intermediate_size, ".");
+    TORCH_CHECK(
+        ctas_per_expert > 0u &&
+            ctas_per_expert <= MoEDims::KernelConfig::kMaxCtasPerExpert &&
+            problem.intermediate_size % DownGemm::kTileShapeK == 0u,
+        "invalid routed CTA group for intermediate_size=",
+        problem.intermediate_size, ".");
     const auto rows_per_tile_group = ctas_per_expert * DownGemm::kTileShapeM;
+    TORCH_CHECK(expert_width > 0u && expert_width % rows_per_tile_group == 0u,
+                "routed down requires whole CTA groups of ",
+                rows_per_tile_group, " rows, got ", expert_width, ".");
     const auto down_m_tiles_per_task = expert_width / rows_per_tile_group;
 
     const std::uint32_t num_latent_tiles =
@@ -204,10 +207,11 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     const std::uint32_t num_down_tiles =
         problem.hidden_size / SharedDownGemm::kTileShapeM;
     if (problem.use_latent) {
-        TORCH_CHECK(num_latent_ctas % num_latent_tiles == 0u,
-                    "the latent CTA budget (", num_latent_ctas,
-                    ") must cover whole 128-row M tiles of latent_size=",
-                    problem.latent_size, ".");
+        TORCH_CHECK(
+            num_latent_tiles > 0u && num_latent_ctas % num_latent_tiles == 0u,
+            "the latent CTA budget (", num_latent_ctas,
+            ") must cover whole 128-row M tiles of latent_size=",
+            problem.latent_size, ".");
     }
     TORCH_CHECK(num_shared_ctas % num_up_tiles == 0u, "the shared CTA budget (",
                 num_shared_ctas,
@@ -223,6 +227,10 @@ moe::MoERuntime BuildRuntimeConfig(const MoEProblemSize& problem) {
     const std::uint32_t cluster_size = num_latent_splits > num_shared_splits
                                            ? num_latent_splits
                                            : num_shared_splits;
+    // Split-K storage and the cooperative BS32 router support up to four CTAs.
+    TORCH_CHECK(cluster_size <= MoEDims::KernelConfig::kMaxClusterSize,
+                "MoE needs a cluster of ", cluster_size, " CTAs, maximum is ",
+                MoEDims::KernelConfig::kMaxClusterSize, ".");
 
     moe::MoERuntime runtime(problem, num_router_ctas, num_latent_ctas,
                             num_shared_ctas);
@@ -333,6 +341,9 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
         "top_k must be between 1 and ", MoEDims::kMaxTopk, ".");
 
     CheckRouterWeightShape(router_weight, problem);
+    TORCH_CHECK(problem.num_experts == MoEDims::kNumExperts, "router requires ",
+                MoEDims::kNumExperts, " experts per gate, got ",
+                problem.num_experts, ".");
     CheckRoutedExpertShape<MoEDims>(expert_up_weights, expert_down_weights,
                                     problem);
     if (latent_down_weight.defined() && latent_up_weight.defined()) {
@@ -500,9 +511,17 @@ struct MoEKernelDispatcher {
                  moe::MoEDims_E512_N512_K2048<QuantMXFP8{}, Tokens, WorldSize>,
                  moe::MoEDims_E512_N512_K2048<QuantMXFP4{}, Tokens, WorldSize>>;
 
-    using DimsAll =
-        decltype(concat(concat(DimsPerWorld<1, 8>{}, DimsPerWorld<4, 8>{}),
-                        concat(DimsPerWorld<1, 16>{}, DimsPerWorld<4, 16>{})));
+    template <std::uint32_t Tokens>
+    using DimsForTokens =
+        decltype(concat(DimsPerWorld<1, Tokens>{}, DimsPerWorld<4, Tokens>{}));
+    using DimsAll = decltype(concat(
+        concat(DimsForTokens<8>{}, DimsForTokens<16>{}), DimsForTokens<32>{}));
+
+    static std::uint32_t token_capacity(int64_t tokens) {
+        TORCH_CHECK(tokens >= 1 && tokens <= 32,
+                    "num_tokens must be in [1, 32], got ", tokens, ".");
+        return tokens <= 8 ? 8u : (tokens <= 16 ? 16u : 32u);
+    }
 
     template <typename Dims>
     static constexpr QuantRecipe recipe_of() {
@@ -518,19 +537,14 @@ struct MoEKernelDispatcher {
     }
 
     template <typename Dims>
-    static constexpr bool is_wide() {
-        return Dims::kNumTokens > 8u;
-    }
-
-    template <typename Dims>
-    static constexpr const char* tag() {
+    static std::string tag() {
+        const auto prefix = "BS" + std::to_string(Dims::kNumTokens) + "-";
         if constexpr (recipe_of<Dims>() == QuantRecipe::kW4A8) {
-            return is_wide<Dims>() ? "BS16-w4a8-mxfp4" : "BS8-w4a8-mxfp4";
+            return prefix + "w4a8-mxfp4";
         } else if constexpr (recipe_of<Dims>() == QuantRecipe::kMXFP8) {
-            return is_wide<Dims>() ? "BS16-w8a8-mxfp8" : "BS8-w8a8-mxfp8";
+            return prefix + "w8a8-mxfp8";
         } else {
-            return is_wide<Dims>() ? "BS16-w8a8-blockwise"
-                                   : "BS8-w8a8-blockwise";
+            return prefix + "w8a8-blockwise";
         }
     }
 
@@ -538,10 +552,11 @@ struct MoEKernelDispatcher {
     static int64_t workspace_size(TypeList<Dims...>,
                                   const moe::MoEProblemSize& problem) {
         std::size_t bytes = 0;
+        const auto capacity =
+            problem.num_tokens == 0u ? 0u : token_capacity(problem.num_tokens);
         auto include = [&](auto dims) {
             using D = decltype(dims);
-            if (problem.num_tokens == 0u ||
-                is_wide<D>() == (problem.num_tokens > 8u)) {
+            if (capacity == 0u || D::kNumTokens == capacity) {
                 bytes = std::max(bytes, moe::MoEWorkspace<D>::bytes(problem));
             }
         };
@@ -550,12 +565,13 @@ struct MoEKernelDispatcher {
     }
 
     template <typename... Dims>
-    static constexpr int64_t tail_bytes_of(TypeList<Dims...>, bool wide,
+    static constexpr int64_t tail_bytes_of(TypeList<Dims...>,
+                                           std::uint32_t capacity,
                                            int64_t tp_size,
                                            std::uint32_t hidden_size,
                                            std::uint32_t latent_size) {
         int64_t bytes = 0;
-        ((bytes = (is_wide<Dims>() == wide &&
+        ((bytes = (Dims::kNumTokens == capacity &&
                            Dims::KernelConfig::kTpSize == tp_size &&
                            recipe_of<Dims>() == QuantRecipe::kBWFP8
                        ? moe::tail_region_bytes<Dims>(hidden_size, latent_size)
@@ -564,23 +580,25 @@ struct MoEKernelDispatcher {
         return bytes;
     }
 
-    static int64_t tail_region_bytes(bool wide, int64_t tp_size,
+    static int64_t tail_region_bytes(std::uint32_t capacity, int64_t tp_size,
                                      std::uint32_t hidden_size,
                                      std::uint32_t latent_size) {
-        return tail_bytes_of(DimsAll{}, wide, tp_size, hidden_size,
+        return tail_bytes_of(DimsAll{}, capacity, tp_size, hidden_size,
                              latent_size);
     }
 
     template <typename... Dims>
     static void print_matching(TypeList<Dims...>, const std::string& mode) {
-        const auto wanted = [&mode](const char* name) {
-            return mode.empty() ||
-                   std::string(name).find(mode) != std::string::npos;
+        const auto print_one = [&mode](auto dims) {
+            using D = decltype(dims);
+            if constexpr (D::KernelConfig::kTpSize == 1) {
+                const auto name = tag<D>();
+                if (name.find(mode) != std::string::npos) {
+                    moe::PrintDimsKernelInfo<D>(name.c_str());
+                }
+            }
         };
-        ((wanted(tag<Dims>()) && Dims::KernelConfig::kTpSize == 1
-              ? (moe::PrintDimsKernelInfo<Dims>(tag<Dims>()), 0)
-              : 0),
-         ...);
+        (print_one(Dims{}), ...);
     }
 
     static void print(const std::string& quant_mode) {
@@ -589,9 +607,10 @@ struct MoEKernelDispatcher {
 
     // Invoke `launch(Dims{})` for the one matching schedule.
     template <typename Launch, typename... Dims>
-    static bool launch_matching(TypeList<Dims...>, int64_t tp_size, bool wide,
-                                QuantRecipe recipe, Launch&& launch) {
-        return ((is_wide<Dims>() == wide &&
+    static bool launch_matching(TypeList<Dims...>, int64_t tp_size,
+                                std::uint32_t capacity, QuantRecipe recipe,
+                                Launch&& launch) {
+        return ((Dims::kNumTokens == capacity &&
                          Dims::KernelConfig::kTpSize == tp_size &&
                          recipe_of<Dims>() == recipe
                      ? (launch(Dims{}), true)
@@ -606,9 +625,9 @@ struct MoEKernelDispatcher {
     }
 
     template <typename Launch>
-    static bool launch(int64_t tp_size, bool wide,
+    static bool launch(int64_t tp_size, int64_t tokens,
                        const std::string& quant_mode, Launch&& launch) {
-        return launch_matching(DimsAll{}, tp_size, wide,
+        return launch_matching(DimsAll{}, tp_size, token_capacity(tokens),
                                mode_to_recipe(quant_mode),
                                std::forward<Launch>(launch));
     }
@@ -618,7 +637,6 @@ int64_t GetWorkspaceSize(std::uint32_t max_tokens, std::uint32_t hidden_size,
                          std::uint32_t intermediate_size,
                          std::uint32_t latent_size, std::uint32_t num_experts,
                          std::uint32_t num_router_gates) {
-    TORCH_CHECK(max_tokens <= 16u, "MoE workspace supports at most 16 tokens.");
     return MoEKernelDispatcher::workspace_size(
         MoEKernelDispatcher::DimsAll{},
         {max_tokens, hidden_size, intermediate_size, latent_size, num_experts,
@@ -700,18 +718,20 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
     };
 
     const bool launched = MoEKernelDispatcher::launch(
-        tp_size, input.size(0) > 8, quant_mode,
+        tp_size, input.size(0), quant_mode,
         [&](auto dims_tag) { launch_func(dims_tag); });
     TORCH_CHECK(launched, "no schedule matches quant_mode=", quant_mode,
                 ", tp_size=", tp_size, ".");
 }
 
-int64_t MoETailRegionBytes(bool wide, int64_t tp_size,
+int64_t MoETailRegionBytes(std::uint32_t capacity, int64_t tp_size,
                            std::uint32_t hidden_size,
                            std::uint32_t latent_size) {
     TORCH_CHECK(tp_size == 1 || tp_size == 4, "tp_size must be 1 or 4.");
-    return MoEKernelDispatcher::tail_region_bytes(wide, tp_size, hidden_size,
-                                                  latent_size);
+    TORCH_CHECK(capacity == 8u || capacity == 16u || capacity == 32u,
+                "token capacity must be 8, 16 or 32.");
+    return MoEKernelDispatcher::tail_region_bytes(capacity, tp_size,
+                                                  hidden_size, latent_size);
 }
 
 }  // namespace halops

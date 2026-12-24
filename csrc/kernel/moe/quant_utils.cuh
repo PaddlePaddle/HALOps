@@ -238,8 +238,8 @@ struct SmemTileQuantizer {
         static_assert(
             Quant::kMethod != QuantMethod::kMXFP8 || QuantBlock == 128u,
             "one 128-K block is four 32-K sub-blocks");
-        static_assert(Quant::kMethod == QuantMethod::kMXFP8 || NumRows <= 16u,
-                      "FP8 quantize supports BS<=16");
+        static_assert(Quant::kMethod == QuantMethod::kMXFP8 || NumRows <= 32u,
+                      "FP8 quantize supports BS<=32");
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         const std::uint32_t col = lane_idx * 4u;
         const std::uint32_t global_row = row_start + row;

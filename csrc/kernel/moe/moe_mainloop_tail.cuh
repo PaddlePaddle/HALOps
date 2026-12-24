@@ -82,8 +82,9 @@ struct TailPhase {
                 workspace->cta_comm->wait_shared_down_tasks(smem->launch_parity,
                                                             shared_ctas);
             }
+            // Thread 0 acquired the shared-down stores. The barrier makes
+            // them visible to the other readers in the calc warps.
             WarpRole::sync_calc_threads();
-            __threadfence();
         }
     }
 
@@ -97,11 +98,14 @@ struct TailPhase {
 
         using Group =
             TailGroup<Geometry::kTpSize, Geometry::kMaxTokens, Geometry, P>;
+        // Only peer mailboxes need a separate epoch. Local xbuf follows
+        // the same double-buffering as the other per-launch workspace.
+        const auto parity =
+            Geometry::kTpSize == 1 ? smem->launch_parity : smem->tail_parity;
         auto* const scratch =
             reinterpret_cast<std::uint8_t*>(&smem->routed_experts);
         if (input.token < params.problem_size.num_tokens) {
-            Group::normalize_and_publish(params, input, tid, scratch,
-                                         smem->tail_parity);
+            Group::normalize_and_publish(params, input, tid, scratch, parity);
         }
 
         if (blockIdx.x >= Geometry::kNumCtas) return;
@@ -112,11 +116,13 @@ struct TailPhase {
                       "the fixed tail scratch must fit the phase SMEM union");
         wait_shared(workspace, smem, shared_ctas);
         Group::run(params, workspace->shared_down_out.data, blockIdx.x, tid,
-                   scratch, smem->tail_parity);
-        WarpRole::sync_calc_threads();
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            __threadfence();
-            atomicAdd(params.tail_epochs, 1u);
+                   scratch, parity);
+        if constexpr (Geometry::kTpSize > 1) {
+            WarpRole::sync_calc_threads();
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                __threadfence();
+                atomicAdd(params.tail_epochs, 1u);
+            }
         }
     }
 };

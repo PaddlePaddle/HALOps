@@ -582,6 +582,10 @@ __device__ static void topk_one_token(
     const cutlass::Array<float, kExpertsPerThread> logits =
         load_logits_one_token<Dims, kExpertsPerThread>(workspace, 0u,
                                                        token_idx);
+    // Load both gates together. A single gate aliases the first row.
+    static_assert(Dims::KernelConfig::kMaxRouterGates == 2u);
+    const auto other = load_logits_one_token<Dims, kExpertsPerThread>(
+        workspace, num_router_gates - 1u, token_idx);
     float scores[kExpertsPerThread];
     uint32_t expert_id[kExpertsPerThread];
     fp32_candidates<kExpertsPerThread>(lane_idx, logits, scores, expert_id);
@@ -589,8 +593,6 @@ __device__ static void topk_one_token(
         warp_softmax_inplace<kExpertsPerThread>(scores);
     }
     if (num_router_gates > 1u) {
-        const auto other = load_logits_one_token<Dims, kExpertsPerThread>(
-            workspace, 1u, token_idx);
         float second[kExpertsPerThread];
         fp32_candidates<kExpertsPerThread>(lane_idx, other, second, expert_id);
         if (scoring_func == ScoringFunc::kSoftmax) {

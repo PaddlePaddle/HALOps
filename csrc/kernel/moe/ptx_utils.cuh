@@ -87,6 +87,14 @@ cluster_load_v4(std::uint32_t mapped_addr) {
     return v;
 }
 
+__device__ static __forceinline__ void cluster_store_v4(
+    std::uint32_t mapped_addr, uint4 v) {
+    asm volatile("st.shared::cluster.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :
+                 : "r"(mapped_addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
 // Device-scope acquire load of a 32-bit word (ld.acquire.gpu).
 __device__ static __forceinline__ uint32_t
 global_load_acquire_u32(const uint32_t* addr) {

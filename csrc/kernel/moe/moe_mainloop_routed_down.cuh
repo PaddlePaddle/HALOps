@@ -104,7 +104,7 @@ struct RoutedDownProjectionBase
             if (token >= routed_count) break;
             const std::uint32_t slot =
                 smem->routing.expert_row_slot[expert_start + token];
-            workspace->routed_down_out(slot, out_col) =
+            *workspace->routed_down_ptr(slot, out_col) =
                 static_cast<DataType::ElementOut>(acc_out[j]);
         }
     }
@@ -125,6 +125,7 @@ struct RoutedDownProjectionBase
     }
 
     // Arm and load one activation tile; an empty expert arms nothing.
+    template <bool DeferArrival = false>
     __device__ static void load_input_tile(
         SharedStorage* __restrict__ smem,
         const CUtensorMap& tma_down_activations_desc,
@@ -133,13 +134,17 @@ struct RoutedDownProjectionBase
         std::uint32_t k_iter_id) {
         if (routed_count == 0u) return;
         const std::uint32_t slot = step_local % Slots::kNumSlots;
-        smem->barriers.routed.down_input_and_weight_ready.arrive(
-            slot, down_act_tx_bytes(gemm_n));
-        tma_load_2d(
-            tma_down_activations_desc, /*coord0=*/k_iter_id * 128u,
-            /*coord1=*/expert_start,
-            &smem->routed_experts.act_down_input[slot][0],
-            smem->barriers.routed.down_input_and_weight_ready.raw(slot));
+        auto& ready = smem->barriers.routed.down_input_and_weight_ready;
+        if constexpr (DeferArrival) {
+            cutlass::arch::ClusterTransactionBarrier::expect_transaction(
+                ready.raw(slot), down_act_tx_bytes(gemm_n));
+        } else {
+            ready.arrive(slot, down_act_tx_bytes(gemm_n));
+        }
+        tma_load_2d(tma_down_activations_desc, /*coord0=*/k_iter_id * 128u,
+                    /*coord1=*/expert_start,
+                    &smem->routed_experts.act_down_input[slot][0],
+                    ready.raw(slot));
     }
 
     // A transfer can fill consecutive physical weight tiles in one ring stage.
@@ -158,13 +163,13 @@ struct RoutedDownProjectionBase
         TaskScheduler<Traits>& sched) {
         TaskInfo task;
         while (sched.get_next_task(task)) {
-            const std::uint64_t done_inc = PackedTokenCounts<Dims>::increment(
-                smem->routing.token_mask(task.local_expert_idx));
+            const auto token_mask =
+                smem->routing.token_mask(task.local_expert_idx);
             while (shared_load_acquire_u32(&smem->down_task_stores) <
                    WarpRole::kCalcWarpCount * (task.task_id + 1u)) {
             }
-            workspace->cta_comm->publish_down_task(smem->launch_parity,
-                                                   task.m_block_idx, done_inc);
+            workspace->cta_comm->publish_down_task(
+                smem->launch_parity, task.m_block_idx, token_mask);
         }
     }
 
@@ -204,7 +209,9 @@ struct RoutedDownProjection<KernelTraits, true>
         const CUtensorMap& weights_desc, const CUtensorMap& scale_desc,
         const CUtensorMap& input_desc, TaskScheduler<Traits>& sched,
         MoEProblemSize const& problem, std::uint32_t m_tiles_per_task,
-        std::uint32_t num_k_tiles, std::uint64_t cache_hint) {
+        auto num_k_tiles, std::uint64_t cache_hint) {
+        constexpr bool kFullRing =
+            cute::is_constant<Slots::kNumSlots, decltype(num_k_tiles)>::value;
         const auto warp = WarpRole::get_warp_idx();
         const auto lane = WarpRole::get_lane_idx();
         if (WarpRole::is_publish_warp(warp)) {
@@ -246,11 +253,12 @@ struct RoutedDownProjection<KernelTraits, true>
                                            scales, layout, tile, expert, gemm_m,
                                            up_steps, cache_hint);
                 } else if (WarpRole::is_other_loader_warp(warp)) {
-                    run_load_input_k_loop(smem, workspace, input_desc, tile,
-                                          start, count, problem.num_tokens);
+                    run_load_input_k_loop<kFullRing>(smem, workspace,
+                                                     input_desc, tile, start,
+                                                     count, problem.num_tokens);
                 } else if (WarpRole::is_mma_issuer_warp(warp)) {
                     run_mma_k_loop(smem, tile, scales, layout, expert, gemm_m,
-                                   acc_task);
+                                   acc_task, e);
                 } else if (WarpRole::is_calc_warp(warp)) {
                     load_accumulators(smem, workspace, tile, start, count,
                                       acc_task);
@@ -296,13 +304,68 @@ struct RoutedDownProjection<KernelTraits, true>
         }
     }
 
+    // Issue all four activation loads while the scale words are in flight.
+    __device__ static void load_input_ring(SharedStorage* smem,
+                                           Workspace const* workspace,
+                                           const CUtensorMap& desc,
+                                           TileGroup tile, std::uint32_t start,
+                                           std::uint32_t count,
+                                           std::uint32_t gemm_n) {
+        const auto lane = WarpRole::get_lane_idx();
+        auto& barriers = smem->barriers.routed;
+        static_assert(DownGemm::kTileShapeK / DownGemm::InputQuant::kBlockSize *
+                          sizeof(typename DownGemm::InputQuant::ScaleType) ==
+                      sizeof(std::uint32_t));
+        uint4 scales{};
+        if (lane < count) {
+            scales = *reinterpret_cast<const uint4*>(
+                &workspace->routed_up_out.scales(start + lane, 0u));
+        }
+        if (lane < Slots::kNumSlots) {
+            fence_proxy_async_global();
+            const auto step = tile.first_step + lane;
+            if (tile.first_step != 0u) {
+                barriers.down_weight_empty.wait(step - Slots::kNumSlots);
+            }
+            Base::template load_input_tile<true>(smem, desc, start, count,
+                                                 gemm_n, step, lane);
+        }
+        __syncwarp();
+        if (lane < DownGemm::kTileShapeN) {
+            const auto at = sf_atom_offset(lane, 0u);
+            auto& dst = smem->routed_experts.act_down_scale;
+            *reinterpret_cast<std::uint32_t*>(dst[0] + at) = scales.x;
+            *reinterpret_cast<std::uint32_t*>(dst[1] + at) = scales.y;
+            *reinterpret_cast<std::uint32_t*>(dst[2] + at) = scales.z;
+            *reinterpret_cast<std::uint32_t*>(dst[3] + at) = scales.w;
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        }
+        // Complete each input arrival only after all scale stores are visible.
+        __syncwarp();
+        if (lane < Slots::kNumSlots) {
+            cute::arrive_barrier(
+                barriers.down_input_and_weight_ready.data[lane]);
+        }
+    }
+
+    template <bool FullRing>
     __device__ static void run_load_input_k_loop(
         SharedStorage* smem, Workspace const* workspace,
         const CUtensorMap& desc, TileGroup tile, std::uint32_t start,
         std::uint32_t count, std::uint32_t gemm_n) {
         const auto lane = WarpRole::get_lane_idx();
-        workspace->cta_comm->wait_up_out(smem->launch_parity, start,
-                                         Base::up_ready_mask(tile.num_k_tiles));
+        // All lanes need the same Up slab. Share lane 0's acquire before
+        // any lane reads its scales or issues an activation TMA.
+        if (!DownGemm::kTp1Bs32MxFp4 || lane == 0u) {
+            workspace->cta_comm->wait_up_out(
+                smem->launch_parity, start,
+                Base::up_ready_mask(tile.num_k_tiles));
+        }
+        if constexpr (DownGemm::kTp1Bs32MxFp4) __syncwarp();
+        if constexpr (FullRing && Slots::kNumSlots == 4u) {
+            load_input_ring(smem, workspace, desc, tile, start, count, gemm_n);
+            return;
+        }
         if (lane == 0u) fence_proxy_async_global();
         for (std::uint32_t k = 0; k < tile.num_k_tiles; ++k) {
             const auto step = tile.first_step + k;
@@ -320,11 +383,19 @@ struct RoutedDownProjection<KernelTraits, true>
     __device__ static void run_mma_k_loop(
         SharedStorage* smem, TileGroup tile,
         const typename DownGemm::ElementScale* scales, ScaleLayout layout,
-        std::uint32_t expert, std::uint32_t gemm_m, std::uint32_t acc_task) {
+        std::uint32_t expert, std::uint32_t gemm_m, std::uint32_t acc_task,
+        std::uint32_t local_expert_idx) {
         auto& barriers = smem->barriers.routed;
         auto& storage = smem->routed_experts;
         const auto tmem = smem->tmem_ptr;
         typename DownGemm::TiledMma mma{};
+        if constexpr (DownGemm::kTp1Bs32MxFp4) {
+            // Up packs each active expert's rows at the start of B. Encode N
+            // in groups of eight while keeping the full TMEM slot stride.
+            const auto count =
+                __popc(smem->routing.token_mask(local_expert_idx));
+            mma.idesc_.n_dim_ = (count + 7u) >> 3;
+        }
         auto cta_mma = mma.get_slice(cute::_0{});
         typename Base::SBLayout input_layout{};
         auto acc = Base::make_accumulator_fragment(cta_mma);
@@ -571,6 +642,12 @@ struct RoutedDownProjection<KernelTraits, false>
         for (std::uint32_t k = 0; k < tile.num_k_tiles; ++k) {
             const auto step = tile.first_step + k;
             if (step >= Slots::kNumSlots) {
+                // The first Down inputs can overlap the last Up MMAs. Before
+                // wrapping, drain Up via its private scale barrier. Otherwise
+                // a stale accumulator parity can look like a completed Down
+                // step and this loader can arrive twice on the same slot.
+                if (step == Slots::kNumSlots && up_steps != 0u)
+                    smem->barriers.routed.input_scale_empty.wait(up_steps - 1u);
                 smem->barriers.routed.accumulator_ready.wait(up_steps + step -
                                                              Slots::kNumSlots);
                 smem->barriers.routed.accumulator_empty.wait(up_steps + step -
@@ -656,7 +733,7 @@ struct RoutedDownProjection<KernelTraits, false>
                            lane_base);
     }
 
-    // One lane per (row, K block) stages the tile's activation scale rows.
+    // A warp stages the tile's activation scales in one or two passes.
     __device__ static void load_down_input_scale(
         SharedStorage* __restrict__ smem,
         Workspace const* __restrict__ workspace, std::uint32_t expert_start,
@@ -664,12 +741,12 @@ struct RoutedDownProjection<KernelTraits, false>
         std::uint32_t nb) {
         if (routed_count == 0u) return;
         const std::uint32_t lane = WarpRole::get_lane_idx();
-        const std::uint32_t row = lane % DownGemm::kTileShapeN;
-        const std::uint32_t sub = lane / DownGemm::kTileShapeN;
         constexpr auto kBlocksPerTile = DownGemm::MmaCore::kNumQuantBlocksB;
-        static_assert(kBlocksPerTile * DownGemm::kTileShapeN <=
-                      WarpRole::kThreadsPerWarp);
-        if (sub < kBlocksPerTile) {
+#pragma unroll
+        for (auto i = lane; i < kBlocksPerTile * DownGemm::kTileShapeN;
+             i += WarpRole::kThreadsPerWarp) {
+            const auto row = i % DownGemm::kTileShapeN;
+            const auto sub = i / DownGemm::kTileShapeN;
             const std::uint32_t slot = step_local % Slots::kNumSlots;
             const std::uint32_t block = nb * kBlocksPerTile + sub;
             float scale = 0.f;

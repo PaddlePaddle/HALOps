@@ -420,16 +420,62 @@ struct CollectiveMainloopMoE {
         }
     }
 
+    // Warp 0 exchanges disjoint token windows with the other router CTAs.
+    template <std::uint32_t NumCtas>
+    __device__ static void exchange_topk(SharedStorage* smem,
+                                         std::uint32_t lane) {
+        constexpr auto kPairs = Dims::kNumTokens / NumCtas * Dims::kMaxTopk;
+        static_assert(kPairs * sizeof(std::uint16_t) % sizeof(uint4) == 0u);
+        constexpr auto kIdWords =
+            kPairs * sizeof(std::uint16_t) / sizeof(uint4);
+        constexpr auto kWords =
+            kIdWords + kPairs * sizeof(float) / sizeof(uint4);
+        auto& barrier = smem->barriers.router_coop;
+        // Four CTAs can send disjoint windows as soon as each is ready.
+        constexpr bool kPush = Dims::kNumTokens == 32u && NumCtas == 4u;
+        if constexpr (!kPush) barrier.template sync<NumCtas>(0u);
+        const auto rank = cute::block_rank_in_cluster();
+#pragma unroll
+        for (auto j = lane; j < kWords; j += WarpRole::kThreadsPerWarp) {
+            auto window = [&](std::uint32_t block) {
+                const auto at = (block % NumCtas) * kPairs;
+                auto& scratch = smem->routing_scratch;
+                auto* ids = reinterpret_cast<uint4*>(&scratch.topk_ids[at]);
+                auto* weights =
+                    reinterpret_cast<uint4*>(&scratch.topk_weights[at]);
+                return j < kIdWords ? ids + j : weights + (j - kIdWords);
+            };
+            if constexpr (kPush) {
+                auto* word = window(rank);
+                const uint4 value = *word;
+#pragma unroll
+                for (std::uint32_t i = 1; i < NumCtas; ++i) {
+                    cluster_store_v4(cluster_map_shared_rank(word, rank ^ i),
+                                     value);
+                }
+            } else {
+#pragma unroll
+                for (std::uint32_t i = 1; i < NumCtas; ++i) {
+                    auto* word = window(rank ^ i);
+                    *word = cluster_load_v4(
+                        cluster_map_shared_rank(word, rank ^ i));
+                }
+            }
+        }
+        // Finish all peer accesses before consuming or reusing scratch.
+        __syncwarp();
+        barrier.template sync<NumCtas>(kPush ? 0u : 1u);
+    }
+
     // Compute router logits and build routing tables.
     __device__ static void run_router_topk(
         Params const& params, Workspace const* __restrict__ workspace,
         SharedStorage* __restrict__ smem, std::uint32_t lane_idx) {
         constexpr std::uint32_t kExpertsPerThread = Dims::kNumExperts / 32u;
 
-        // Use one warp per token; cluster pairs divide wider token batches.
-        const bool coop_topk =
-            params.runtime.cluster_size >= 2u &&
-            params.problem_size.num_tokens > WarpRole::kCalcWarpCount;
+        const auto cluster = params.runtime.cluster_size;
+        const bool coop_topk = cluster >= 2u && params.problem_size.num_tokens >
+                                                    WarpRole::kCalcWarpCount;
         const auto correction_bias =
             load_correction_bias<kExpertsPerThread>(params.correction_bias);
         if (threadIdx.x == 0u) {
@@ -439,16 +485,16 @@ struct CollectiveMainloopMoE {
         }
         WarpRole::sync_calc_threads();
         const std::uint32_t calc_warp_idx = WarpRole::get_calc_warp_idx();
-        // Cluster pairs select one token half per CTA.
-        constexpr std::uint32_t kTokensPerCta = (Dims::kNumTokens + 1u) / 2u;
-        static_assert(kTokensPerCta <= WarpRole::kCalcWarpCount,
-                      "one warp per token must cover a split block");
-        const std::uint32_t tok_base =
-            coop_topk ? (blockIdx.x % 2u) * kTokensPerCta : 0u;
-        const std::uint32_t tok_end =
+        const bool four_ctas = Dims::kNumTokens == 32u && cluster == 4u;
+        const auto tokens_per_cta = four_ctas ? 8u : Dims::kNumTokens / 2u;
+        const auto tok_base =
             coop_topk
-                ? min(tok_base + kTokensPerCta, params.problem_size.num_tokens)
-                : params.problem_size.num_tokens;
+                ? (cute::block_rank_in_cluster() % (four_ctas ? 4u : 2u)) *
+                      tokens_per_cta
+                : 0u;
+        const auto tok_end = coop_topk ? min(tok_base + tokens_per_cta,
+                                             params.problem_size.num_tokens)
+                                       : params.problem_size.num_tokens;
         // One call site keeps a single copy of the selection code.
 #pragma unroll 1
         for (std::uint32_t tok = tok_base + calc_warp_idx; tok < tok_end;
@@ -459,46 +505,15 @@ struct CollectiveMainloopMoE {
                 params.per_expert_scale, workspace, smem);
         }
         WarpRole::sync_calc_threads();
-        if (coop_topk) {
-            // Exchange token halves through cluster shared memory.
+        if constexpr (Dims::kNumTokens > WarpRole::kCalcWarpCount) {
+            if (!coop_topk) return;
             if (calc_warp_idx == 0u) {
-                using Coop = decltype(smem->barriers.router_coop);
-                const std::uint32_t peer_rank =
-                    cute::block_rank_in_cluster() ^ 1u;
-                if (lane_idx == 0u) {
-                    smem->barriers.router_coop.arrive();
-                    Coop::arrive_remote(
-                        smem->barriers.router_coop.partner(peer_rank));
+                if (four_ctas) {
+                    exchange_topk<4u>(smem, lane_idx);
+                } else {
+                    exchange_topk<2u>(smem, lane_idx);
                 }
-                smem->barriers.router_coop.wait();
-                // Copy the partner IDs and weights as 16-byte words.
-                constexpr std::uint32_t kPairs = kTokensPerCta * Dims::kMaxTopk;
-                static_assert(
-                    kPairs * sizeof(std::uint16_t) % sizeof(uint4) == 0u,
-                    "a half's ids and weights must be whole words");
-                constexpr std::uint32_t kIdWords =
-                    kPairs * sizeof(std::uint16_t) / sizeof(uint4);
-                constexpr std::uint32_t kWords =
-                    kIdWords + kPairs * sizeof(float) / sizeof(uint4);
-                static_assert(kWords <= WarpRole::kThreadsPerWarp,
-                              "one word per lane");
-                const std::uint32_t peer_base =
-                    (tok_base + kTokensPerCta) % (kTokensPerCta * 2u);
-                const std::uint32_t at = peer_base * Dims::kMaxTopk;
-                auto* ids = reinterpret_cast<uint4*>(
-                    &smem->routing_scratch.topk_ids[at]);
-                auto* weights = reinterpret_cast<uint4*>(
-                    &smem->routing_scratch.topk_weights[at]);
-                if (lane_idx < kWords) {
-                    uint4* word = lane_idx < kIdWords
-                                      ? ids + lane_idx
-                                      : weights + (lane_idx - kIdWords);
-                    *word = cluster_load_v4(
-                        cluster_map_shared_rank(word, peer_rank));
-                }
-                __syncwarp();
             }
-            // The other calc warps read the swapped half too.
             WarpRole::sync_calc_threads();
         }
     }
@@ -591,7 +606,8 @@ struct CollectiveMainloopMoE {
                            SharedStorage* __restrict__ smem,
                            TaskScheduler<KernelTraits>& sched) {
         Workspace const* __restrict__ workspace = &params.workspace;
-        if (WarpRole::is_other_loader_thread()) {
+        using Up = RoutedUpProjection<KernelTraits>;
+        if (Up::is_input_loader()) {
             if (params.problem_size.use_latent) {
                 std::uint32_t num_latent_tasks =
                     params.problem_size.latent_size /
@@ -602,27 +618,38 @@ struct CollectiveMainloopMoE {
                 fence_proxy_async_global();
             }
         }
-        RoutedUpProjection<KernelTraits>::run(
-            params.expert_scales_up, params.activation, params.situ_beta,
-            params.situ_linear_beta, workspace, smem,
-            params.tma_up_weights_desc, sched, params.problem_size,
-            get_tma_cache_hint(true));
+        Up::run(params.expert_scales_up, params.activation, params.situ_beta,
+                params.situ_linear_beta, workspace, smem,
+                params.tma_up_weights_desc, sched, params.problem_size,
+                get_tma_cache_hint(true));
     }
 
     // Run scheduled down-projection tasks.
-    template <typename MTilesPerTask>
-    __device__ __forceinline__ void run_down(Params const& params,
-                                             SharedStorage* __restrict__ smem,
-                                             TaskScheduler<KernelTraits>& sched,
-                                             MTilesPerTask m_tiles_per_task) {
-        const auto num_k_tiles = params.problem_size.intermediate_size /
-                                 Traits::RoutedDownGemm::kTileShapeK;
-        RoutedDownProjection<KernelTraits>::run(
-            params.expert_scales_down, &params.workspace, smem,
-            params.layouts.routed_down_scale, params.tma_down_weights_desc,
-            params.tma_down_scale_desc, params.tma_down_activations_desc, sched,
-            params.problem_size, m_tiles_per_task, num_k_tiles,
-            get_tma_cache_hint(true));
+    __device__ __forceinline__ void run_down(
+        Params const& params, SharedStorage* __restrict__ smem,
+        TaskScheduler<KernelTraits>& sched) {
+        using Down = typename Traits::RoutedDownGemm;
+        constexpr auto tiles_per_stage = Down::kWeightTilesPerStage;
+        constexpr auto slots = GemmSlots<Dims, Down>::kNumSlots;
+        const auto m_tiles_per_task = params.runtime.down_m_tiles_per_task;
+        const auto width = params.problem_size.intermediate_size;
+
+        const auto run = [&](auto m_tiles, auto num_k_tiles) {
+            RoutedDownProjection<KernelTraits>::run(
+                params.expert_scales_down, &params.workspace, smem,
+                params.layouts.routed_down_scale, params.tma_down_weights_desc,
+                params.tma_down_scale_desc, params.tma_down_activations_desc,
+                sched, params.problem_size, m_tiles, num_k_tiles,
+                get_tma_cache_hint(true));
+        };
+
+        // One full K ring per task makes the starting slot constant.
+        if (m_tiles_per_task == tiles_per_stage &&
+            width == slots * Down::kTileShapeK) {
+            run(cute::Int<tiles_per_stage>{}, cute::Int<slots>{});
+        } else {
+            run(m_tiles_per_task, width / Down::kTileShapeK);
+        }
     }
 
     // Prefetch the TMA descriptors.
@@ -702,14 +729,12 @@ struct CollectiveMainloopMoE {
 
     __device__ void run_tail(Params const& params,
                              SharedStorage* __restrict__ smem) {
-        if constexpr (TailGeometry::kTpSize > 1) {
-            Tail::prefetch_weights(params);
-        }
+        Tail::prefetch_weights(params);
         if (!WarpRole::is_calc_thread()) return;
 
+        typename Tail::LatentInput input;
         const auto first_token_cta = min(
             TailGeometry::kNumCtas, gridDim.x - params.problem_size.num_tokens);
-        typename Tail::LatentInput input;
         input.token = blockIdx.x >= first_token_cta
                           ? blockIdx.x - first_token_cta
                           : params.problem_size.num_tokens;
@@ -732,7 +757,8 @@ struct CollectiveMainloopMoE {
                                                    TailGeometry::kThreads);
             if (vec >= params.tail_runtime.latent_vector_count) continue;
             auto value =
-                combine_routed(workspace, smem, input.token, vec, params.top_k);
+                combine_routed(workspace, smem, input.token, vec, params.top_k,
+                               params.runtime.down_m_tiles_per_task);
             if constexpr (TailGeometry::kTpSize > 1) {
                 value = OneShotAllReduce<TailGeometry>::push_reduce(
                     params, value, Reduction::kLatent, smem->tail_parity & 1u,
@@ -745,25 +771,35 @@ struct CollectiveMainloopMoE {
     __device__ static __forceinline__ Vec16
     combine_routed(Workspace const* __restrict__ workspace,
                    SharedStorage* __restrict__ smem, std::uint32_t token,
-                   std::uint32_t vec, std::uint32_t top_k) {
+                   std::uint32_t vec, std::uint32_t top_k,
+                   std::uint32_t down_m_tiles_per_task) {
         constexpr auto kBlockCols = Traits::RoutedDownGemm::kTileShapeM;
         static_assert(kBlockCols % kElementsPerVector == 0);
         constexpr auto kVectorsPerBlock = kBlockCols / kElementsPerVector;
-        using Counts = PackedTokenCounts<Dims>;
-
+        // Down completion is published once per task, which can cover several
+        // consecutive M tiles.
+        const std::uint32_t vectors_per_task =
+            kVectorsPerBlock * down_m_tiles_per_task;
         workspace->cta_comm->wait_down_out_field(
-            smem->launch_parity, vec / kVectorsPerBlock, token * Counts::kBits,
-            Counts::kMask, top_k);
+            smem->launch_parity, vec / vectors_per_task, token, top_k);
         const std::uint32_t first_slot = token * Dims::kMaxTopk;
         const std::uint32_t row_stride = workspace->routed_down_out.shape[1];
+        const auto* tile = workspace->routed_down_ptr(
+            first_slot, (vec / kVectorsPerBlock) * kBlockCols);
         Vec16 slots[Dims::kMaxTopk]{};
 #pragma unroll
         for (std::uint32_t slot = 0; slot < Dims::kMaxTopk; ++slot) {
             if (slot < top_k) {
-                const auto* row =
-                    workspace->routed_down_out.data +
-                    static_cast<std::uint64_t>(first_slot + slot) * row_stride;
-                ld_global_16B(slots[slot], row, vec);
+                if constexpr (Traits::RoutedDownGemm::kTp1Bs32MxFp4) {
+                    const auto* row = tile + slot * kBlockCols;
+                    ld_global_16B(slots[slot], row, vec % kVectorsPerBlock);
+                } else {
+                    const auto* row =
+                        workspace->routed_down_out.data +
+                        static_cast<std::uint64_t>(first_slot + slot) *
+                            row_stride;
+                    ld_global_16B(slots[slot], row, vec);
+                }
             }
         }
 

@@ -482,8 +482,9 @@ struct HmmaCore {
 
     // Values of the m16n8 C fragment one lane holds.
     static constexpr std::uint32_t kAtomElemsC = 4u;
-    static_assert(kTileShapeN == kAtomShapeN,
-                  "the tile's N is exactly one instruction wide");
+    static_assert(kTileShapeN % kAtomShapeN == 0u,
+                  "the tile's N must be a whole number of instructions");
+    static constexpr std::uint32_t kNumAtomNs = kTileShapeN / kAtomShapeN;
     static_assert(kTileShapeK % kAtomShapeK == 0u,
                   "the tile's K must be a whole number of instructions");
     static constexpr std::uint32_t kNumAtomKs = kTileShapeK / kAtomShapeK;
@@ -511,8 +512,9 @@ struct HmmaCore {
 
     // Accumulate each M atom into its warp register fragment.
     template <class TensorA, class TensorB>
-    __device__ static void run(TensorA const& sA, TensorB const& sB,
-                               float (&acc)[kNumAtomMs][kAtomElemsC]) {
+    __device__ static void run(
+        TensorA const& sA, TensorB const& sB,
+        float (&acc)[kNumAtomMs][kNumAtomNs][kAtomElemsC]) {
         const std::uint32_t lane_idx = threadIdx.x % 32u;
         TiledMma tiled_mma;
         auto thr_mma = tiled_mma.get_slice(lane_idx);
@@ -546,7 +548,7 @@ struct HmmaCore {
             cute::Tensor tArA = thr_s2r_a.retile_D(tCrA);
             // The caller's registers, in the C fragment's layout.
             cute::Tensor tCrC = cute::make_tensor(
-                cute::make_rmem_ptr(&acc[m][0]), c_frag_layout);
+                cute::make_rmem_ptr(&acc[m][0][0]), c_frag_layout);
 #pragma unroll
             for (std::uint32_t k = 0; k < kNumAtomKs; ++k) {
                 cute::copy(s2r_a, tAsA(cute::_, cute::_, k),

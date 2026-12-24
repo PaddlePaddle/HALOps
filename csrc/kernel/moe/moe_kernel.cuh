@@ -45,8 +45,7 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
     static_assert(sizeof(MoESharedStorage<Dims>) <= 228 * 1024,
                   "MoESharedStorage<Dims> exceeds the 228 KB per-block SHM "
                   "budget.");
-    static_assert(Dims::kNumTokens <= 16,
-                  "fused_moe_kernel only supports kNumTokens<=16.");
+    static_assert(Dims::kNumTokens <= 32, "one mask bit per token");
 
     assert(blockDim.x == Dims::KernelConfig::kBlockSize);
     assert(blockDim.y == 1 && blockDim.z == 1);
@@ -74,8 +73,10 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
 
     // Initialize the launcher-thread states and publish to all warps.
     collective_mainloop.initialize(mainloop_params, smem);
-    if (threadIdx.x == 0) {
-        smem->tail_parity = __ldcg(mainloop_params.tail_epochs) & 1u;
+    if constexpr (Traits::TailGeometry::kTpSize > 1) {
+        if (threadIdx.x == 0) {
+            smem->tail_parity = __ldcg(mainloop_params.tail_epochs) & 1u;
+        }
     }
     // Run routing, latent projection and the shared expert on separate CTAs.
     collective_mainloop.run_latent_down(mainloop_params, smem);
@@ -98,16 +99,7 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
 
     // Run down-projection tasks and publish their completion counts.
     sched.begin_phase(BlockPhase::kDown, smem->routing.active_expert_count);
-    constexpr auto tiles_per_stage =
-        Traits::RoutedDownGemm::kWeightTilesPerStage;
-    const auto m_tiles_per_task = mainloop_params.runtime.down_m_tiles_per_task;
-    if (m_tiles_per_task == tiles_per_stage) {
-        collective_mainloop.run_down(mainloop_params, smem, sched,
-                                     cute::Int<tiles_per_stage>{});
-    } else {
-        collective_mainloop.run_down(mainloop_params, smem, sched,
-                                     m_tiles_per_task);
-    }
+    collective_mainloop.run_down(mainloop_params, smem, sched);
 
     // The latent moe tail: combine + rmsnorm + latent_up + allreduce.
     collective_mainloop.run_tail(mainloop_params, smem);
@@ -133,7 +125,9 @@ cudaError_t LaunchMoEKernel(
         Mainloop::to_underlying_arguments(args);
 
     auto* kernel_ptr = &moe::fused_moe_kernel<Traits, Mainloop>;
-    if (smem_size >= 48 * 1024) {
+    // CalculateGridSize already requested the carveout for clustered launches
+    // before querying their occupancy.
+    if (cluster_size == 1u && smem_size >= 48 * 1024) {
         const cudaError_t attribute = cudaFuncSetAttribute(
             kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(smem_size));

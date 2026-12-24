@@ -329,14 +329,28 @@ struct SlotsPlan {
 template <typename Dims, class GemmTraits>
 struct GemmSlots;
 
-// The latent down phase's weight, input and scale rings share one depth.
+// Stage an entire split's MX scales while the input and weight rings stream.
+// BuildRuntimeConfig checks that one shared-down tile per CTA covers H.
 template <typename Dims>
 struct GemmSlots<Dims, LatentDownGemmTraits<Dims>> {
-    template <std::uint32_t kNumSlots>
+    using Gemm = LatentDownGemmTraits<Dims>;
+    using Config = typename Dims::KernelConfig;
+    static constexpr std::uint32_t kHiddenTiles =
+        Config::kNumCtasForShared * SharedDownGemmTraits<Dims>::kTileShapeM /
+        Gemm::kTileShapeK;
+    // The tail caps latent width, bounding the number of M tiles that
+    // share the latent CTA budget. Each CTA holds just its K split.
+    static constexpr std::uint32_t kMaxMTiles =
+        TailGeometryT<Dims>::kKTileCols / Gemm::kTileShapeM;
+    static constexpr std::uint32_t kMaxKTiles =
+        kHiddenTiles * kMaxMTiles / Config::kNumCtasForLatentDown;
+    template <std::uint32_t Depth>
     using Layout =
-        LatentDownSmemT<LatentDownGemmTraits<Dims>, kNumSlots, kNumSlots>;
+        LatentDownSmemT<Gemm, Depth,
+                        Gemm::MmaCore::kUseBlockscaled ? kMaxKTiles : Depth>;
     static constexpr std::uint32_t kNumSlots = SlotsPlan<Layout>::kNumSlots;
-    static constexpr std::uint32_t kScaleSlots = kNumSlots;
+    static constexpr std::uint32_t kScaleSlots =
+        Gemm::MmaCore::kUseBlockscaled ? kMaxKTiles : kNumSlots;
     // The blockscaled latent phase refills one SFA/SFB set per K tile.
     static constexpr std::uint32_t kTmemScaleSlots =
         LatentDownGemmTraits<Dims>::MmaCore::kUseBlockscaled ? 1u : 0u;
@@ -397,7 +411,10 @@ struct GemmSlots<Dims, SharedUpGemmTraits<Dims>> {
     using Down = SharedDownGemmTraits<Dims>;
     template <std::uint32_t kNumSlots>
     using Layout = SharedExpertSmemT<Up, Down, kNumSlots>;
-    static constexpr std::uint32_t kNumSlots = SlotsPlan<Layout>::kNumSlots;
+    static constexpr std::uint32_t kNumSlots =
+        Dims::kNumTokens == 32u && Up::MmaCore::kUseBlockscaled
+            ? SlotsPlan<Layout>::template find_largest_depth<>()
+            : SlotsPlan<Layout>::kNumSlots;
     static constexpr std::uint32_t kScaleSlots = kNumSlots;
     static constexpr std::uint32_t kTmemScaleSlots =
         Up::MmaCore::kUseBlockscaled ? 1u : 0u;

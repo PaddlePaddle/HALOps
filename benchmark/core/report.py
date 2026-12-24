@@ -493,10 +493,16 @@ def generate_report(
         group_keys = ["m", "n", "k"]
         sorted_keys = group_keys
     elif _is_moe_scenario(scenario):
+        # Older MoE CSVs always compared against the BF16 golden output.
+        if "refcheck_reference" not in df:
+            df = df.assign(refcheck_reference="golden")
+        else:
+            df = df.fillna({"refcheck_reference": "golden"})
         group_keys = [
             "tokens",
             "top_k",
             "quant_mode",
+            "refcheck_reference",
             "activation",
             "scoring_func",
             "renormalize",
@@ -528,8 +534,9 @@ def generate_report(
         lines.append("")
         if _is_moe_scenario(scenario):
             lines += [
-                f"Accuracy criterion: elementwise atol={first_row.get('refcheck_atol')}, "
-                + f"rtol={first_row.get('refcheck_rtol')}.",
+                f"Elementwise comparison with `{first_row['refcheck_reference']}` "
+                f"uses atol={first_row.get('refcheck_atol')}, "
+                f"rtol={first_row.get('refcheck_rtol')}.",
                 "",
                 "| backend | max abs error | mean abs error | refcheck |",
                 "|---|---:|---:|---|",

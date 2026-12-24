@@ -70,7 +70,12 @@ struct RouterGemmTraits {
     static constexpr std::uint32_t kNumCtasForRouter =
         Dims::KernelConfig::kNumCtasForRouter;
 
-    static constexpr std::uint32_t kTileShapeN = 8u;
+    // A 32x16 tile halves the number of CTAs reading each weight row
+    // compared with 64x8, keeping the same number of logits per CTA.
+    static constexpr bool kWideHmma =
+        !kUseUmma && kGemmN == 32u && Dims::KernelConfig::kTpSize == 1 &&
+        Dims::kQuantConfig.kExpertsQuant == QuantMethod::kMXFP4;
+    static constexpr std::uint32_t kTileShapeN = kWideHmma ? 16u : 8u;
     static constexpr std::uint32_t kNumTilesN = kGemmN / kTileShapeN;
 
     static constexpr std::uint32_t kNumTilesM = kNumCtasForRouter / kNumTilesN;
@@ -135,6 +140,10 @@ struct RoutedDownGemmTraits {
 
     using WeightQuant = QuantSpec<Dims::kQuantConfig.kExpertsQuant>;
     using InputQuant = RoutedUpGemmTraits<Dims>::OutputQuant;
+
+    static constexpr bool kTp1Bs32MxFp4 =
+        Dims::KernelConfig::kTpSize == 1 && kTileShapeN == 32u &&
+        WeightQuant::kMethod == QuantMethod::kMXFP4;
 
     using MmaElement = typename WeightQuant::ElementType;
     using ElementScale = typename WeightQuant::ScaleType;

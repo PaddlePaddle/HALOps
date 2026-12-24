@@ -29,6 +29,13 @@
 
 namespace halops::moe {
 
+// Stream the experts' weight scales with their weights so that reused
+// activations can stay in L2 across experts.
+template <typename Dims>
+inline constexpr bool kEvictExpertScales =
+    Dims::KernelConfig::kTpSize == 1 && Dims::kNumTokens == 32u &&
+    Dims::kQuantConfig.kExpertsQuant == QuantMethod::kMXFP4;
+
 template <bool kSitu>
 struct GatedActFunctor {
     float beta;
@@ -183,7 +190,7 @@ struct UpProjectionBase {
         constexpr std::uint32_t kSfAtomBytes = 512u;
         constexpr std::uint32_t kSlabsPerTileK = UpGemm::kTileShapeK / 128u;
         const auto* sfa = reinterpret_cast<const std::uint8_t*>(scale);
-        tma_load_1d(
+        tma_load_1d<kEvictExpertScales<Dims>>(
             sfa + (row_atom * k_slabs + k_tile * kSlabsPerTileK) * kSfAtomBytes,
             UpScaleTraits::kSfaSmemBytes, dest, barrier);
     }
@@ -195,7 +202,8 @@ struct UpProjectionBase {
                                std::uint32_t acc_slot,
                                std::uint8_t* sfa = nullptr,
                                std::uint8_t* sfb = nullptr,
-                               bool accumulate = false) {
+                               bool accumulate = false,
+                               std::uint32_t first_token = 0u) {
         auto tCsB = cute::make_tensor(cute::make_smem_ptr(input), SBLayout{});
         auto tCrB = cta_mma.make_fragment_B(tCsB);
         if constexpr (MmaCore::kUseBlockscaled) {
@@ -205,7 +213,8 @@ struct UpProjectionBase {
                 UpScaleTraits::copy_sfb_to_tmem(
                     sfb, tmem_addr(tmem_base, 0u, kUpSfbTmemOffset));
                 MmaCore::run(tiled_mma, cta_mma, weight, tCrB, tCt,
-                             tmem_addr(tmem_base, 0u, acc_slot * kAccColumns),
+                             tmem_addr(tmem_base, 0u,
+                                       acc_slot * kAccColumns + first_token),
                              tmem_addr(tmem_base, 0u, kUpSfaTmemOffset),
                              tmem_addr(tmem_base, 0u, kUpSfbTmemOffset),
                              accumulate);
@@ -425,7 +434,8 @@ struct DownProjectionBase {
         constexpr std::uint32_t kSfAtomBytes = DownScaleTraits::kSfaAtomBytes;
         if (tma_scale_desc != nullptr) {
             tma_load_3d(*tma_scale_desc, /*coord0=*/0u, /*coord1=*/k_tile,
-                        /*coord2=*/row_atom, dest, barrier);
+                        /*coord2=*/row_atom, dest, barrier,
+                        get_tma_cache_hint(kEvictExpertScales<Dims>));
             return;
         }
 #pragma unroll

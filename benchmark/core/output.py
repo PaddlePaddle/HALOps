@@ -95,6 +95,7 @@ class MoeRowResult:
     case_tag: str = ""
     status: str = "OK"
     mismatch_pct: float | None = None
+    refcheck_reference: str = "golden"
 
 
 _COMMON_FIELDS = [
@@ -166,6 +167,7 @@ _MOE_CSV_FIELDS = [
     "refcheck_rtol",
     "case_tag",
     "status",
+    "refcheck_reference",
 ]
 
 
@@ -260,6 +262,7 @@ def scenario_header_str(
             row.quant_mode,
             row.active_experts,
         )
+        s += f" | refcheck_reference={row.refcheck_reference}"
     else:
         s = attention_scenario_str(
             row.scenario,
@@ -483,7 +486,7 @@ def append_gemm_csv(row: GemmRowResult, output_path: str) -> None:
 
 
 def append_moe_csv(row: MoeRowResult, output_path: str) -> None:
-    """Append one latent MoE result, including timing and BF16 accuracy."""
+    """Append one latent MoE result, including timing and reference accuracy."""
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     write_header = not os.path.exists(output_path)
     values = asdict(row)

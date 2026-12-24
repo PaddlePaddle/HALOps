@@ -230,7 +230,8 @@ struct TailGeometryT {
     static constexpr int kStage = Config::kTailStage;
     static constexpr int kWStagePad = Config::kTailWStagePad;
     static constexpr int kHiddenTileRows = Config::kTailHiddenTileRows;
-    static constexpr int kMaxStageBuffers = 2;
+    static constexpr int kMaxStageBuffers =
+        kTpSize == 1 && kMaxTokens == 16 ? 4 : 2;
     static constexpr int kHiddenMmaTiles = kHiddenTileRows / 16;
     static constexpr int kKSplitCount =
         kHiddenMmaTiles >= static_cast<int>(kWarps)

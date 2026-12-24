@@ -36,8 +36,8 @@ __device__ void prepare_routing_tables(
     constexpr std::uint32_t kNumSlots = Dims::kNumTokens * kMaxTopk;
     constexpr std::uint32_t kThreads =
         WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp;
-    static_assert(kNumExperts == 2u * kThreads && kNumSlots <= kThreads,
-                  "a calc thread owns one slot and two experts");
+    static_assert(kNumExperts == 2u * kThreads,
+                  "a calc thread owns two experts");
     static_assert(MoERoutingTables<Dims>::kMaxActiveExperts < 65536u &&
                       kNumSlots < 65536u,
                   "the row and expert counts share one 32-bit scan");
@@ -81,13 +81,18 @@ __device__ void prepare_routing_tables(
     *own_masks = make_uint2(0u, 0u);
     WarpRole::sync_calc_threads();
     // Each expert's routed tokens; any thread may set a bit of any mask.
-    const std::uint32_t token = thread / kMaxTopk;
-    const bool routed = thread < kNumSlots && token < batch_size &&
-                        thread - token * kMaxTopk < top_k;
-    const std::uint32_t expert =
-        routed ? scratch.topk_ids[thread] : kNumExperts;
-    if (expert < kNumExperts) {
-        atomicOr(&expert_token_mask[expert], 1u << token);
+    constexpr std::uint32_t kSlotsPerThread =
+        (kNumSlots + kThreads - 1u) / kThreads;
+    std::uint32_t experts[kSlotsPerThread];
+#pragma unroll
+    for (std::uint32_t i = 0; i < kSlotsPerThread; ++i) {
+        const std::uint32_t slot = thread + i * kThreads;
+        const std::uint32_t token = slot / kMaxTopk;
+        const bool routed = token < batch_size && slot % kMaxTopk < top_k;
+        experts[i] = routed ? scratch.topk_ids[slot] : kNumExperts;
+        if (experts[i] < kNumExperts) {
+            atomicOr(&expert_token_mask[experts[i]], 1u << token);
+        }
     }
     WarpRole::sync_calc_threads();
 
@@ -125,7 +130,7 @@ __device__ void prepare_routing_tables(
         tables.active_experts[pos] = e;
         tables.active_token_mask[pos] = mask_of[j];
         tables.expert_token_cumsum[pos] = static_cast<std::uint16_t>(row);
-        scratch.expert_position[e] = static_cast<std::uint8_t>(pos);
+        scratch.expert_position[e] = pos;
         row += __popc(mask_of[j]);
         ++pos;
     }
@@ -138,12 +143,17 @@ __device__ void prepare_routing_tables(
     WarpRole::sync_calc_threads();
 
     // The slot's row: its expert's slab, then the tokens below it.
-    if (expert < kNumExperts) {
+#pragma unroll
+    for (std::uint32_t i = 0; i < kSlotsPerThread; ++i) {
+        const std::uint32_t expert = experts[i];
+        if (expert >= kNumExperts) continue;
+        const std::uint32_t slot = thread + i * kThreads;
+        const std::uint32_t token = slot / kMaxTopk;
         const std::uint32_t r =
             tables.expert_token_cumsum[scratch.expert_position[expert]] +
             __popc(expert_token_mask[expert] & ((1u << token) - 1u));
-        tables.expert_row_slot[r] = static_cast<std::uint8_t>(thread);
-        tables.expert_row_weight[r] = scratch.topk_weights[thread];
+        tables.expert_row_slot[r] = slot;
+        tables.expert_row_weight[r] = scratch.topk_weights[slot];
     }
     WarpRole::sync_calc_threads();
 }

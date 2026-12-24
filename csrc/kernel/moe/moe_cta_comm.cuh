@@ -21,15 +21,16 @@
 
 namespace halops::moe {
 
-// Global handoff state, double-buffered by launch parity to separate
-// consecutive launches.
+// Keep at least four bits per token, so top_k=10 cannot carry into a neighbor.
 template <typename Dims>
 struct PackedTokenCounts {
     using Word = std::uint64_t;
     static constexpr std::uint32_t kWordBits = 64u;
-    static constexpr std::uint32_t kNumFields = Dims::kNumTokens;
-    static_assert(kWordBits % kNumFields == 0u,
-                  "the word must hold one whole field per token");
+    static constexpr std::uint32_t kNumFields =
+        Dims::kNumTokens < 16u ? Dims::kNumTokens : 16u;
+    static constexpr std::uint32_t kWords = Dims::kNumTokens / kNumFields;
+    static_assert(Dims::kNumTokens % kNumFields == 0u &&
+                  kWordBits % kNumFields == 0u);
     static constexpr std::uint32_t kBits = kWordBits / kNumFields;
     static constexpr Word kMask = (Word(1) << kBits) - 1u;
     static_assert(Dims::kMaxTopk <= kMask,
@@ -46,9 +47,14 @@ struct PackedTokenCounts {
     }
 };
 
-template <std::uint32_t kMaxGridSize, std::uint32_t kMaxRoutedRows,
-          std::uint32_t kMaxCtasPerExpert>
+// Global handoff state, double-buffered by launch parity.
+template <typename Dims>
 struct MoECtaComm {
+    using Counts = PackedTokenCounts<Dims>;
+    static constexpr auto kMaxGridSize = Dims::KernelConfig::kMaxGridSize;
+    static constexpr auto kMaxRoutedRows = Dims::kNumTokens * Dims::kMaxTopk;
+    static constexpr auto kMaxCtasPerExpert =
+        Dims::KernelConfig::kMaxCtasPerExpert;
     // Per-block launch counter; its parity selects the double-buffer half.
     std::uint32_t launch_flip[kMaxGridSize];
 
@@ -59,7 +65,7 @@ struct MoECtaComm {
     // Parity-buffered down-task cursor and packed per-token completion counts.
     // Each token completes after top_k tasks.
     std::uint32_t down_task_next[2];
-    std::uint64_t down_tasks_done[2][kMaxCtasPerExpert];
+    std::uint64_t down_tasks_done[2][kMaxCtasPerExpert][Counts::kWords];
 
     // Published task counts, double-buffered by launch parity.
     std::uint32_t router_tasks_done[2];
@@ -89,7 +95,8 @@ struct MoECtaComm {
             up_out_ready[inactive][rank] = 0u;
         }
         if (rank < kMaxCtasPerExpert) {
-            down_tasks_done[inactive][rank] = 0;
+#pragma unroll
+            for (auto& word : down_tasks_done[inactive][rank]) word = 0;
         }
         if (rank < kRouterTableSlices) {
             router_tables_ready[inactive][rank] = 0u;
@@ -191,19 +198,28 @@ struct MoECtaComm {
     }
 
     // Publish a completed task after its output writers have joined.
-    __device__ __forceinline__ void publish_down_task(std::uint32_t parity,
-                                                      std::uint32_t m_block,
-                                                      std::uint64_t count) {
-        global_red_add_release_u64(&down_tasks_done[parity][m_block], count);
+    __device__ __forceinline__ void publish_down_task(
+        std::uint32_t parity, std::uint32_t m_block, std::uint32_t token_mask) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < Counts::kWords; ++i) {
+            const auto inc =
+                Counts::increment(token_mask >> (i * Counts::kNumFields));
+            if (Counts::kWords == 1u || inc != 0u) {
+                global_red_add_release_u64(&down_tasks_done[parity][m_block][i],
+                                           inc);
+            }
+        }
     }
 
-    // Wait until the packed count at shift reaches need.
+    // Acquire only the word containing this token's count.
     __device__ __forceinline__ void wait_down_out_field(
-        std::uint32_t parity, std::uint32_t m_block, std::uint32_t shift,
-        std::uint64_t mask, std::uint64_t need) const {
-        while (((global_load_acquire_u64(&down_tasks_done[parity][m_block]) >>
-                 shift) &
-                mask) < need) {
+        std::uint32_t parity, std::uint32_t m_block, std::uint32_t token,
+        std::uint32_t need) const {
+        const auto* word =
+            &down_tasks_done[parity][m_block][token / Counts::kNumFields];
+        const auto shift = (token % Counts::kNumFields) * Counts::kBits;
+        while (((global_load_acquire_u64(word) >> shift) & Counts::kMask) <
+               need) {
         }
     }
 };

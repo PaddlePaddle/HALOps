@@ -177,14 +177,11 @@ struct ChunkedQuantActivation {
 
 template <typename Dims>
 struct MoEWorkspace {
-    static constexpr std::uint32_t kMaxRoutedRows =
-        Dims::kNumTokens * Dims::kMaxTopk;
+    using CtaComm = MoECtaComm<Dims>;
+    static constexpr std::uint32_t kMaxRoutedRows = CtaComm::kMaxRoutedRows;
     using LatentDownQuant = typename LatentDownGemmTraits<Dims>::OutputQuant;
     using RoutedUpQuant = typename RoutedUpGemmTraits<Dims>::OutputQuant;
     using SharedUpQuant = typename SharedUpGemmTraits<Dims>::OutputQuant;
-
-    using CtaComm = MoECtaComm<Dims::KernelConfig::kMaxGridSize, kMaxRoutedRows,
-                               Dims::KernelConfig::kMaxCtasPerExpert>;
 
     CtaComm* cta_comm;
     MoERoutingTables<Dims>* router_tables;
@@ -195,6 +192,20 @@ struct MoEWorkspace {
     WorkspaceTensor<DataType::ElementOut, 2> shared_down_out;
     QuantActivation<RoutedUpQuant> routed_up_out;
     WorkspaceTensor<DataType::ElementOut, 2> routed_down_out;
+
+    // Group the same 128 columns of consecutive Top-K slots together so the
+    // combine warp reads adjacent tiles. The logical shape and byte count stay
+    // the same. The launch checks that each row contains whole Down tiles.
+    __device__ __forceinline__ DataType::ElementOut* routed_down_ptr(
+        std::uint32_t slot, std::uint32_t col) const {
+        using Down = RoutedDownGemmTraits<Dims>;
+        if constexpr (Down::kTp1Bs32MxFp4) {
+            constexpr auto width = Down::kTileShapeM;
+            const auto tile = (col / width) * kMaxRoutedRows + slot;
+            return routed_down_out.data + tile * width + col % width;
+        }
+        return &routed_down_out(slot, col);
+    }
 
     std::size_t bind(void* buffer, MoEProblemSize const& problem) {
         constexpr auto tokens = Dims::kNumTokens;

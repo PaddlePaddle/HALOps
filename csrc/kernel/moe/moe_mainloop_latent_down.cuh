@@ -54,7 +54,7 @@ struct LatentDownProjectionBase {
     static_assert(kTileShapeM <= 128u,
                   "a CTA's rows must sit inside one 128-row weight block");
 
-    // The weight, input and scale rings share one depth.
+    // The weight and input rings share one depth.
     static constexpr std::uint32_t kNumSlots =
         GemmSlots<Dims, LatentDownGemm>::kNumSlots;
 
@@ -88,8 +88,8 @@ struct LatentDownProjectionBase {
 
     __device__ static std::uint32_t k_tiles_per_split(
         MoEProblemSize const& problem_size, MoERuntime const& runtime) {
-        return problem_size.hidden_size / LatentDownGemm::kTileShapeK /
-               runtime.num_latent_splits;
+        return runtime.latent_splits_divmod.div(static_cast<int>(
+            problem_size.hidden_size / LatentDownGemm::kTileShapeK));
     }
 
     // The per-task constants every K tile reuses: the runtime split count
@@ -445,17 +445,17 @@ struct LatentDownProjection<KernelTraits, true>
     static constexpr std::uint32_t kSfbTmemOffset =
         kSfaTmemOffset + ScaleTraits::kSfaTmemColumns;
 
-    // Fill valid SFB rows and zero the padding for UTCCP.
+    // Clear SFB padding during TMA loads.
     __device__ static void zero_sf_slots(SharedStorage* __restrict__ smem) {
         constexpr std::uint32_t kSfWords =
             Base::kNumSlots * (128u * (LatentDownGemm::kTileShapeK / 32u)) / 4u;
         auto* const sf = reinterpret_cast<std::uint32_t*>(
             &smem->latent_down.quantized_input.scale[0][0]);
         for (std::uint32_t i = threadIdx.x; i < kSfWords;
-             i += static_cast<std::uint32_t>(blockDim.x)) {
+             i += WarpRole::kCalcWarpCount * WarpRole::kThreadsPerWarp) {
             sf[i] = 0u;
         }
-        __syncthreads();
+        WarpRole::sync_calc_threads();
     }
 
     // 128 rows x 4 K groups, the K-tile granularity of the weight's SfAtom.
@@ -463,29 +463,35 @@ struct LatentDownProjection<KernelTraits, true>
     static_assert(ScaleTraits::kSfaSmemBytes == 2u * kSfAtomBytes,
                   "a K tile stages two 4-group SfAtoms");
 
-    // Build one K tile's scale SfAtom from the natural row-major table: the
-    // tile owns groups [8k, 8k+8) of every row, two 512-B atoms.
-    __device__ static void build_plain_scale_tile(
+    // Each lane packs four rows. Adjacent lanes read consecutive K tiles.
+    __device__ static void build_plain_scales(
         const std::uint8_t* __restrict__ natural,
-        SharedStorage* __restrict__ smem, std::uint32_t k_tile,
-        std::uint32_t slot, std::uint32_t blocks_k, std::uint32_t scale_block) {
-        const std::uint32_t lane = WarpRole::get_lane_idx();
+        SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
+        std::uint32_t blocks_k, Base::SplitView const& view) {
+        constexpr auto kTilesPerRow = WarpRole::kCalcWarpCount;
+        const auto row_in_band = threadIdx.x / kTilesPerRow;
         const std::uint8_t* const src =
-            natural + static_cast<std::size_t>(scale_block) * 128u * blocks_k;
-        std::uint8_t* const dst = smem->latent_down.w_scale[slot];
+            natural + static_cast<std::size_t>(view.row_base) * blocks_k;
+#pragma unroll 1
+        for (std::uint32_t i = threadIdx.x % kTilesPerRow; i < num_k_tiles;
+             i += kTilesPerRow) {
+            const auto k_tile = view.k_tile_base + i;
+            auto* dst = smem->latent_down.w_scale[i] + row_in_band * 16u;
 #pragma unroll
-        for (std::uint32_t q = 0; q < 2u; ++q) {
-            std::uint32_t words[4];
+            for (std::uint32_t q = 0; q < 2u; ++q) {
+                std::uint32_t words[4];
 #pragma unroll
-            for (std::uint32_t band = 0; band < 4u; ++band) {
-                const std::uint32_t row = 32u * band + lane;
-                words[band] = *reinterpret_cast<const std::uint32_t*>(
-                    src + static_cast<std::size_t>(row) * blocks_k +
-                    k_tile * 8u + 4u * q);
+                for (std::uint32_t band = 0; band < 4u; ++band) {
+                    const std::uint32_t row = 32u * band + row_in_band;
+                    words[band] = *reinterpret_cast<const std::uint32_t*>(
+                        src + static_cast<std::size_t>(row) * blocks_k +
+                        k_tile * 8u + 4u * q);
+                }
+                *reinterpret_cast<uint4*>(dst + q * kSfAtomBytes) =
+                    make_uint4(words[0], words[1], words[2], words[3]);
             }
-            *reinterpret_cast<uint4*>(dst + q * kSfAtomBytes + lane * 16u) =
-                make_uint4(words[0], words[1], words[2], words[3]);
         }
+        // quantize_input_tile fences these stores before the first MMA.
     }
 
     __device__ static void run(
@@ -499,8 +505,6 @@ struct LatentDownProjection<KernelTraits, true>
         if (!runtime.is_latent_cta()) return;
 
         const std::uint32_t batch_size = problem_size.num_tokens;
-        zero_sf_slots(smem);
-
         const std::uint32_t num_k_tiles =
             Base::k_tiles_per_split(problem_size, runtime);
         const auto view = Base::make_view(runtime, num_k_tiles);
@@ -509,14 +513,18 @@ struct LatentDownProjection<KernelTraits, true>
         if (WarpRole::is_other_loader_thread()) {
             Base::run_load_input_k_loop(tma_input_desc, smem, num_k_tiles,
                                         view);
-        } else if (WarpRole::is_weight_loader_warp(warp_idx)) {
-            run_load_weight_k_loop(
-                tma_latent_down_weight_desc,
-                reinterpret_cast<const std::uint8_t*>(latent_down_weight_scale),
-                smem, num_k_tiles, latent_scale_layout, view, runtime);
+        } else if (WarpRole::is_weight_loader_thread()) {
+            run_load_weight_k_loop(tma_latent_down_weight_desc,
+                                   latent_down_weight_scale, smem, num_k_tiles,
+                                   latent_scale_layout, view, runtime);
         } else if (WarpRole::is_mma_issuer_warp(warp_idx)) {
             run_mma_k_loop(smem, smem->tmem_ptr, num_k_tiles);
         } else if (WarpRole::is_calc_warp(warp_idx)) {
+            zero_sf_slots(smem);
+            if (latent_scale_layout == ScaleLayout::kPlain) {
+                build_plain_scales(latent_down_weight_scale, smem, num_k_tiles,
+                                   problem_size.hidden_size / 32u, view);
+            }
 #pragma unroll 1
             for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
                  ++k_iter_id) {
@@ -527,49 +535,30 @@ struct LatentDownProjection<KernelTraits, true>
         epilogue(workspace, smem, batch_size, acc, view, runtime);
     }
 
-    // Stream one weight tile and its scale SfAtom through the ring per K tile.
+    // Packed scales share the weight TMA barrier.
     __device__ static void run_load_weight_k_loop(
         CUtensorMap const& tma_latent_down_weight_desc,
         const std::uint8_t* __restrict__ scale,
         SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
         ScaleLayout scale_layout, Base::SplitView const& view,
         MoERuntime const& runtime) {
-        const std::uint32_t lane = WarpRole::get_lane_idx();
-        const std::uint32_t k_tiles_total =
-            num_k_tiles * runtime.num_latent_splits;
-        const std::uint32_t blocks_k =
-            k_tiles_total * (LatentDownGemm::kTileShapeK / 32u);
-        // SfAtom rows hold one slab per K tile; the plain table counts 32-wide
-        // K blocks instead.
+        const bool packed = scale_layout == ScaleLayout::kSfAtom;
+        const auto bytes = MmaCore::kWeightTileBytes +
+                           (packed ? ScaleTraits::kSfaSmemBytes : 0u);
         const std::size_t sfa_base =
-            static_cast<std::size_t>(view.scale_block) * k_tiles_total;
+            static_cast<std::size_t>(view.scale_block) * num_k_tiles *
+                runtime.num_latent_splits +
+            view.k_tile_base;
 #pragma unroll 1
-        for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
-             ++k_iter_id) {
-            const std::uint32_t slot = k_iter_id % Base::kNumSlots;
-            const std::uint32_t k_tile = view.k_tile_base + k_iter_id;
-            smem->barriers.latent_down.wait_weight_empty(k_iter_id);
-            if (scale_layout == ScaleLayout::kSfAtom) {
-                if (lane != 0u) continue;
-                Base::load_weight_tile(
-                    tma_latent_down_weight_desc, smem, k_iter_id,
-                    MmaCore::kWeightTileBytes + ScaleTraits::kSfaSmemBytes,
-                    view);
-                tma_load_1d(
-                    scale + (sfa_base + k_tile) * ScaleTraits::kSfaSmemBytes,
-                    ScaleTraits::kSfaSmemBytes, smem->latent_down.w_scale[slot],
-                    smem->barriers.latent_down.weight_ready.raw(slot));
-                continue;
-            }
-            build_plain_scale_tile(scale, smem, k_tile, slot, blocks_k,
-                                   view.scale_block);
-            // The MMA reads the tile through the async proxy.
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            __syncwarp();
-            if (lane == 0u) {
-                Base::load_weight_tile(tma_latent_down_weight_desc, smem,
-                                       k_iter_id, MmaCore::kWeightTileBytes,
-                                       view);
+        for (std::uint32_t i = 0; i < num_k_tiles; ++i) {
+            smem->barriers.latent_down.wait_weight_empty(i);
+            Base::load_weight_tile(tma_latent_down_weight_desc, smem, i, bytes,
+                                   view);
+            if (packed) {
+                tma_load_1d(scale + (sfa_base + i) * ScaleTraits::kSfaSmemBytes,
+                            ScaleTraits::kSfaSmemBytes,
+                            smem->latent_down.w_scale[i],
+                            smem->barriers.latent_down.weight_ready.raw(i));
             }
         }
     }
@@ -590,8 +579,8 @@ struct LatentDownProjection<KernelTraits, true>
                 cute::make_smem_ptr(Base::input_slot(smem, k_iter_id)),
                 SBLayout{});
             cute::Tensor tCrB = cta_mma.make_fragment_B(tCsB);
-            // SFA and SFB both ring one SfAtom per K tile.
-            std::uint8_t* const sfa = &smem->latent_down.w_scale[w_slot][0];
+            // SFA spans the full split, SFB follows the activation ring.
+            std::uint8_t* const sfa = &smem->latent_down.w_scale[k_iter_id][0];
             std::uint8_t* const sfb =
                 &smem->latent_down.quantized_input
                      .scale[k_iter_id % Base::kNumSlots][0];
