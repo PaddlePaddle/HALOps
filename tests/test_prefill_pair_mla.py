@@ -739,6 +739,29 @@ INVALID_ARGS = [
         IDX_MSG,
         id="lengths-32-tokens",
     ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 128], dtype=torch.int32, device="cuda")
+        ),
+        "c128_cu_rows and non-negative c128_total_rows go together",
+        id="c128-cu-rows-only",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 128], dtype=torch.int64, device="cuda"),
+            c128_total_rows=128,
+        ),
+        "c128_cu_rows must be contiguous int32",
+        id="c128-cu-rows-int64",
+    ),
+    pytest.param(
+        lambda a: a.update(
+            c128_cu_rows=torch.tensor([0, 64, 100], dtype=torch.int32, device="cuda"),
+            c128_total_rows=100,
+        ),
+        "c128_total_rows must be a non-negative multiple of 64",
+        id="c128-total-rows-unaligned",
+    ),
 ]
 
 
@@ -749,3 +772,194 @@ def test_invalid_args(prefill_args: dict, mutate, match: str):
     mutate(prefill_args)
     with pytest.raises(RuntimeError, match=match):
         prefill_pair_mla(**prefill_args)
+
+
+def test_dynamic_predq_over_512mb():
+    """Dynamic predq workspace handles >512 MiB rectangular shapes and releases
+    the scratch after returning."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    # 107 requests (2 long + 105 short) + 1 CP4 trailing padding segment = 108 segs.
+    # Wc = 5401 -> align64 = 5440 -> 108 * 5440 = 587,520 rows (~573.75 MiB > 512 MiB).
+    reqs = [Req(1, 691357), Req(1, 691357)] + [Req(1, 512) for _ in range(105)]
+    cp, rank = 4, 0
+    pad = -sum(r.tokens for r in reqs) % cp
+    reqs_padded = reqs + ([Req(pad, pad)] if pad else [])
+    local, lens = cp_local(make_batch(reqs_padded), cp, rank)
+    # Trim make_batch's 64-aligned width to unaligned 5401 to exercise tile rounding.
+    local = local._replace(c_idx=local.c_idx[..., :5401].contiguous())
+    assert len(lens) == 108
+    assert local.c_idx.shape[-1] == 5401
+
+    kwargs = varlen_kwargs(lens, swa_shift=cp)
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_allocated()
+    o = run(local, **kwargs)
+    torch.cuda.synchronize()
+    alloc_after = torch.cuda.memory_allocated()
+    # Output tensor is tiny (~2 MiB); the 574 MiB predq scratch must not linger.
+    delta_mib = (alloc_after - alloc_before) / (1 << 20)
+    assert alloc_after - alloc_before < (
+        64 << 20
+    ), f"predq scratch was not released: delta={delta_mib:.1f} MiB"
+    check(o, local, rows=[0, 1, 2, local.q.shape[0] - 2])
+
+    # Fused postmix_quant path must also accept >512 MiB dynamic predq workspace.
+    t = local.q.shape[0]
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        **kwargs,
+    )
+    assert torch.isfinite(xq.float()).all()
+    assert xsf.numel() > 0
+
+
+@pytest.mark.quick
+def test_dynamic_predq_nan_poisoned_allocator():
+    """Uninitialized empty kv_rows filled with NaNs from the caching allocator
+    must never leak into attention outputs (partial tiles, odd lengths, empty keys)."""
+    # Poison the caching allocator with NaN-filled bf16 blocks.
+    poison = torch.full(
+        (128 * 1024, DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    del poison
+
+    batch = make_batch(VARLEN_REQS)
+    check(run(batch, **case_kwargs(STREAMING)), batch)
+
+    # Also test a mix of 0-key and partial-tile rows under NaN-poisoned storage.
+    poison = torch.full(
+        (128 * 1024, DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    del poison
+    req = Req(64, 5000)
+    b2 = make_batch([req])
+    swa_len, c_len = b2.swa_len.clone(), b2.c_len.clone()
+    swa_len[0::2] = 0
+    c_len[0::2] = 0
+    b2 = b2._replace(swa_len=swa_len, c_len=c_len)
+    o2 = run(b2, **varlen_kwargs([req.tokens])).view(-1, HEADS, DIM)
+    assert torch.isfinite(o2).all()
+    assert not o2[0::2].any()
+    check(o2, b2, rows=list(range(1, req.tokens, 2)))
+
+
+def _ragged_c128_kwargs(
+    lens: list[int], c_len: torch.Tensor
+) -> tuple[torch.Tensor, int]:
+    """Build tile-aligned cumulative c128 row offsets [R + 1] and total rows."""
+    cu = [0]
+    off = 0
+    for n in lens:
+        if n == 0:
+            rows = 0
+        else:
+            last_len = int(c_len[off + n - 1].item())
+            rows = ((last_len + 63) // 64) * 64
+        cu.append(cu[-1] + rows)
+        off += n
+    return torch.tensor(cu, dtype=torch.int32, device="cuda"), cu[-1]
+
+
+@pytest.mark.quick
+def test_ragged_c128_bitexact():
+    """Ragged c128_cu_rows produces bitwise-identical outputs to uniform packing
+    across varlen, CP with 0-token segments, >512 MiB mixed batch, postmix_quant,
+    all-zero c128, and CUDA Graph capture."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    # 1. Varlen mixed lengths (bit-exact vs uniform).
+    batch = make_batch(VARLEN_REQS)
+    lens = [r.tokens for r in VARLEN_REQS]
+    kw = varlen_kwargs(lens)
+    cu_rows, total_rows = _ragged_c128_kwargs(lens, batch.c_len)
+    ref_o = run(batch, **kw)
+    rag_o = run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    assert torch.equal(rag_o, ref_o)
+
+    # 2. CP4 with 0-token local segments and >512 MiB uniform shape (bit-exact).
+    reqs = [Req(1, 691357), Req(1, 691357)] + [Req(1, 512) for _ in range(105)]
+    cp = 4
+    pad = -sum(r.tokens for r in reqs) % cp
+    reqs_padded = reqs + ([Req(pad, pad)] if pad else [])
+    local, cp_lens = cp_local(make_batch(reqs_padded), cp, 0)
+    local = local._replace(c_idx=local.c_idx[..., :5401].contiguous())
+    kw_cp = varlen_kwargs(cp_lens, swa_shift=cp)
+    cu_cp, tot_cp = _ragged_c128_kwargs(cp_lens, local.c_len)
+    assert tot_cp < 64 * 1024  # << 587,520 uniform rows
+    assert torch.equal(
+        run(local, **kw_cp, c128_cu_rows=cu_cp, c128_total_rows=tot_cp),
+        run(local, **kw_cp),
+    )
+
+    # 3. Fused postmix_quant bit-exact vs uniform.
+    t = local.q.shape[0]
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    xq_u, xsf_u = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        **kw_cp,
+    )
+    xq_r, xsf_r = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        c128_cu_rows=cu_cp,
+        c128_total_rows=tot_cp,
+        **kw_cp,
+    )
+    assert torch.equal(xq_r, xq_u) and torch.equal(xsf_r, xsf_u)
+
+    # 4. All-zero c128_total_rows == 0 (SWA-only tokens).
+    b0 = make_batch([Req(16, 256), Req(8, 256)])
+    b0 = b0._replace(c_len=torch.zeros_like(b0.c_len))
+    kw0 = varlen_kwargs([16, 8])
+    cu0 = torch.tensor([0, 0, 0], dtype=torch.int32, device="cuda")
+    assert torch.equal(
+        run(b0, **kw0, c128_cu_rows=cu0, c128_total_rows=0), run(b0, **kw0)
+    )
+
+    # 5. CUDA Graph capture with ragged c128_cu_rows replays bit-exact.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o_g = run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    batch.q.copy_(torch.randn_like(batch.q))
+    graph.replay()
+    assert torch.equal(
+        o_g, run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
+    )

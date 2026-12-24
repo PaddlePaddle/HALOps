@@ -18,3 +18,6 @@ benchmark/results/
 docs/api/
 docs/pages/
 docs/_build/
+
+# Loop CI credentials (PROJECT_ID + AK/SK); never commit them
+ci/loop_dispatch.env
