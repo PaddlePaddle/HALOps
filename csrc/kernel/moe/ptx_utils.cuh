@@ -270,6 +270,15 @@ __device__ static __forceinline__ void mma_f16_m16n8k16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ static __forceinline__ void mma_bf16_m16n8k16(
+    float4& d, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2,
+    std::uint32_t a3, std::uint32_t b0, std::uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 __device__ static __forceinline__ void e4m3x4_to_f16x2x2(std::uint32_t w,
                                                          std::uint32_t& lo,
                                                          std::uint32_t& hi) {

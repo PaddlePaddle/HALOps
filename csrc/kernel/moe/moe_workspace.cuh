@@ -81,6 +81,10 @@ struct LatentScaleImage<Dims, true> {
 
     alignas(16) Element data[kNumSlots][kSfAtomBytes];
 
+    __device__ __forceinline__ Element* row(std::uint32_t slot) {
+        return data[slot];
+    }
+
     __device__ __forceinline__ Element* slab(std::uint32_t slot) {
         return data[slot];
     }

@@ -54,29 +54,33 @@ struct TailPhase {
             static_cast<std::uint64_t>(kElementsPerVector) *
             Geometry::Chunks::chunk_start(chunk);
         constexpr std::uint32_t kChunkRows = Geometry::Chunks::kChunkRows;
-        constexpr std::uint32_t kWeightBytes = kChunkRows * kWeightLd;
+        constexpr std::uint32_t kWeightBytes =
+            kChunkRows * kWeightLd * Geometry::kElementBytes;
         const std::uint8_t* w =
             reinterpret_cast<const std::uint8_t*>(params.latent_up_weight) +
-            row0 * kWeightLd;
+            row0 * kWeightLd * Geometry::kElementBytes;
         for (std::uint32_t off = 0; off < kWeightBytes; off += kPrefetchChunk) {
             prefetch_l2_bulk(w + off, (kWeightBytes - off) < kPrefetchChunk
                                           ? (kWeightBytes - off)
                                           : kPrefetchChunk);
         }
-        const std::uint8_t* sf_begin;
-        std::uint64_t sf_bytes;
-        if constexpr (Geometry::kMxfp8) {
-            sf_begin = params.latent_up_weight_scale + row0 * kScaleCols;
-            sf_bytes = std::uint64_t(kChunkRows) * kScaleCols;
-        } else {
-            const std::uint64_t first = row0 / kScaleBlock;
-            const std::uint64_t last = (row0 + kChunkRows - 1) / kScaleBlock;
-            sf_begin = reinterpret_cast<const std::uint8_t*>(
-                params.latent_up_weight_scale + first * kScaleCols);
-            sf_bytes = (last - first + 1) * kScaleCols * sizeof(float);
-        }
-        for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
-            prefetch_l2_line(sf_begin + off);
+        if constexpr (!Geometry::kNoQuant) {
+            const std::uint8_t* sf_begin;
+            std::uint64_t sf_bytes;
+            if constexpr (Geometry::kMxfp8) {
+                sf_begin = params.latent_up_weight_scale + row0 * kScaleCols;
+                sf_bytes = std::uint64_t(kChunkRows) * kScaleCols;
+            } else {
+                const std::uint64_t first = row0 / kScaleBlock;
+                const std::uint64_t last =
+                    (row0 + kChunkRows - 1) / kScaleBlock;
+                sf_begin = reinterpret_cast<const std::uint8_t*>(
+                    params.latent_up_weight_scale + first * kScaleCols);
+                sf_bytes = (last - first + 1) * kScaleCols * sizeof(float);
+            }
+            for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
+                prefetch_l2_line(sf_begin + off);
+            }
         }
     }
 

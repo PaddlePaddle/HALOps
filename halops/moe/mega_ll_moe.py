@@ -242,9 +242,9 @@ def mega_ll_moe(
     shared_down_weight: torch.Tensor,
     shared_down_weight_scale: torch.Tensor,
     latent_down_weight: torch.Tensor,
-    latent_down_weight_scale: torch.Tensor,
+    latent_down_weight_scale: Optional[torch.Tensor],
     latent_up_weight: torch.Tensor,
-    latent_up_weight_scale: torch.Tensor,
+    latent_up_weight_scale: Optional[torch.Tensor],
     norm_weight: torch.Tensor,
     correction_bias: Optional[torch.Tensor],
     per_expert_scale: Optional[torch.Tensor],
@@ -333,23 +333,18 @@ def mega_ll_moe(
             ``group_wise_quant(use_swizzle=False)`` for "w8a8-mxfp8" and
             "w4a8-mxfp4".
         latent_down_weight (Tensor): Latent down-projection weight in the
-            kernel layout, shape [2048, 4096], dtype float8_e4m3fn.
-            Quantize it in this layout and pass it directly.
-        latent_down_weight_scale (Tensor): Scales of
+            kernel layout, shape [2048, 4096], dtype float8_e4m3fn or bfloat16.
+        latent_down_weight_scale (Tensor or None): Scales of
             ``latent_down_weight``: shape [16, 32] and dtype float32 for
             "w8a8-blockwise", or a [2048, 128] uint8 table for "w8a8-mxfp8"
             and "w4a8-mxfp4" — plain rows from
             ``group_wise_quant(use_swizzle=False)``, or the SfAtom table from
-            ``use_swizzle=True`` when ``latent_use_swizzle`` is set.
-        latent_up_weight (Tensor): [4096, 2048] float8_e4m3fn latent up
-            weight.
-        latent_up_weight_scale (Tensor): Scales of ``latent_up_weight``,
-            following the latent recipe of ``quant_mode``: shape [32, 16] and
-            dtype float32 (powers of two) for "w8a8-blockwise"; shape
-            [4096, 64] and dtype uint8 (UE8M0, one per row per 32 columns) for
-            "w8a8-mxfp8" and "w4a8-mxfp4", plain row-major as from
-            ``group_wise_quant(use_swizzle=False)`` or the SfAtom table when
-            ``latent_use_swizzle`` is set.
+            ``use_swizzle=True`` when ``latent_use_swizzle`` is set. Required
+            for float8 weights and None for bfloat16.
+        latent_up_weight (Tensor): Latent up-projection weight in the kernel
+            layout, shape [4096, 2048], dtype float8_e4m3fn or bfloat16.
+        latent_up_weight_scale (Tensor or None): Quantization scales; required
+            for float8 weights and None for bfloat16.
         norm_weight (Tensor): [2048] bfloat16 RMSNorm weight.
         correction_bias (Tensor or None): [512] float32 CUDA router bias
             (``e_score_correction_bias``). It is added to each expert's score

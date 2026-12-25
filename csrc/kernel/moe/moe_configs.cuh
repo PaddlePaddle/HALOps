@@ -135,9 +135,6 @@ struct QuantConfig {
     static constexpr QuantMethod kExpertsActQuant =
         ExpertsQuant == QuantMethod::kMXFP4 ? QuantMethod::kMXFP8
                                             : ExpertsQuant;
-    static constexpr QuantMethod kTailQuant =
-        LatentQuant == QuantMethod::kBlockwiseFP8 ? QuantMethod::kBlockwiseFP8
-                                                  : QuantMethod::kMXFP8;
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
@@ -177,16 +174,21 @@ struct Dims_BS8_E512_N512_K2048_SM100 {
         static constexpr std::uint32_t kNumAccSlots = 4;
         // Tail configs.
         static constexpr int kTpSize = TpSize;
+        static constexpr bool kLatentUseBfloat16 =
+            Config.kLatentQuant == QuantMethod::kNone;
         static constexpr int kTailCtas = 128;
-        static constexpr int kTailTokensPerGroup = TpSize == 1 ? 8 : 4;
+        static constexpr int kTailTokensPerGroup =
+            TpSize == 1 ? 8 : (kLatentUseBfloat16 ? 2 : 4);
         static constexpr int kTailCtasPerGroup =
             kTailCtas * kTailTokensPerGroup / kNumTokens;
         static constexpr int kTailThreads = 256;
         static constexpr int kTailStage = 1;
-        static constexpr int kTailHiddenTileRows = 16;
+        static constexpr int kTailHiddenTileRows = kLatentUseBfloat16 ? 32 : 16;
         static constexpr int kTailSuperBlocksPerKChunk = 4;
-        static constexpr int kTailWStagePad = TpSize == 1 ? 32 : 64;
-        static constexpr int kTailXPad = TpSize == 1 ? 32 : 8;
+        static constexpr int kTailWStagePad =
+            TpSize == 1 ? (kLatentUseBfloat16 ? 8 : 32) : 64;
+        static constexpr int kTailXPad =
+            TpSize == 1 && !kLatentUseBfloat16 ? 32 : 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
         static constexpr std::uint32_t kTailPrefetchChunk = 16384;
     };
@@ -213,10 +215,15 @@ struct Dims_BS16_E512_N512_K2048_SM100
         // SharedExpert configs.
         static constexpr bool kSharedUseSplitK = true;
         // Tail configs.
+        static constexpr int kTailTokensPerGroup =
+            TpSize == 1 ? (BaseConfig::kLatentUseBfloat16 ? 16 : 8) : 4;
         static constexpr int kTailCtasPerGroup =
-            BaseConfig::kTailCtas * BaseConfig::kTailTokensPerGroup /
-            kNumTokens;
+            BaseConfig::kTailCtas * kTailTokensPerGroup / kNumTokens;
         static constexpr int kTailHiddenTileRows = TpSize == 1 ? 16 : 32;
+        static constexpr int kTailSuperBlocksPerKChunk =
+            TpSize == 1 && BaseConfig::kLatentUseBfloat16
+                ? 2
+                : BaseConfig::kTailSuperBlocksPerKChunk;
     };
 };
 

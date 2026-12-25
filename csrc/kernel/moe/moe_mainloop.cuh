@@ -671,6 +671,12 @@ struct CollectiveMainloopMoE {
                 smem->barriers.init_shared_ring();
             }
             cutlass::arch::fence_barrier_init();
+            if constexpr (Latent::kNumFirstWeightTiles > 0u) {
+                if (Latent::is_latent_cta()) {
+                    Latent::prefetch_first_weight_tiles(
+                        params.tma_latent_down_weight_desc, smem);
+                }
+            }
         } else if (warp_idx == 2 && lane_idx == 0) {
             prefetch_tma_descriptors(params);
             // Every block runs the expert phases.

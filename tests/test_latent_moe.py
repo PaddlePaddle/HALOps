@@ -200,6 +200,7 @@ class MoEParams:
         use_latent=True,
         activation="silu",
         quant_mode="w8a8-blockwise",
+        latent_dtype="fp8",
         latent_use_swizzle=False,
         **weight_kwargs,
     ):
@@ -215,6 +216,7 @@ class MoEParams:
         self.situ_beta = 4.0
         self.situ_linear_beta = 25.0
         self.quant_mode = quant_mode
+        self.latent_dtype = latent_dtype
         # The latent and shared groups are MXFP8 under both MX recipes.
         self.mxfp8_groups = quant_mode != "w8a8-blockwise"
         self.mxfp8_group = "w8a8-mxfp8"
@@ -288,7 +290,9 @@ class MoEParams:
             # The kernel reads [L, H]: quantize in that layout, since a 1x32
             # MX scale grid cannot be transposed after quantization.
             raw = torch.randn(1, z, h, device=dev, generator=gc) * 0.1
-            if self.mxfp8_groups:
+            if self.latent_dtype == "bf16":
+                latent_w, latent_s = raw[0].bfloat16().contiguous(), None
+            elif self.mxfp8_groups:
                 latent_w, latent_s = group_wise_quant(
                     raw[0].bfloat16(),
                     mode=self.mxfp8_group,
@@ -371,15 +375,20 @@ class MoEParams:
     def init_tail_weights(self, *, seed: int = 1, device=None):
         """The fused tail's operands: latent_up and the RMSNorm weight.
 
-        The latent up projection uses e4m3 with power-of-two 128x128 scales for
-        "w8a8-blockwise" and a UE8M0 scale per row per 32 columns for MX.
+        The latent up projection uses BF16 without scales or E4M3 with
+        power-of-two 128x128 scales for "w8a8-blockwise" and a UE8M0 scale
+        per row per 32 columns for MX.
         ``latent_up_dequant`` is the fp32 weight the kernel should reproduce.
         """
         dev = torch.device(device or "cuda")
         g = torch.Generator(device=dev).manual_seed(seed)
         h, z = self.hidden_size, self.latent_size
         w = torch.randn(h, z, device=dev, generator=g) * 0.05
-        if self.quant_mode == "w8a8-blockwise":
+        if self.latent_dtype == "bf16":
+            self.latent_up_weight = w.bfloat16().contiguous()
+            self.latent_up_weight_scale = None
+            self.latent_up_dequant = self.latent_up_weight.float()
+        elif self.quant_mode == "w8a8-blockwise":
             self.latent_up_weight, self.latent_up_weight_scale = _pow2_block_quant(w)
             self.latent_up_dequant = (
                 self.latent_up_weight.float()
@@ -576,6 +585,10 @@ class MoERef:
     def _latent_down(self, input):
         """z = x @ W_latent^T in the recipe the latent group runs."""
         p = self.moe_params
+        if p.latent_dtype == "bf16":
+            return (
+                input.float() @ p.latent_down_weight.float().transpose(-1, -2)
+            ).bfloat16()
         if p.mxfp8_groups:
             return self.matmul_mxfp8(
                 input,
@@ -624,7 +637,6 @@ class MoERef:
 
 
 class MoEFused:
-
     def __init__(self, moe_params, tp, grid_cap=0):
         self.moe_params = moe_params
         self.tp = tp
@@ -737,16 +749,17 @@ def _tail_worker():
 
     params = {}
 
-    def get_params(activation, quant_mode, routing=""):
+    def get_params(activation, quant_mode, routing="", latent_dtype="fp8"):
         # The weights only depend on the quant recipe and the routing vectors;
         # the activation is a call-time knob, so both activations share one
         # weight set instead of caching two copies of the expert weights.
-        key = (quant_mode, routing)
+        key = (quant_mode, routing, latent_dtype)
         if key not in params:
             p = MoEParams(
                 use_latent=True,
                 activation=activation,
                 quant_mode=quant_mode,
+                latent_dtype=latent_dtype,
                 # The MXFP8 accuracy cases also cover the SfAtom latent tables.
                 latent_use_swizzle=quant_mode == "w8a8-mxfp8",
                 seed=100 + rank,
@@ -756,18 +769,27 @@ def _tail_worker():
             params[key] = p.init_tail_weights(device=dev).init_routing(
                 routing, device=dev
             )
+            if latent_dtype == "bf16":
+                params[key].norm_weight.fill_(65536.0)
         params[key].activation = activation
         return params[key]
 
     ok = True
     for case in os.environ["MOE_CASES"].split(","):
         kind, m_field, k_field, activation, mode_field = case.split("-", 4)
-        quant_mode, _, routing = mode_field.partition("@")
+        mode_field, _, routing = mode_field.partition("@")
+        quant_mode, _, latent_dtype = mode_field.partition("~")
+        latent_dtype = latent_dtype or "fp8"
         m, top_k = int(m_field[1:]), int(k_field[1:])
         run = _run_accuracy if kind == "accuracy" else _run_graph
         seed = zlib.crc32(case.encode())
         good, text = run(
-            get_params(activation, quant_mode, routing), tp, grid_cap, m, top_k, seed
+            get_params(activation, quant_mode, routing, latent_dtype),
+            tp,
+            grid_cap,
+            m,
+            top_k,
+            seed,
         )
         ok &= good
         print(f"[rank {rank}] {case}: {text} -> {'OK' if good else 'FAIL'}", flush=True)
@@ -794,6 +816,10 @@ def _case_id(item):
             f"accuracy-m{p['num_tokens']}-k{p.get('top_k', 8)}-"
             f"{p['activation']}-{modes[item.originalname]}"
         )
+    if item.originalname == "test_bf16_latent_moe_accuracy":
+        return f"accuracy-m{p['num_tokens']}-k8-silu-{p['quant_mode']}~bf16"
+    if item.originalname == "test_bf16_latent_moe_cuda_graph_replay":
+        return f"graph-m{p['num_tokens']}-k8-silu-w4a8-mxfp4~bf16"
     if item.originalname == "test_moe_routing_params":
         return f"accuracy-m{p['num_tokens']}-k8-silu-{p['quant_mode']}@{p['routing']}"
     if item.originalname == "test_moe_cuda_graph_replay":
@@ -854,6 +880,17 @@ def test_mxfp8_moe_accuracy(request, moe_run, num_tokens, activation):
 @pytest.mark.parametrize("num_tokens", [1, 8, 9, 16])
 @pytest.mark.parametrize("activation", ["silu", "situ"])
 def test_w4a8_mxfp4_moe_accuracy(request, moe_run, num_tokens, activation):
+    _check_case(moe_run, _case_id(request.node))
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 9, 16])
+@pytest.mark.parametrize("quant_mode", ["w8a8-blockwise", "w8a8-mxfp8", "w4a8-mxfp4"])
+def test_bf16_latent_moe_accuracy(request, moe_run, num_tokens, quant_mode):
+    _check_case(moe_run, _case_id(request.node))
+
+
+@pytest.mark.parametrize("num_tokens", [1, 9, 16])
+def test_bf16_latent_moe_cuda_graph_replay(request, moe_run, num_tokens):
     _check_case(moe_run, _case_id(request.node))
 
 
