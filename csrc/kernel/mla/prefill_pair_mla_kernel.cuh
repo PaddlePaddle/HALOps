@@ -232,7 +232,16 @@ static __global__ void pair_mla_combine_kernel(
 // oldest-first SWA spans.
 
 CUTE_DEVICE int c128_len(const PredqParams& p, int t) {
-    return max(min(__ldg(p.len[0] + t), p.ld[0]), 0);
+    int n = max(min(__ldg(p.len[0] + t), p.ld[0]), 0);
+    // Normalize single-slot empty history (clamped length 1 with an invalid
+    // first id, such as -1) to 0 so shared c128 blocks never leak into causal
+    // positions with no completed compressed block or bias softmax
+    // normalization.
+    if (n == 1) {
+        const int idx0 = __ldg(p.idx[0] + int64_t(t) * p.ld[0]);
+        if (idx0 < 0 || idx0 >= p.pool_tokens[0]) n = 0;
+    }
+    return n;
 }
 
 CUTE_DEVICE int2 request_tokens(const PredqParams& p, int r) {
@@ -282,6 +291,7 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             const int sl = max(min(raw1, p.ld[1]), 0);
             if (lane == 0) {
                 p.c128_base[t] = cspan.x;
+                p.c128_eff_len[t] = len;
                 p.swa_base[t] = p.c128_total_rows + t * p.swa_shift +
                                 r * (p.ld[1] - p.swa_shift) + p.ld[1] - sl;
             }

@@ -963,3 +963,225 @@ def test_ragged_c128_bitexact():
     assert torch.equal(
         o_g, run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
     )
+
+
+def _with_empty_c128_history(
+    batch: Batch, reqs: list[Req], empty_len: int = 1, empty_idx: int = -1
+) -> tuple[Batch, torch.Tensor]:
+    """Match HCA clamped-1 metadata: positions < 127 have no completed c128
+    block, so their first slot holds an invalid id (e.g. -1) while c_len may
+    still be clamped to 1 (or explicitly set to 0)."""
+    pos = positions(reqs)
+    empty = pos < 127
+    c_idx = batch.c_idx.clone()
+    c_len = batch.c_len.clone()
+    c_idx[empty] = -1
+    if empty_idx != -1:
+        c_idx[empty, :, 0] = empty_idx
+    c_len[empty] = empty_len
+    return batch._replace(c_idx=c_idx, c_len=c_len), empty
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize(
+    "req",
+    [
+        pytest.param(Req(64, 140), id="combine-126-127"),
+        pytest.param(Req(256, 256), id="noncombine-126-127"),
+    ],
+)
+def test_empty_c128_history_causal_boundary(req: Req):
+    """Positions 0..126 with clamped c128_lengths=1 and c128_indices[:,0]=-1
+    must not attend C0 (including in pair (126, 127) where 127 uses C0), across
+    both prefill_pair_mla and prefill_pair_mla_postmix_quant."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    base = make_batch([req])
+    clamped, empty = _with_empty_c128_history(base, [req], empty_len=1)
+    zero_len, _ = _with_empty_c128_history(base, [req], empty_len=0)
+    kw = varlen_kwargs([req.tokens])
+
+    o_clamped = run(clamped, **kw)
+    o_zero = run(zero_len, **kw)
+    assert torch.equal(o_clamped, o_zero)
+    check(o_clamped, clamped)
+
+    # Causal invariance: mutating C0 must not change outputs for positions < 127,
+    # while position 127 (which validly attends C0) must change.
+    mutated_c128 = make_cache(clamped.c128.shape[0], clamped.c128.shape[1])
+    o_mut = run(clamped._replace(c128=mutated_c128), **kw)
+    assert torch.equal(o_clamped[empty], o_mut[empty])
+    pos127 = int((positions([req]) == 127).nonzero(as_tuple=True)[0].item())
+    assert not torch.equal(o_clamped[pos127], o_mut[pos127])
+
+    # Verify fused and combine paths of prefill_pair_mla_postmix_quant as well.
+    t = req.tokens
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    pm_kw = dict(mix=mix, postmix_freqs=freqs, postmix_positions=pos, **kw)
+    xq_c, xsf_c = prefill_pair_mla_postmix_quant(
+        clamped.q,
+        clamped.swa,
+        clamped.swa_idx,
+        clamped.swa_len,
+        clamped.c128,
+        clamped.c_idx,
+        clamped.c_len,
+        clamped.sink,
+        SCALE,
+        **pm_kw,
+    )
+    xq_z, xsf_z = prefill_pair_mla_postmix_quant(
+        zero_len.q,
+        zero_len.swa,
+        zero_len.swa_idx,
+        zero_len.swa_len,
+        zero_len.c128,
+        zero_len.c_idx,
+        zero_len.c_len,
+        zero_len.sink,
+        SCALE,
+        **pm_kw,
+    )
+    assert torch.equal(xq_c, xq_z) and torch.equal(xsf_c, xsf_z)
+
+    xq_m, _ = prefill_pair_mla_postmix_quant(
+        clamped.q,
+        clamped.swa,
+        clamped.swa_idx,
+        clamped.swa_len,
+        mutated_c128,
+        clamped.c_idx,
+        clamped.c_len,
+        clamped.sink,
+        SCALE,
+        **pm_kw,
+    )
+    assert torch.equal(xq_c[:, empty], xq_m[:, empty])
+    assert not torch.equal(xq_c[:, pos127], xq_m[:, pos127])
+
+
+@pytest.mark.quick
+def test_empty_c128_short_seq_out_of_pool_and_ragged():
+    """Short sequences (<128 tokens) with clamped length 1 and negative or
+    out-of-pool first index must normalize to length 0 without softmax
+    denominator bias or ragged c128_cu_rows traps."""
+    req = Req(60, 60)
+    base = make_batch([req])
+    pool_tokens = base.c128.shape[0] * base.c128.shape[1]
+    clamped_neg1, _ = _with_empty_c128_history(base, [req], empty_len=1, empty_idx=-1)
+    clamped_oop, _ = _with_empty_c128_history(
+        base, [req], empty_len=1, empty_idx=pool_tokens
+    )
+    zero_len, _ = _with_empty_c128_history(base, [req], empty_len=0)
+    kw = varlen_kwargs([req.tokens])
+
+    o_zero = run(zero_len, **kw)
+    o_neg1 = run(clamped_neg1, **kw)
+    o_oop = run(clamped_oop, **kw)
+    assert torch.equal(o_neg1, o_zero)
+    assert torch.equal(o_oop, o_zero)
+    check(o_neg1, clamped_neg1)
+
+    # Ragged packing with 0 rows allocated for an empty-history segment.
+    cu0 = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+    assert torch.equal(
+        run(clamped_neg1, **kw, c128_cu_rows=cu0, c128_total_rows=0), o_zero
+    )
+    assert torch.equal(
+        run(clamped_oop, **kw, c128_cu_rows=cu0, c128_total_rows=0), o_zero
+    )
+
+
+@pytest.mark.quick
+def test_empty_c128_cp_prefix_padding_and_cuda_graph():
+    """Mixed batch with pos-0 request, cached-prefix continuation, short
+    request, and trailing -1 padding under CP1, CP4, ragged packing, and
+    CUDA Graph replay."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    base_reqs = [Req(260, 260), Req(64, 512), Req(60, 60)]
+    pad_tokens = 4
+    reqs = base_reqs + [Req(pad_tokens, pad_tokens)]
+    raw_batch = make_batch(reqs)
+    real_n = sum(r.tokens for r in base_reqs)
+
+    clamped, _ = _with_empty_c128_history(raw_batch, reqs, empty_len=1)
+    zero_len, _ = _with_empty_c128_history(raw_batch, reqs, empty_len=0)
+    # Match SGLang padding rows: swa_idx=0, swa_len=1, c128_idx=-1, c128_len=1/0.
+    for name, b in (("clamped", clamped), ("zero", zero_len)):
+        swa_idx = b.swa_idx.clone()
+        swa_len = b.swa_len.clone()
+        swa_idx[real_n:] = 0
+        swa_len[real_n:] = 1
+        updated = b._replace(swa_idx=swa_idx, swa_len=swa_len)
+        if name == "clamped":
+            clamped = updated
+        else:
+            zero_len = updated
+
+    # CP1: bit-exact vs zero_len, accuracy on real rows, ragged packing with 0
+    # rows for both the short request and the trailing padding segment.
+    lens = [r.tokens for r in reqs]
+    kw = varlen_kwargs(lens)
+    o_c = run(clamped, **kw)
+    o_z = run(zero_len, **kw)
+    assert torch.equal(o_c, o_z)
+    check(o_c, clamped, rows=list(range(real_n)))
+
+    cu_rows, total_rows = _ragged_c128_kwargs(lens, zero_len.c_len)
+    assert int(cu_rows[3] - cu_rows[2]) == 0 and int(cu_rows[4] - cu_rows[3]) == 0
+    assert torch.equal(
+        run(clamped, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows), o_z
+    )
+
+    # CUDA Graph replay on clamped-1 empty history.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o_g = run(clamped, **kw)
+    clamped.q.copy_(torch.randn_like(clamped.q))
+    graph.replay()
+    assert torch.equal(o_g, run(clamped, **kw))
+
+    # CP4 across boundary ranks (rank 0 jumps 124->128; rank 3 jumps 123->127).
+    for rank in (0, 3):
+        loc_c, cp_lens = cp_local(clamped, 4, rank)
+        loc_z, _ = cp_local(zero_len, 4, rank)
+        kw_cp = varlen_kwargs(cp_lens, swa_shift=4)
+        oc_cp = run(loc_c, **kw_cp)
+        oz_cp = run(loc_z, **kw_cp)
+        assert torch.equal(oc_cp, oz_cp)
+        real_cp = sum(cp_lens[:-1])
+        check(oc_cp, loc_c, rows=list(range(real_cp)))
+
+        t = loc_c.q.shape[0]
+        mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+        pos = torch.arange(t, dtype=torch.int64, device="cuda")
+        freqs = rope_freqs(max(t, 16))
+        pm_kw = dict(mix=mix, postmix_freqs=freqs, postmix_positions=pos, **kw_cp)
+        xq_c, xsf_c = prefill_pair_mla_postmix_quant(
+            loc_c.q,
+            loc_c.swa,
+            loc_c.swa_idx,
+            loc_c.swa_len,
+            loc_c.c128,
+            loc_c.c_idx,
+            loc_c.c_len,
+            loc_c.sink,
+            SCALE,
+            **pm_kw,
+        )
+        xq_z, xsf_z = prefill_pair_mla_postmix_quant(
+            loc_z.q,
+            loc_z.swa,
+            loc_z.swa_idx,
+            loc_z.swa_len,
+            loc_z.c128,
+            loc_z.c_idx,
+            loc_z.c_len,
+            loc_z.sink,
+            SCALE,
+            **pm_kw,
+        )
+        assert torch.equal(xq_c, xq_z) and torch.equal(xsf_c, xsf_z)
