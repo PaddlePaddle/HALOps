@@ -22,6 +22,7 @@ import torch
 from halops import (
     gather_unpack_lowrank_128,
     decode_wide_sparse_mla,
+    decode_wide_sparse_mla_fp4,
     prefill_wide_sparse_mla,
 )
 
@@ -772,3 +773,246 @@ def test_prefill_wide_sparse_mla_bn64_small_k_empty_blocks(k_width, max_ctas):
     assert torch.equal(out[0], torch.zeros_like(out[0]))
     assert torch.equal(out[3], torch.zeros_like(out[3]))
     torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+
+_FP4_E2M1_LUT = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    + [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def _hadamard64_matrix(device) -> torch.Tensor:
+    h2 = torch.tensor([[1.0, 1.0], [1.0, -1.0]], dtype=torch.float32, device=device)
+    h = h2
+    for _ in range(5):
+        h = torch.kron(h, h2)
+    return h * 0.125
+
+
+def _quantize_e2m1_nibbles(x: torch.Tensor) -> torch.Tensor:
+    ax = x.abs().clamp(max=6.0)
+    thresholds = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+    idx = sum((ax > t).to(torch.int32) for t in thresholds)
+    nib = idx | (((x < 0.0) & (idx != 0)).to(torch.int32) << 3)
+    return (nib[..., 0::2] | (nib[..., 1::2] << 4)).to(torch.uint8)
+
+
+def _dequant_e2m1_nibbles(packed: torch.Tensor) -> torch.Tensor:
+    lut = _FP4_E2M1_LUT.to(packed.device)
+    out = torch.empty(
+        *packed.shape[:-1], packed.shape[-1] * 2, dtype=torch.float32, device=lut.device
+    )
+    out[..., 0::2] = lut[(packed & 0x0F).long()]
+    out[..., 1::2] = lut[((packed >> 4) & 0x0F).long()]
+    return out
+
+
+def _make_fp4_kv_cache(n_pool: int):
+    nope = torch.randn(n_pool, D_NOPE, dtype=torch.float32) * 0.5
+    rope = torch.randn(n_pool, D_ROPE, dtype=torch.float32) * 0.5
+
+    ts = (nope.abs().amax(dim=-1).clamp(min=1e-30) / 2688.0).contiguous()
+    grp = nope.view(n_pool, 32, 16)
+    s16_fp8 = (grp.abs().amax(dim=-1) / (6.0 * ts[:, None])).clamp(0.0, 448.0)
+    s16_fp8 = s16_fp8.to(torch.float8_e4m3fn)
+    eff = (s16_fp8.float() * ts[:, None]).clamp(min=1e-30)
+    codes = _quantize_e2m1_nibbles(grp / eff[:, :, None]).reshape(n_pool, 256)
+    codes = codes.contiguous()
+    k_c_ref = (_dequant_e2m1_nibbles(codes).view(n_pool, 32, 16) * eff[:, :, None])
+    k_c_ref = k_c_ref.reshape(n_pool, D_NOPE).to(torch.bfloat16)
+
+    h64 = _hadamard64_matrix(nope.device)
+    rgrp = (rope @ h64).to(torch.bfloat16).float().view(n_pool, 4, 16)
+    rs_fp8 = (rgrp.abs().amax(dim=-1) / 6.0).clamp(min=2.0**-9, max=448.0)
+    rs_fp8 = rs_fp8.to(torch.float8_e4m3fn)
+    rcodes = _quantize_e2m1_nibbles(rgrp / rs_fp8.float()[:, :, None])
+    rcodes = rcodes.reshape(n_pool, 32).contiguous()
+    rope_packed = torch.cat(
+        [rcodes.reshape(-1), rs_fp8.view(torch.uint8).reshape(-1)]
+    ).contiguous()
+    k_rope_h = _dequant_e2m1_nibbles(rcodes).view(n_pool, 4, 16)
+    k_rope_ref = ((k_rope_h * rs_fp8.float()[:, :, None]).reshape(n_pool, D_ROPE) @ h64)
+    k_rope_ref = k_rope_ref.to(torch.bfloat16)
+    s16 = s16_fp8.view(torch.uint8).contiguous()
+    return (codes, s16, ts, rope_packed), k_c_ref, k_rope_ref
+
+
+def _make_fp4_z_cache(n_pool: int, z_mode: str):
+    if z_mode == "fp8_144":
+        return _make_fp8_lowrank_cache(n_pool, row_bytes=144)
+    if z_mode == "fp8_132":
+        return _make_fp8_lowrank_cache(n_pool, row_bytes=132)
+    z = torch.randn(n_pool, D_LOWRANK, dtype=torch.bfloat16) * 0.5
+    return z, z
+
+
+@pytest.mark.parametrize("z_mode", ["bf16", "fp8_144", "fp8_132"])
+@pytest.mark.parametrize(
+    "t_len,k_width,n_pool,use_sink,var_len",
+    [
+        (1, 32, 256, False, False),
+        (4, 2176, 4096, True, True),
+        (144, 1920, 4096, True, True),
+        (320, 64, 1024, False, True),
+    ],
+)
+def test_decode_wide_sparse_mla_fp4_accuracy(
+    z_mode, t_len, k_width, n_pool, use_sink, var_len
+):
+    torch.manual_seed(42)
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    fp4_kv, k_c_ref, k_rope_ref = _make_fp4_kv_cache(n_pool)
+    z_in, z_ref = _make_fp4_z_cache(n_pool, z_mode)
+    indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+    topk_len = (
+        torch.randint(1, k_width + 1, (t_len,), dtype=torch.int32) if var_len else None
+    )
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.5 if use_sink else None
+
+    out = decode_wide_sparse_mla_fp4(
+        q, *fp4_kv, z_in, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
+    )
+    ref = _reference_wide_sparse_mla(
+        q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
+    )
+    torch.testing.assert_close(out, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+
+@pytest.mark.parametrize("z_mode", ["bf16", "fp8_144", "fp8_132"])
+def test_decode_wide_sparse_mla_fp4_options_edges_and_cuda_graph(z_mode):
+    torch.manual_seed(23)
+    n_pool = 512
+    fp4_kv, k_c_ref, k_rope_ref = _make_fp4_kv_cache(n_pool)
+    z_in, z_ref = _make_fp4_z_cache(n_pool, z_mode)
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.5
+
+    # Split q_rope, preallocated out, evict_first, l2_swizzle, use_pdl=False
+    q_opt = torch.randn(8, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    idx_opt = torch.randint(0, n_pool, (8, 128), dtype=torch.int32)
+    out_buf = torch.empty(8, HEADS, D_V, dtype=torch.bfloat16)
+    out_opt = decode_wide_sparse_mla_fp4(
+        q_opt[:, :, :D_V].contiguous(),
+        *fp4_kv,
+        z_in,
+        idx_opt,
+        SCALE,
+        q_rope=q_opt[:, :, D_V:].contiguous(),
+        out=out_buf,
+        use_pdl=False,
+        evict_first=True,
+        l2_swizzle=False,
+        max_ctas=8,
+    )
+    assert out_opt.data_ptr() == out_buf.data_ptr()
+    ref_opt = _reference_wide_sparse_mla(
+        q_opt, k_c_ref, z_ref, k_rope_ref, idx_opt, SCALE
+    )
+    torch.testing.assert_close(out_opt, ref_opt, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    # T = 0, K = 0, and mixed -1 / OOB / topk_len == 0 / partial valid + sink
+    assert decode_wide_sparse_mla_fp4(
+        torch.empty(0, HEADS, D_QK, dtype=torch.bfloat16),
+        *fp4_kv,
+        z_in,
+        torch.empty(0, 64, dtype=torch.int32),
+        SCALE,
+    ).shape == (0, HEADS, D_V)
+    out_empty = decode_wide_sparse_mla_fp4(
+        torch.randn(2, HEADS, D_QK, dtype=torch.bfloat16),
+        *fp4_kv,
+        z_in,
+        torch.empty(2, 0, dtype=torch.int32),
+        SCALE,
+    )
+    assert torch.equal(out_empty, torch.zeros_like(out_empty))
+
+    q4 = torch.randn(4, HEADS, D_QK, dtype=torch.bfloat16) * 0.3
+    idx4 = torch.randint(0, n_pool, (4, 128), dtype=torch.int32)
+    idx4[0, :], idx4[1, :64], idx4[1, 64:], idx4[3, 17:] = -1, n_pool + 10, -5, -1
+    tl4 = torch.tensor([128, 128, 0, 20], dtype=torch.int32)
+    out4 = decode_wide_sparse_mla_fp4(
+        q4, *fp4_kv, z_in, idx4, SCALE, topk_lengths=tl4, attn_sink=sink
+    )
+    ref4 = _reference_wide_sparse_mla(
+        q4, k_c_ref, z_ref, k_rope_ref, idx4, SCALE, tl4, sink
+    )
+    assert torch.equal(out4[:3], torch.zeros_like(out4[:3]))
+    torch.testing.assert_close(out4, ref4, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    # Non-exact split-KV + multi-stream CUDA Graph capture & replay
+    q_g = torch.randn(3, HEADS, D_QK, dtype=torch.bfloat16) * 0.25
+    idx_g = torch.randint(0, n_pool, (3, 2176), dtype=torch.int32)
+    tl_g = torch.tensor([2176, 513, 0], dtype=torch.int32)
+    eager = decode_wide_sparse_mla_fp4(
+        q_g, *fp4_kv, z_in, idx_g, SCALE, topk_lengths=tl_g, attn_sink=sink, max_ctas=17
+    )
+    ref_g = _reference_wide_sparse_mla(
+        q_g, k_c_ref, z_ref, k_rope_ref, idx_g, SCALE, tl_g, sink
+    )
+    assert torch.equal(eager[2], torch.zeros_like(eager[2]))
+    torch.testing.assert_close(eager, ref_g, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    out_g = torch.empty_like(eager)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            decode_wide_sparse_mla_fp4(
+                q_g,
+                *fp4_kv,
+                z_in,
+                idx_g,
+                SCALE,
+                topk_lengths=tl_g,
+                attn_sink=sink,
+                out=out_g,
+                max_ctas=17,
+            )
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        decode_wide_sparse_mla_fp4(
+            q_g,
+            *fp4_kv,
+            z_in,
+            idx_g,
+            SCALE,
+            topk_lengths=tl_g,
+            attn_sink=sink,
+            out=out_g,
+            max_ctas=17,
+        )
+    out_g.zero_()
+    for _ in range(3):
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, eager)
+
+
+@pytest.mark.parametrize(
+    "bad_arg,bad_val,match",
+    [
+        (0, lambda n: torch.zeros(n, 128, dtype=torch.uint8), "kv_codes must be"),
+        (1, lambda n: torch.zeros(n // 2, 32, dtype=torch.uint8), "kv_s16 must be"),
+        (2, lambda n: torch.ones(n, dtype=torch.bfloat16), "kv_ts must be"),
+        (3, lambda n: torch.zeros(n * 32, dtype=torch.uint8), "kv_rope must be"),
+        (4, lambda n: torch.zeros(n // 2, D_LOWRANK, dtype=torch.bfloat16), "match"),
+        (4, lambda n: torch.zeros(n, 128, dtype=torch.uint8), ">= 132 bytes"),
+        (4, lambda n: torch.zeros(n, 133, dtype=torch.uint8), "4-byte aligned"),
+    ],
+)
+def test_decode_wide_sparse_mla_fp4_invalid_inputs(bad_arg, bad_val, match):
+    n = 64
+    q = torch.randn(2, HEADS, D_QK, dtype=torch.bfloat16)
+    args = [
+        torch.zeros(n, 256, dtype=torch.uint8),
+        torch.zeros(n, 32, dtype=torch.uint8),
+        torch.ones(n, dtype=torch.float32),
+        torch.zeros(n * 36, dtype=torch.uint8),
+        torch.zeros(n, D_LOWRANK, dtype=torch.bfloat16),
+    ]
+    args[bad_arg] = bad_val(n)
+    idx = torch.zeros(2, 32, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match=match):
+        decode_wide_sparse_mla_fp4(q, *args, idx, SCALE)

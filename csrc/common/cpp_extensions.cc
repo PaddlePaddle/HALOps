@@ -199,6 +199,17 @@ torch::Tensor DecodeWideSparseMla(
     const std::optional<torch::Tensor>& out, const bool use_pdl,
     const std::optional<bool>& evict_first, const bool l2_swizzle,
     const int64_t max_ctas);
+torch::Tensor DecodeWideSparseMlaFp4(
+    const torch::Tensor& q, const torch::Tensor& kv_codes,
+    const torch::Tensor& kv_s16, const torch::Tensor& kv_ts,
+    const torch::Tensor& kv_rope, const torch::Tensor& lowrank_cache,
+    const torch::Tensor& indices, const double softmax_scale,
+    const std::optional<torch::Tensor>& topk_lengths,
+    const std::optional<torch::Tensor>& attn_sink,
+    const std::optional<torch::Tensor>& q_rope,
+    const std::optional<torch::Tensor>& out, const bool use_pdl,
+    const std::optional<bool>& evict_first, const bool l2_swizzle,
+    const int64_t max_ctas);
 
 torch::Tensor PrefillWideSparseMla(
     const torch::Tensor& q, const torch::Tensor& k_c,
@@ -446,6 +457,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("decode_wide_sparse_mla", &halops::DecodeWideSparseMla, py::arg("q"),
           py::arg("kv_cache"), py::arg("lowrank_cache"), py::arg("indices"),
           py::arg("softmax_scale"), py::arg("topk_lengths") = py::none(),
+          py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
+          py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
+          py::arg("evict_first") = py::none(), py::arg("l2_swizzle") = true,
+          py::arg("max_ctas") = 0);
+    m.def("decode_wide_sparse_mla_fp4", &halops::DecodeWideSparseMlaFp4,
+          py::arg("q"), py::arg("kv_codes"), py::arg("kv_s16"),
+          py::arg("kv_ts"), py::arg("kv_rope"), py::arg("lowrank_cache"),
+          py::arg("indices"), py::arg("softmax_scale"),
+          py::arg("topk_lengths") = py::none(),
           py::arg("attn_sink") = py::none(), py::arg("q_rope") = py::none(),
           py::arg("out") = py::none(), py::arg("use_pdl") = true, py::kw_only(),
           py::arg("evict_first") = py::none(), py::arg("l2_swizzle") = true,

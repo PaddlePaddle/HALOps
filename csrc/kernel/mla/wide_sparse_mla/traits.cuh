@@ -162,6 +162,49 @@ struct alignas(1024) DecodeSharedStorage {
 static_assert(sizeof(DecodeSharedStorage) <= Sm100::SmemPerCtaMax,
               "DecodeSharedStorage exceeds SM100 per-CTA capacity");
 
+struct alignas(1024) DecodeFp4SharedStorage {
+    static constexpr int kNumBufs = DecodeConfig::kNumBufs;
+    static constexpr int kNumIndexBufs = DecodeConfig::kNumIndexBufs;
+
+    WideQoKvUnion<kNumBufs> u;
+
+    alignas(1024) bf16 k_rope_pad[kNumBufs][WideMlaDims::kBlockTopk * 2 *
+                                            WideMlaDims::kDimRope];
+
+    alignas(1024) bf16 sQ_rope[WideMlaDims::kHeads * WideMlaDims::kDimRope];
+    alignas(128) float p_exchange_buf[4][32 * (WideMlaDims::kBlockTopk / 2)];
+    alignas(128) bf16 sS[2][WideMlaDims::kHeads * WideMlaDims::kBlockTopk];
+
+    alignas(16) float rowwise_max_buf[KernelBase::ThreadsPerWarpGroup];
+    alignas(16) float rowwise_li_buf[KernelBase::ThreadsPerWarpGroup];
+    alignas(16) int tma_coord[kNumIndexBufs][WideMlaDims::kBlockTopk];
+    alignas(16) uint32_t valid_mask[kNumIndexBufs];
+    uint32_t tmem_start_addr;
+
+    TransacBar bar_last_store_done;
+    TransacBar bar_q_tma;
+    TransacBar bar_q_utccp;
+    TransacBar bar_q_rope_rot;
+
+    TransacBar bar_coord_ready[kNumIndexBufs];
+    TransacBar bar_coord_free[kNumIndexBufs];
+
+    TransacBar bar_raw_ready[kNumBufs];
+    TransacBar bar_z_raw_ready[kNumBufs];
+    TransacBar bar_deq_ready[kNumBufs];
+    TransacBar bar_zr_ready[kNumBufs];
+    TransacBar bar_rope_free[kNumBufs];
+
+    TransacBar bar_qk_done[kNumBufs];
+    TransacBar bar_p_free;
+    TransacBar bar_so_ready[2];
+    TransacBar bar_s_free[2];
+    TransacBar bar_sv_done[kNumBufs];
+};
+
+static_assert(sizeof(DecodeFp4SharedStorage) <= Sm100::SmemPerCtaMax,
+              "DecodeFp4SharedStorage exceeds SM100 per-CTA capacity");
+
 struct alignas(1024) PrefillSharedStorage {
     static constexpr int kNumBufs = PrefillConfig::kNumBufs;
     static constexpr int kNumIndexBufs = PrefillConfig::kNumIndexBufs;

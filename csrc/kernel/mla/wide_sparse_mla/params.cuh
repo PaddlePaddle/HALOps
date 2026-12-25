@@ -62,6 +62,17 @@ struct DecodeParams : WideMlaBaseParams {
     CUtensorMap tmap_z;
 };
 
+struct DecodeFp4Params : WideMlaBaseParams {
+    const uint8_t* kv_s16_ptr;
+    const float* kv_ts_ptr;
+    const uint8_t* kv_rope_codes_ptr;
+    const uint8_t* kv_rope_scales_ptr;
+    const uint8_t* z_fp8_ptr;
+    int64_t z_stride_bytes;
+    CUtensorMap tmap_k_codes;
+    CUtensorMap tmap_z;
+};
+
 struct PrefillParams : WideMlaBaseParams {
     const bf16* k_c_ptr;
     int64_t k_c_row_stride_bytes;

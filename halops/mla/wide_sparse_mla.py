@@ -22,6 +22,7 @@ import halops.halops_kernel as halops_kernel
 
 __all__ = [
     "decode_wide_sparse_mla",
+    "decode_wide_sparse_mla_fp4",
     "prefill_wide_sparse_mla",
     "gather_unpack_lowrank_128",
 ]
@@ -87,6 +88,86 @@ def decode_wide_sparse_mla(
     return halops_kernel.decode_wide_sparse_mla(
         q,
         kv_cache,
+        lowrank_cache,
+        indices,
+        softmax_scale,
+        topk_lengths,
+        attn_sink,
+        q_rope,
+        out,
+        use_pdl,
+        evict_first=evict_first,
+        l2_swizzle=l2_swizzle,
+        max_ctas=max_ctas,
+    )
+
+
+def decode_wide_sparse_mla_fp4(
+    q: torch.Tensor,
+    kv_codes: torch.Tensor,
+    kv_s16: torch.Tensor,
+    kv_ts: torch.Tensor,
+    kv_rope: torch.Tensor,
+    lowrank_cache: torch.Tensor,
+    indices: torch.Tensor,
+    softmax_scale: float,
+    topk_lengths: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+    q_rope: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    use_pdl: bool = True,
+    *,
+    evict_first: Optional[bool] = None,
+    l2_swizzle: bool = True,
+    max_ctas: int = 0,
+) -> torch.Tensor:
+    """Wide sparse MLA decode / speculative verify attention over C4A8 Full4 FP4 KV.
+
+    Directly consumes the 328-byte C4A8 Full4 FP4 KV planes (``kv_codes``, ``kv_s16``,
+    ``kv_ts``, ``kv_rope`` in H64 basis) together with a BF16 (128 bf16) or FP8-packed
+    (128 e4m3 + 1 fp32 scale, 16-byte aligned 144 B/row TMA fast path or 4-byte aligned
+    132 B/row LDG path) low-rank auxiliary cache without materializing a wide BF16 copy.
+    ``q`` / ``q_rope`` are passed unrotated; the kernel applies H64 to ``sQ_rope``
+    on-chip.
+
+    Args:
+        q: BFloat16 queries of shape ``[T, 64, 704]`` (``[q_c | q_lowrank | q_rope]``),
+            or ``[T, 64, 640]`` when ``q_rope`` is passed separately.
+        kv_codes: Contiguous 16-byte aligned uint8 ``[N_kv, 256]`` E2M1x2 latent codes.
+        kv_s16: Contiguous 16-byte aligned uint8 ``[N_kv, 32]`` E4M3 group-16 scales.
+        kv_ts: Contiguous float32 ``[N_kv]`` per-token latent scales.
+        kv_rope: Contiguous 16-byte aligned uint8 ``[36 * N_kv]`` packed H64-basis FP4
+            RoPE (``[N_kv, 32]`` E2M1x2 codes followed by ``[N_kv, 4]`` E4M3 scales).
+        lowrank_cache: Auxiliary low-rank cache with matching ``N_kv`` rows:
+            either ``bfloat16`` ``[N_kv, 128]`` (16-byte aligned), or ``uint8`` /
+            ``float8_e4m3fn`` with last dim ``>= 132`` bytes (16-byte aligned row
+            stride uses TMA; 4-byte aligned row stride uses coalesced LDG).
+        indices: Contiguous int32 ``[T, K]`` KV slot indices.
+        softmax_scale: Finite positive scale applied to ``Q K^T`` logits (not sink).
+        topk_lengths: Optional contiguous int32 ``[T]`` valid key counts per token.
+        attn_sink: Optional contiguous float32 ``[64]`` per-head attention sink logits.
+        q_rope: Optional bfloat16 ``[T, 64, 64]`` unrotated rotary query slice.
+        out: Optional contiguous bfloat16 ``[T, 64, 640]`` output buffer.
+        use_pdl: Enable Programmatic Dependent Launch (on by default).
+        evict_first: Optional L2 cache hint override for KV TMA gathers. Defaults to
+            ``False`` (``EVICT_NORMAL``).
+        l2_swizzle: Enable wave-round-robin token swizzle for multi-token batches.
+        max_ctas: Optional CTA cap (``0`` uses the built-in exact-split heuristic).
+
+    Returns:
+        Contiguous bfloat16 tensor of shape ``[T, 64, 640]`` (or ``out`` if provided).
+
+    Note:
+        When split-KV is active, the temporary accumulation workspace is allocated
+        through PyTorch's CUDA caching allocator (compatible with multi-stream
+        execution and CUDA graph capture/replay).
+    """
+    return halops_kernel.decode_wide_sparse_mla_fp4(
+        q,
+        kv_codes,
+        kv_s16,
+        kv_ts,
+        kv_rope,
         lowrank_cache,
         indices,
         softmax_scale,
