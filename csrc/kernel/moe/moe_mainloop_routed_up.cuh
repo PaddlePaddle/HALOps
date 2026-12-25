@@ -45,7 +45,6 @@ struct RoutedUpProjectionBase
     using Base::kAccColsPerThread;
     using Base::kNumTilesK;
     using Base::kNumWeightSlots;
-    using Base::kQuantGroups;
     using typename Base::Accumulator;
     using typename Base::Dims;
     using typename Base::SharedStorage;
@@ -118,15 +117,15 @@ struct RoutedUpProjectionBase
         Workspace* __restrict__ workspace, SharedStorage* __restrict__ smem,
         std::uint32_t e, std::uint32_t batch_size, std::uint32_t base_feature,
         std::uint32_t m_block_idx, std::uint32_t tok) {
-        using Quant = typename Traits::RoutedDownGemm::InputQuant;
-        using Quantizer = GroupWiseQuantizer<Quant, UpGemm::kTileShapeM / 2u>;
+        using Quantizer = typename Base::OutputQuantizer;
+        using Quant = typename Base::OutputQuant;
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         std::uint32_t dest_row = 0u;
         if (!output_row(smem, e, tok, batch_size, dest_row)) {
             return;
         }
 
-        typename Quant::ElementType quantized[kQuantGroups];
+        typename Base::QuantizedValues quantized;
         typename Quantizer::ScaleArray scales;
         Base::quantize_output_row(smem->routed_experts.act_up_out, tok,
                                   quantized, scales);
@@ -139,7 +138,7 @@ struct RoutedUpProjectionBase
             scale = workspace->routed_up_out.scale_row(dest_row) + m_block_idx;
         }
 #pragma unroll
-        for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
+        for (std::uint32_t i = 0; i < Quantizer::kValuesPerThread; ++i) {
             out[i * 32u + lane_idx] = quantized[i];
         }
         if (lane_idx == 0u) {

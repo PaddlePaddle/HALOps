@@ -86,28 +86,23 @@ struct LatentDownGemmTraits {
     static constexpr std::uint32_t kTileShapeN = Dims::kNumTokens;
     static constexpr std::uint32_t kNumTilesN = kGemmN / kTileShapeN;
 
-    static constexpr bool kUseSplitK =
-        Dims::KernelConfig::kLatentDownUseSplitK &&
-        WeightQuant::kMethod != QuantMethod::kNone;
-
-    static constexpr std::uint32_t kNumSplits =
-        kUseSplitK ? kNumCtas / ((kGemmM / 128u) * kNumTilesN) : 1u;
-    static_assert(!kUseSplitK ||
-                      kNumCtas % ((kGemmM / 128u) * kNumTilesN) == 0u,
-                  "the split groups must divide the CTAs");
+    // A 32 KiB weight tile at K=256 covers 64 BF16 or 128 FP8 rows.
+    static constexpr std::uint32_t kNumSplits = [] {
+        if constexpr (!Dims::KernelConfig::kLatentDownUseSplitK) return 1u;
+        constexpr std::uint32_t kTileM = 128u / sizeof(MmaElement);
+        constexpr auto kNumTiles = cute::ceil_div(kGemmM, kTileM) * kNumTilesN;
+        return kNumCtas % kNumTiles == 0u ? kNumCtas / kNumTiles : 1u;
+    }();
 
     using GemmShape = GemmTileShape<kGemmM, kGemmN, kGemmK, kTileShapeN,
                                     kNumCtas / kNumSplits, /*UseUmma=*/true>;
-
-    static constexpr std::uint32_t kTileShapeM =
-        kUseSplitK ? 128u : GemmShape::kTileShapeM;
+    static constexpr std::uint32_t kTileShapeM = GemmShape::kTileShapeM;
     static constexpr std::uint32_t kTileShapeK = GemmShape::kTileShapeK;
-    using TileShape =
-        cute::Shape<cute::Int<kTileShapeM>, cute::Int<kTileShapeN>,
-                    cute::Int<kTileShapeK>>;
-
-    static constexpr std::uint32_t kNumTilesM = kGemmM / kTileShapeM;
+    static constexpr std::uint32_t kNumTilesM = GemmShape::kNumTilesM;
     static constexpr std::uint32_t kNumTilesK = GemmShape::kNumTilesK;
+    static_assert(kNumTilesK % kNumSplits == 0u,
+                  "K tiles must divide evenly across splits");
+    using TileShape = typename GemmShape::TileShape;
 
     static constexpr std::uint32_t kClusterSize = cute::max(
         (OutputQuant::kBlockSize + kTileShapeM - 1) / kTileShapeM, kNumSplits);
@@ -129,13 +124,8 @@ struct LatentDownGemmTraits {
             : kMaxWeightSlots;
     static constexpr std::uint32_t kNumInputSlots = kNumWeightSlots;
     static constexpr std::uint32_t kWeightScaleSlots = kNumWeightSlots;
-    static constexpr auto kWeightScaleShape = [] {
-        if constexpr (WeightQuant::kMethod == QuantMethod::kNone) {
-            return cute::make_shape(cute::_1{}, cute::_1{});
-        } else {
-            return WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
-        }
-    }();
+    static constexpr auto kWeightScaleShape =
+        WeightQuant::template ScaleShape<kTileShapeM, kTileShapeK>();
 };
 
 // Router Linear (logits = input x weight, bf16 in, fp32 accumulate, bf16 out).

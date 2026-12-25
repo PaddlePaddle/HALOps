@@ -110,12 +110,6 @@ struct LatentDownOutput {
     static constexpr std::uint32_t kDataBytes = sizeof(data);
     static constexpr std::uint32_t kScaleBytes = sizeof(scale);
 
-    __device__ __forceinline__ void store_cell(std::uint32_t chunk,
-                                               std::uint32_t row,
-                                               uint4 const& bytes) {
-        *reinterpret_cast<uint4*>(&data[chunk][row][0]) = bytes;
-    }
-
     __device__ __forceinline__ void clear_pad_row(std::uint32_t chunk) {
         *reinterpret_cast<uint4*>(&data[chunk][kNumRows][0]) =
             make_uint4(0u, 0u, 0u, 0u);

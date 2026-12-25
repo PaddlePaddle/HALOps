@@ -77,6 +77,11 @@ struct QuantSpec<QuantMethod::kNone, BlockSize> {
     static constexpr std::uint32_t kBlockSize = 0u;
     using ElementType = __nv_bfloat16;
     using ScaleType = void;
+
+    template <std::uint32_t M, std::uint32_t N>
+    __host__ __device__ static constexpr auto ScaleShape() {
+        return cute::make_shape(cute::_1{}, cute::_1{});
+    }
 };
 
 template <std::uint32_t BlockSize>
