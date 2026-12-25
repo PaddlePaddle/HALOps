@@ -166,8 +166,9 @@ struct PredqParams {
     int c128_total_rows;
     int c128_rows;  // rows per request when c128_cu_rows == nullptr
     __nv_bfloat16* c128_bf;
-    int* c128_base;  // [T]
-    int swa_rows;    // T * shift + R * (SWA width - shift), not T * SWA width
+    int* c128_base;     // [T]
+    int* c128_eff_len;  // [T] effective c128 key count (empty history -> 0)
+    int swa_rows;  // T * shift + R * (SWA width - shift), not T * SWA width
     __nv_bfloat16* swa_bf;
     int* swa_base;  // [T] oldest-first starts in the unified workspace
     int tokens;
