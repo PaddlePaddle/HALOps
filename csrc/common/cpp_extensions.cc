@@ -172,7 +172,7 @@ torch::Tensor PrefillPairMla(
     const std::optional<torch::Tensor>& q_positions,
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
-    const int64_t c128_total_rows);
+    const int64_t c128_total_rows, const bool fp8_mma);
 
 std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
     const torch::Tensor& q, const torch::Tensor& swa_k_cache,
@@ -187,7 +187,7 @@ std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
     const std::optional<torch::Tensor>& q_positions,
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
-    const int64_t c128_total_rows);
+    const int64_t c128_total_rows, const bool fp8_mma);
 
 torch::Tensor DecodeWideSparseMla(
     const torch::Tensor& q, const torch::Tensor& kv_cache,
@@ -419,7 +419,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("cu_seqlens"), py::arg("cu_pairs"), py::arg("use_pdl") = true,
         py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
         py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
-        py::arg("c128_cu_rows") = py::none(), py::arg("c128_total_rows") = -1);
+        py::arg("c128_cu_rows") = py::none(), py::arg("c128_total_rows") = -1,
+        py::arg("fp8_mma") = false);
     m.def("prefill_pair_mla_postmix_quant", &halops::PrefillPairMlaPostmixQuant,
           py::arg("q"), py::arg("swa_k_cache"), py::arg("swa_indices"),
           py::arg("swa_lengths"), py::arg("c128_k_cache"),
@@ -431,7 +432,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("swa_shift") = 1, py::arg("q_positions") = py::none(),
           py::arg("q_freqs") = py::none(), py::arg("q_norm_eps") = 1e-6,
           py::arg("c128_cu_rows") = py::none(),
-          py::arg("c128_total_rows") = -1);
+          py::arg("c128_total_rows") = -1, py::arg("fp8_mma") = false);
     m.def("decode_pair_mla", &halops::DecodePairMla, py::arg("q"),
           py::arg("k_cache"), py::arg("indices"), py::arg("lengths"),
           py::arg("attn_sink"), py::arg("softmax_scale"),

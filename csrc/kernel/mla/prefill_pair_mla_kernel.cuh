@@ -53,19 +53,35 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
         cutlass::arch::ClusterBarrier::init(&sm.s_full[b], 1);
         cutlass::arch::ClusterBarrier::init(&sm.s_empty[b], kPairWarps);
         cutlass::arch::ClusterBarrier::init(&sm.p_full[b], kPairWarps);
+    }
+    for (int b = 0; b < 4; ++b) {
         cutlass::arch::ClusterBarrier::init(&sm.pv_done[b], 1);
     }
     for (int s = 0; s < C::kIdxStages; ++s) {
         cutlass::arch::ClusterBarrier::init(&sm.idx_full[s], C::kIndexWarps);
         cutlass::arch::ClusterBarrier::init(
             &sm.idx_empty[s],
-            2 * C::kWarpsPerGroup);  // softmax + KV relay
+            C::kFp8Mma ? C::kWarpsPerGroup
+                       : 2 * C::kWarpsPerGroup);  // softmax (+ KV relay in bf16)
     }
     for (int s = 0; s < C::kKvStages; ++s) {
         // Each index warp arrives with the TMA expect-tx of its 32 rows.
         cutlass::arch::ClusterBarrier::init(&sm.raw_full[s], C::kIndexWarps);
-        cutlass::arch::ClusterBarrier::init(&sm.kv_full[s], kPairWarps);
+        cutlass::arch::ClusterBarrier::init(
+            &sm.kv_full[s], C::kFp8Mma ? C::kIndexWarps : kPairWarps);
         cutlass::arch::ClusterBarrier::init(&sm.kv_empty[s], 1);
+    }
+    if constexpr (C::kFp8Mma) {
+        for (int b = 0; b < 2; ++b) {
+            cutlass::arch::ClusterBarrier::init(&sm.pp.m_ready[b],
+                                                C::kWarpsPerGroup);
+            cutlass::arch::ClusterBarrier::init(&sm.pp.m_free[b],
+                                                C::kWarpsPerGroup);
+            cutlass::arch::ClusterBarrier::init(&sm.pp.l_ready[b],
+                                                C::kWarpsPerGroup);
+            cutlass::arch::ClusterBarrier::init(&sm.pp.l_free[b],
+                                                C::kWarpsPerGroup);
+        }
     }
     cutlass::arch::fence_barrier_init();
 }
@@ -104,14 +120,32 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
     find_range<C>(p, sm, cluster);
     const int n = sm.start[2];
     if (wg == 0) {
-        cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
-        softmax_wg<C>(p, sm, tmem, t);
+        if constexpr (C::kFp8Mma) {
+            if constexpr (C::kSoftmaxRegs < 128) {
+                cutlass::arch::warpgroup_reg_dealloc<C::kSoftmaxRegs>();
+            } else {
+                cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
+            }
+            softmax_wg_pp<C, 0>(p, sm, tmem, t);
+        } else {
+            cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
+            softmax_wg<C>(p, sm, tmem, t);
+        }
     } else if (wg == 1) {
         cutlass::arch::warpgroup_reg_alloc<C::kQoRegs>();
         qo_wg<C>(p, maps, sm, tmem, sink_log2, cta, t, cluster);
     } else if (wg == 2) {
-        cutlass::arch::warpgroup_reg_dealloc<C::kRelayRegs>();
-        relay_wg<C>(sm, n, t);
+        if constexpr (C::kFp8Mma) {
+            if constexpr (C::kSoftmaxRegs < 128) {
+                cutlass::arch::warpgroup_reg_dealloc<C::kSoftmaxRegs>();
+            } else {
+                cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
+            }
+            softmax_wg_pp<C, 1>(p, sm, tmem, t);
+        } else {
+            cutlass::arch::warpgroup_reg_dealloc<C::kRelayRegs>();
+            relay_wg<C>(sm, n, t);
+        }
     } else {
         cutlass::arch::warpgroup_reg_dealloc<C::kAuxRegs>();
         if (warp == C::kQkWarp) {
@@ -137,11 +171,13 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
 // CTA c holds token c's Q and dims [256c, +256) of every key. A pair's keys
 // stream as its c128 then SWA rows in 64-key tiles; a pair split over
 // clusters is merged in store_o or by pair_mla_combine_kernel.
-template <bool kQst, bool kQnr, bool kPostmix = false, class Dims = ModelDims>
-static __global__ void __launch_bounds__(PairMlaTraits<Dims>::kThreads, 1)
+template <bool kQst, bool kQnr, bool kPostmix = false, class Dims = ModelDims,
+          bool kFp8Mma = false>
+static __global__ void __launch_bounds__(
+    PairMlaTraits<Dims, KvFmtFp8, kFp8Mma>::kThreads, 1)
     pair_mla_kernel(const __grid_constant__ PairMlaParams p,
                     const __grid_constant__ PairMlaMaps maps) {
-    run_attention<Cfg<kQst, kQnr, kPostmix, Dims>>(p, maps);
+    run_attention<Cfg<kQst, kQnr, kPostmix, Dims, kFp8Mma>>(p, maps);
 }
 
 // Combine kernel: block (plane, cta, c) merges the parts of the pair split
@@ -328,7 +364,17 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
     const int64_t g =
         int64_t(blockIdx.x - check_blocks) * PredqTraits::kWarps + warp;
     const int64_t c_rows = p.c128_total_rows;
-    if (g >= c_rows + p.swa_rows) return;
+    if constexpr (C::kFp8Mma) {
+        if (g >= c_rows + p.swa_rows + C::kTile) return;
+        if (g >= c_rows + p.swa_rows) {
+            uint4* const pad = reinterpret_cast<uint4*>(
+                static_cast<uint8_t*>(p.c128_bf) + g * C::kDim * C::kElemBytes);
+            pad[lane] = uint4{0, 0, 0, 0};
+            return;
+        }
+    } else {
+        if (g >= c_rows + p.swa_rows) return;
+    }
     const int seg = g < c_rows ? 0 : 1;
     int key = -1;
     uint4* dst;
@@ -354,9 +400,13 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             j = int(g % p.c128_rows);
         }
         const int2 tok = request_tokens(p, r);
-        if (tok.y <= tok.x || j >= c128_len(p, tok.y - 1)) return;
+        dst = reinterpret_cast<uint4*>(static_cast<uint8_t*>(p.c128_bf) +
+                                       g * C::kDim * C::kElemBytes);
+        if (tok.y <= tok.x || j >= c128_len(p, tok.y - 1)) {
+            if constexpr (C::kFp8Mma) dst[lane] = uint4{0, 0, 0, 0};
+            return;
+        }
         key = __ldg(p.idx[0] + int64_t(tok.y - 1) * p.ld[0] + j);
-        dst = reinterpret_cast<uint4*>(p.c128_bf + g * C::kDim);
     } else {
         const int sw = int(g - c_rows);
         int lo = 0, hi = p.n_req;
@@ -390,11 +440,12 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
                 }
             }
         }
-        dst = reinterpret_cast<uint4*>(p.swa_bf + int64_t(sw) * C::kDim);
+        dst = reinterpret_cast<uint4*>(static_cast<uint8_t*>(p.swa_bf) +
+                                       int64_t(sw) * C::kDim * C::kElemBytes);
     }
     if (key < 0 || key >= p.pool_tokens[seg]) {
         dst[lane] = uint4{0, 0, 0, 0};
-        dst[lane + C::kWarp] = uint4{0, 0, 0, 0};
+        if constexpr (!C::kFp8Mma) dst[lane + C::kWarp] = uint4{0, 0, 0, 0};
         return;
     }
     const int64_t page = key >> p.page_shift[seg];
@@ -402,15 +453,22 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
     const uint8_t* const base = p.pool[seg] + page * p.pool_stride[seg];
     const uint8_t* const src = base + int64_t(row) * C::kRowBytes;
     if constexpr (C::kFp4) {
-        // 32 lanes x (8 B codes + 1 e4m3 scale): one lane is 16 dims, 2
-        // uint4 slots.  All 512 dims are quantized, rope included.
+        // 32 lanes x (8 B codes + 1 e4m3 scale): one lane is 16 dims.
+        // All 512 dims are quantized, rope included.
         static_assert(C::kDim / C::kQuantTile == C::kWarp);
         const uint2 raw = __ldg(reinterpret_cast<const uint2*>(src) + lane);
         const uint8_t sb =
             __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                   row * C::kSfBytes + lane);
-        dst[2 * lane] = dequant_fp4_8(raw.x, sb);
-        dst[2 * lane + 1] = dequant_fp4_8(raw.y, sb);
+        if constexpr (C::kFp8Mma) {
+            const nv_bfloat162 kvs2 = __float2bfloat162_rn(C::kKvScale);
+            dst[lane] = bf16_16_to_e4m3_16(
+                scale_bf16_u4(dequant_fp4_8(raw.x, sb), kvs2),
+                scale_bf16_u4(dequant_fp4_8(raw.y, sb), kvs2));
+        } else {
+            dst[2 * lane] = dequant_fp4_8(raw.x, sb);
+            dst[2 * lane + 1] = dequant_fp4_8(raw.y, sb);
+        }
     } else {
         constexpr int kFp8Lanes = C::kNope / C::kChunk;
         if (lane < kFp8Lanes) {
@@ -418,14 +476,27 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             const uint8_t e8 =
                 __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                       row * C::kSfBytes + lane * C::kChunk / C::kQuantTile);
-            dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
-            dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);
+            if constexpr (C::kFp8Mma) {
+                const uint8_t e8_s =
+                    e8 == 0 ? 0 : uint8_t(min(int(e8) + C::kKvScaleShift, 254));
+                dst[lane] = dequant16_fp8<C>(raw, e8_s);
+            } else {
+                dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
+                dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);
+            }
         } else {
             const uint4* const rope =
                 reinterpret_cast<const uint4*>(src + C::kNope);
             const int c = 2 * (lane - kFp8Lanes);
-            dst[2 * kFp8Lanes + c] = __ldg(rope + c);
-            dst[2 * kFp8Lanes + c + 1] = __ldg(rope + c + 1);
+            if constexpr (C::kFp8Mma) {
+                const nv_bfloat162 kvs2 = __float2bfloat162_rn(C::kKvScale);
+                dst[lane] = bf16_16_to_e4m3_16(
+                    scale_bf16_u4(__ldg(rope + c), kvs2),
+                    scale_bf16_u4(__ldg(rope + c + 1), kvs2));
+            } else {
+                dst[2 * kFp8Lanes + c] = __ldg(rope + c);
+                dst[2 * kFp8Lanes + c + 1] = __ldg(rope + c + 1);
+            }
         }
     }
 }

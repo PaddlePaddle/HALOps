@@ -45,10 +45,14 @@ template <class KvFmt>
 inline constexpr int kPoolRowBytes = KvFmt::kRowBytes + KvFmt::kSfBytes;
 
 // Kernel constants for model dims Dims (only 64 heads x 512 dims).
-template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8>
+template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8,
+          bool kFp8Mma_ = false>
 struct PairMlaTraits {
     using Dims = Dims_;
     using KvFmt = KvFmt_;
+    static constexpr bool kFp8Mma = kFp8Mma_;
+    static constexpr int kElemBytes =
+        kFp8Mma ? 1 : int(sizeof(__nv_bfloat16));
 
     static constexpr int kHeads = Dims::Heads;
     static constexpr int kDim = Dims::DimQ;
@@ -57,8 +61,8 @@ struct PairMlaTraits {
     static constexpr int kSfBytes = KvFmt::kSfBytes;
     static constexpr int kQuantTile = KvFmt::kQuantTile;
     static constexpr bool kFp4 = KvFmt::kFp4;
-    // bf16 workspace TMA box width: one SW128 row, not the cache quant tile.
-    static constexpr int kBlockDims = Sm100::Sw128Bytes / sizeof(__nv_bfloat16);
+    // Workspace TMA box width: one SW128 row, not the cache quant tile.
+    static constexpr int kBlockDims = Sm100::Sw128Bytes / kElemBytes;
     static constexpr int kBf16Mant = 7;
     static constexpr int kQRopeDims = kDim - kNope;
     // CTA c holds dims [kHalfDims * c, +kHalfDims) of every key.
@@ -68,15 +72,18 @@ struct PairMlaTraits {
     static constexpr int kHalf = kTile / 2;
     static constexpr int kLocalBlocks = kHalfDims / kBlockDims;
     static constexpr int kRowPitch = Sm100::Sw128Bytes;
+    static constexpr int kPRowPitch = kFp8Mma ? 64 : Sm100::Sw128Bytes;
     static constexpr int kAtomBytes = Sm100::Sw128AtomBytes;
     static constexpr int kAtomRows = kAtomBytes / kRowPitch;
     static constexpr int kChunk = 16;
-    static constexpr int kElemsPerChunk = kChunk / sizeof(__nv_bfloat16);
+    static constexpr int kQElemsPerChunk = kChunk / int(sizeof(__nv_bfloat16));
+    static constexpr int kElemsPerChunk = kChunk / kElemBytes;
     static constexpr int kBlockBytes = kTile * kRowPitch;
     static constexpr int kStageBytes = kLocalBlocks * kBlockBytes;
 
-    static constexpr int kUmmaK = 16;
-    static constexpr int kKStepBytes = kUmmaK * sizeof(__nv_bfloat16);
+    static constexpr int kUmmaK = kFp8Mma ? 32 : 16;
+    static constexpr int kKStepBytes = kUmmaK * kElemBytes;
+    static constexpr int kTmemQStep = kUmmaK * kElemBytes / 4;
     static constexpr int kKStepsPerBlock = kBlockDims / kUmmaK;
     static constexpr int kQkSteps = kHalfDims / kUmmaK;
     static constexpr int kPvSteps = kTile / kUmmaK;
@@ -84,11 +91,11 @@ struct PairMlaTraits {
     static constexpr int kPvMmas = kDim / kPvN;
     static constexpr int kPvBlocksPerMma = kLocalBlocks / kPvMmas;
 
-    static constexpr int kKvStages = 4;
+    static constexpr int kKvStages = kFp8Mma ? 8 : 4;
     // Merge ring: KV-stage boxes a split pair's parts stream through.
     static constexpr int kMergeBuf = 4;
     static constexpr int kIdxStages = 8;
-    static constexpr int kIndexDepth = 4;
+    static constexpr int kIndexDepth = kFp8Mma ? 2 : 4;
 
     static constexpr int kWarp = KernelBase::WarpSize;
     static constexpr int kWarpGroup = KernelBase::ThreadsPerWarpGroup;
@@ -97,23 +104,31 @@ struct PairMlaTraits {
     static constexpr int kThreads = 4 * kWarpGroup;
     static constexpr int kQkWarp = 12, kPvWarp = 13, kIndexWarp = 14,
                          kAllocWarp = 15;
-    static constexpr int kSoftmaxRegs = 152, kQoRegs = 200, kRelayRegs = 104,
-                         kAuxRegs = 56;
+    static constexpr int kSoftmaxRegs = kFp8Mma ? 120 : 152,
+                         kQoRegs = kFp8Mma ? 232 : 200,
+                         kRelayRegs = kFp8Mma ? 120 : 104,
+                         kAuxRegs = kFp8Mma ? 40 : 56;
 
     static constexpr int kTmemCols = Sm100::TmemColumns;
     static constexpr int kTmemO = 0;
     static constexpr int kTmemQ = kHalfDims;
-    static constexpr int kTmemS = kTmemQ + kHalfDims / 2;
+    static constexpr int kTmemQCols = kHalfDims * kElemBytes / 4;
+    static constexpr int kTmemS = kTmemQ + kTmemQCols;
     static constexpr int kTmemSCols = kTile;
     static constexpr int kTmemLd = 32;
 
     static constexpr uint16_t kBothCtas = 0b11;
-    // Named barriers: softmax partner warps and the Q/O warp group.
-    static constexpr uint32_t kPairBar = 1, kQoBar = 4;
+    // Named barriers: softmax partner warps (WG0: 1..2, WG2: 5..6) and Q/O (4).
+    static constexpr uint32_t kPairBar = 1, kQoBar = 4, kPairBar2 = 5;
 
     static constexpr float kMaxInit = -1e30f;
     // Lazy rescale: O is rescaled when a row max grows by more than 2^6.
     static constexpr float kRescaleLog2 = 6.0f;
+    // FP8 P exponent offset: kRescaleLog2 + kPExpOffset = 8 <= log2(448).
+    static constexpr float kPExpOffset = kFp8Mma ? 2.0f : 0.0f;
+    // Power-of-2 KV prescale in predq (pulls RoPE subnormals into normal e4m3).
+    static constexpr float kKvScale = kFp8Mma ? 4.0f : 1.0f;
+    static constexpr int kKvScaleShift = kFp8Mma ? 2 : 0;
 
     // Q and O boxes: 64 dims x the 64 heads of a token, 128-byte swizzled.
     static constexpr int kQBoxDims = 64;
@@ -155,9 +170,9 @@ struct PairMlaTraits {
     static_assert(kHeads == 64 && 2 * kHeads == kWarpGroup,
                   "a warp group's TMEM lanes hold 64 heads x 2 dims halves");
     static_assert(Dims::DimV == kDim && kDim == 512,
-                  "TMEM holds O (256 columns), Q (128) and S (2 x 64)");
-    static_assert(kTmemS + 2 * kTmemSCols == kTmemCols);
-    static_assert(kQRopeDims == kBlockDims && kNope > kHalfDims,
+                  "TMEM holds O (256 columns), Q (128 or 64) and S (2 x 64)");
+    static_assert(kTmemS + 2 * kTmemSCols <= kTmemCols);
+    static_assert(kQRopeDims == 64 && kNope > kHalfDims,
                   "CTA 1 holds the rope dims in its last block");
     static_assert(kFp4
                       ? kRowBytes * 2 == kDim && kDim / kQuantTile == kSfBytes
