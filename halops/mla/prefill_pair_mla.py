@@ -23,6 +23,17 @@ import halops.halops_kernel as halops_kernel
 __all__ = ["prefill_pair_mla", "prefill_pair_mla_postmix_quant"]
 
 
+def _resolve_mma_dtype(mma_dtype: Optional[torch.dtype]) -> str:
+    if mma_dtype is None or mma_dtype == torch.bfloat16:
+        return "bf16"
+    if mma_dtype == torch.float8_e4m3fn:
+        return "fp8_e4m3"
+    raise ValueError(
+        f"prefill_pair_mla: unsupported mma_dtype={mma_dtype!r}; "
+        "expected torch.bfloat16 or torch.float8_e4m3fn"
+    )
+
+
 def prefill_pair_mla(
     q: torch.Tensor,
     swa_k_cache: torch.Tensor,
@@ -42,6 +53,7 @@ def prefill_pair_mla(
     q_norm_eps: float = 1e-6,
     c128_cu_rows: Optional[torch.Tensor] = None,
     c128_total_rows: int = -1,
+    mma_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.
 
@@ -112,6 +124,11 @@ def prefill_pair_mla(
             ``c128_total_rows``; omit both for uniform per-request allocation.
         c128_total_rows: Total c128 workspace rows (equal to ``c128_cu_rows[-1]``,
             a multiple of 64) passed on host to avoid a D2H sync.
+        mma_dtype: Tensor Core MMA precision for both ``Q K^T`` and ``P V``.
+            Defaults to ``None`` (equivalent to ``torch.bfloat16``).  Pass
+            ``torch.float8_e4m3fn`` to run 2-CTA SM100 FP8 Tensor Core MMA with
+            dual-warpgroup ping-pong softmax, staging both FP8 (584 B) and FP4
+            (288 B) KV caches directly into an FP8 workspace.
 
     Returns:
         A new contiguous bfloat16 tensor shaped like ``q``.
@@ -127,6 +144,7 @@ def prefill_pair_mla(
         ...     q, swa_cache, swa_idx, swa_len, c128_cache, c_idx, c_len,
         ...     sink, 512 ** -0.5, cu_seqlens=cu_seqlens, cu_pairs=cu_pairs)
     """
+    mma_dtype_str = _resolve_mma_dtype(mma_dtype)
     return halops_kernel.prefill_pair_mla(
         q,
         swa_k_cache,
@@ -146,6 +164,7 @@ def prefill_pair_mla(
         q_norm_eps,
         c128_cu_rows,
         c128_total_rows,
+        mma_dtype_str,
     )
 
 
@@ -173,12 +192,14 @@ def prefill_pair_mla_postmix_quant(
     q_norm_eps: float = 1e-6,
     c128_cu_rows: Optional[torch.Tensor] = None,
     c128_total_rows: int = -1,
+    mma_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused ``prefill_pair_mla`` + inverse RoPE + VHA postmix + MXFP8 quant.
 
-    Returns ``(xq, xsf)`` identical to running ``prefill_pair_mla`` followed by
-    ``vha_postmix_quant(..., groups=groups, group_major=group_major)``.
+    Returns ``(xq, xsf)`` identical to running ``prefill_pair_mla(..., mma_dtype=mma_dtype)``
+    followed by ``vha_postmix_quant(..., groups=groups, group_major=group_major)``.
     """
+    mma_dtype_str = _resolve_mma_dtype(mma_dtype)
     xq, xsf = halops_kernel.prefill_pair_mla_postmix_quant(
         q,
         swa_k_cache,
@@ -203,5 +224,6 @@ def prefill_pair_mla_postmix_quant(
         q_norm_eps,
         c128_cu_rows,
         c128_total_rows,
+        mma_dtype_str,
     )
     return xq, xsf

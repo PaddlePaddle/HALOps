@@ -963,3 +963,518 @@ def test_ragged_c128_bitexact():
     assert torch.equal(
         o_g, run(batch, **kw, c128_cu_rows=cu_rows, c128_total_rows=total_rows)
     )
+
+
+# ==============================================================================
+# FP8 MMA (mma_dtype=torch.float8_e4m3fn) tests: C8A8 (584 B FP8 KV) and C4A8 (288 B FP4 KV)
+# ==============================================================================
+
+# FP8 MMA quantizes Q, K/V (*4 prescale), and softmax P (*4 prescale) to
+# float8_e4m3fn (3-bit mantissa).  Verify both:
+# 1) tight agreement with the quantized FP8-MMA reference (catches any kernel,
+#    lazy-rescale, or barrier/tiling bug), and
+# 2) end-to-end error against the unquantized FP32 reference (calibrated to the
+#    true 3-bit E4M3 quantization floor of make_cache / make_fp4_cache, matching
+#    official eb5_c4a8_hca_decode's ~7.8e-2 RMS on make_fp4_cache).
+FP8_SIM_RMS_TOL = 2.0e-2
+FP8_SIM_MAX_TOL = 1.6e-1
+FP8_FP32_RMS_TOL = 6.0e-2
+FP8_FP32_MAX_TOL = 4.5e-1
+FP4_FP32_RMS_TOL = 9.0e-2
+FP4_FP32_MAX_TOL = 5.5e-1
+
+
+def fp8_references(batch: Batch, rows, sink: bool = True, q=None) -> torch.Tensor:
+    """Quantized FP8-MMA reference [len(rows), 64, 512] for tokens ``rows``."""
+    width = batch.swa_idx.shape[-1] + batch.c_idx.shape[-1]
+    chunk = max(1, (1 << 26) // (width * DIM))
+    out = []
+    for i in range(0, len(rows), chunk):
+        t = torch.tensor(rows[i : i + chunk], device=batch.q.device)
+        keys, ok = [], []
+        for cache, idx, n in (
+            (batch.swa, batch.swa_idx, batch.swa_len),
+            (batch.c128, batch.c_idx, batch.c_len),
+        ):
+            ix = idx[t, 0].long()
+            m = torch.arange(ix.shape[1], device=ix.device) < n[t, None]
+            m &= (ix >= 0) & (ix < cache.shape[0] * cache.shape[1])
+            k = dequant(cache, torch.where(m, ix, 0).flatten()).view(*ix.shape, DIM)
+            k_e4m3 = (k.float() * 4.0).to(torch.float8_e4m3fn).float()
+            keys.append(torch.where(m[..., None], k_e4m3, torch.zeros_like(k_e4m3)))
+            ok.append(m)
+        kv, ok = torch.cat(keys, 1), torch.cat(ok, 1)
+        if q is None:
+            qt_bf16 = batch.q[t, 0].bfloat16()
+            amax = qt_bf16.float().abs().amax(-1, keepdim=True)
+            qs = torch.where(amax > 1e-6, 448.0 / amax, torch.ones_like(amax))
+            q_e4m3 = (qt_bf16 * qs.bfloat16()).to(torch.float8_e4m3fn).float()
+            eff_sc = SCALE * torch.where(
+                amax.squeeze(-1) > 1e-6,
+                amax.squeeze(-1) / (448.0 * 4.0),
+                torch.full_like(amax.squeeze(-1), 0.25),
+            )
+        else:
+            # Fused q_norm_rope scales pre-norm RoPE'd bf16 Q to [-448, 448] and
+            # folds 1 / rms into the score scale; approximate with normalized q.
+            qt = q[t].float()
+            amax = qt.abs().amax(-1, keepdim=True)
+            qs = torch.where(amax > 1e-6, 448.0 / amax, torch.ones_like(amax))
+            q_e4m3 = (qt.bfloat16() * qs.bfloat16()).to(torch.float8_e4m3fn).float()
+            eff_sc = SCALE * torch.where(
+                amax.squeeze(-1) > 1e-6,
+                amax.squeeze(-1) / (448.0 * 4.0),
+                torch.full_like(amax.squeeze(-1), 0.25),
+            )
+        s = torch.einsum("nhd,nkd->nhk", q_e4m3, kv) * eff_sc[..., None]
+        s = s.masked_fill(~ok[:, None], float("-inf"))
+        m = s.amax(-1)
+        p_e4m3 = (
+            (torch.exp(s - m[..., None]) * 4.0)
+            .masked_fill(~ok[:, None], 0.0)
+            .to(torch.float8_e4m3fn)
+            .float()
+        )
+        den = p_e4m3.sum(-1)
+        if sink:
+            den = den + torch.exp(batch.sink - m) * 4.0
+        has_any = ok.any(-1)[:, None]
+        o_chunk = torch.where(
+            has_any[..., None] & (den[..., None] > 0),
+            torch.einsum("nhk,nkd->nhd", p_e4m3, kv)
+            / (4.0 * den[..., None].clamp_min(1e-30)),
+            torch.zeros(
+                (t.numel(), HEADS, DIM), dtype=torch.float32, device=kv.device
+            ),
+        )
+        out.append(o_chunk)
+    return torch.cat(out)
+
+
+def check_fp8(o: torch.Tensor, batch: Batch, sink: bool = True, rows=None, q=None):
+    """Verify against both exact FP8-MMA simulation and FP32 reference."""
+    assert torch.isfinite(o).all(), "non-finite output in fp8_mma"
+    if rows is None:
+        rows = list(range(batch.q.shape[0]))
+    is_fp4 = batch.swa.shape[-1] == FP4_ROW_BYTES
+    rms_tol = FP4_FP32_RMS_TOL if is_fp4 else FP8_FP32_RMS_TOL
+    max_tol = FP4_FP32_MAX_TOL if is_fp4 else FP8_FP32_MAX_TOL
+    refs = references(batch, rows, sink, q=q)
+    worst, rms = score(o, rows, refs)
+    assert rms <= rms_tol and worst <= max_tol, (
+        f"fp8_mma vs fp32 rms {rms:.3e} (tol {rms_tol:.3e}) "
+        f"max {worst:.3e} (tol {max_tol:.3e})"
+    )
+    width = batch.swa_idx.shape[-1] + batch.c_idx.shape[-1]
+    if width <= 1024:
+        sim_rows = rows[:: max(1, len(rows) // 16)]
+        sim_refs = fp8_references(batch, sim_rows, sink, q=q)
+        sim_worst, sim_rms = score(o, sim_rows, sim_refs)
+        sim_rms_tol = 2.8e-2 if q is not None else FP8_SIM_RMS_TOL
+        sim_max_tol = 3.2e-1 if q is not None else FP8_SIM_MAX_TOL
+        assert (
+            sim_rms <= sim_rms_tol and sim_worst <= sim_max_tol
+        ), f"fp8_mma vs fp8_sim rms {sim_rms:.3e} max {sim_worst:.3e}"
+    return rows, refs, worst, rms
+
+
+FP8_UNIFORM_CASES = [
+    Case("T2-ctx256", [Req(2, 256)], "kQst, one pair, combine", quick=True),
+    Case("T64-ctx4K", [Req(64, 4096)], "kQst, 32 pairs, combine", quick=True),
+    Case("T2048-ctx2K", [Req(2048, 2048)], "kQst, no combine"),
+    Case("T1024-ctx64K", [Req(1024, 65536)], "streaming, predq"),
+    Case("T64-ctx1M", [Req(64, 1048576)], "combine, long key streams"),
+]
+
+
+@pytest.mark.parametrize("case", params(FP8_UNIFORM_CASES))
+def test_fp8_mma_uniform(case: Case):
+    """FP8 MMA (C8A8) across kQst, combine, and streaming prefill shapes."""
+    batch = make_batch(case.reqs)
+    check_fp8(run(batch, mma_dtype=torch.float8_e4m3fn, **case_kwargs(case)), batch)
+
+
+@pytest.mark.parametrize(
+    "tokens,ctx",
+    [
+        pytest.param(64, 4096, marks=pytest.mark.quick),
+        pytest.param(256, 1024),
+        pytest.param(17, 700, marks=pytest.mark.quick),
+    ],
+)
+def test_fp8_mma_fp4_cache(tokens: int, ctx: int):
+    """FP8 MMA over 288 B FP4 KV pools (C4A8)."""
+    batch = make_batch(
+        [Req(tokens, ctx)], swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache
+    )
+    check_fp8(
+        run(batch, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs([tokens])), batch
+    )
+
+
+@pytest.mark.quick
+def test_fp8_mma_varlen_and_replay():
+    """Varlen requests and SWA replay arena under mma_dtype=torch.float8_e4m3fn."""
+    for reqs in (VARLEN_REQS, REPLAY_REQS):
+        batch = make_batch(reqs)
+        check_fp8(
+            run(
+                batch,
+                mma_dtype=torch.float8_e4m3fn,
+                **varlen_kwargs([r.tokens for r in reqs]),
+            ),
+            batch,
+        )
+
+
+@pytest.mark.parametrize("cp,rank", CP_RANKS)
+def test_fp8_mma_cp(cp: int, rank: int):
+    """CP round-robin with swa_shift=cp under mma_dtype=torch.float8_e4m3fn."""
+    local, lens = cp_local(make_batch(cp_reqs(cp)), cp, rank)
+    check_fp8(
+        run(local, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs(lens, swa_shift=cp)),
+        local,
+    )
+
+
+@pytest.mark.parametrize("case", params(QNR_CASES))
+def test_fp8_mma_qnr(case: Case):
+    """Fused q_norm_rope + per-head dynamic FP8 Q quantization."""
+    batch, pos, freqs = qnr_inputs(case.reqs)
+    kwargs = case_kwargs(case)
+    q_ref = q_norm_rope(batch.q, pos, freqs, QNR_EPS)
+    o = run_qnr(batch, pos, freqs, mma_dtype=torch.float8_e4m3fn, **kwargs)
+    _, _, _, rms = check_fp8(o, batch, q=q_ref)
+    unfused = run(
+        batch._replace(q=q_ref.bfloat16()), mma_dtype=torch.float8_e4m3fn, **kwargs
+    )
+    _, sep_rms = score_qnr(unfused, batch, q_ref)
+    assert rms <= sep_rms * 1.05, f"fused qnr rms {rms:.3e} vs unfused {sep_rms:.3e}"
+
+
+@pytest.mark.parametrize("sink", [True, False], ids=["sink", "no-sink"])
+@pytest.mark.parametrize(
+    "req", [Req(2, 65536), Req(512, 262144)], ids=["combine", "in-kernel-merge"]
+)
+def test_fp8_mma_no_keys(req: Req, sink: bool):
+    """Zero-key tokens output exact zeros under mma_dtype=torch.float8_e4m3fn."""
+    batch = make_batch([req])
+    swa_len, c_len = batch.swa_len.clone(), batch.c_len.clone()
+    swa_len[0::2] = 0
+    c_len[0::2] = 0
+    batch = batch._replace(swa_len=swa_len, c_len=c_len)
+    o = run(
+        batch, sink, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs([req.tokens])
+    ).view(-1, HEADS, DIM)
+    assert torch.isfinite(o).all(), "non-finite output"
+    assert not o[0::2].any(), "a token with no keys has non-zero output"
+    check_fp8(o, batch, sink, rows=list(range(1, req.tokens, 2)))
+
+
+@pytest.mark.quick
+def test_fp8_mma_pdl_empty_and_coexistence():
+    """Verify use_pdl=False agreement, T=0 empty input, invalid mma_dtype, and workspace isolation."""
+    batch = make_batch(VARLEN_REQS)
+    kwargs = case_kwargs(STREAMING)
+    o_bf16 = run(batch, mma_dtype=torch.bfloat16, **kwargs)
+    o_fp8 = run(batch, mma_dtype=torch.float8_e4m3fn, **kwargs)
+    o_fp8_nopdl = run(batch, use_pdl=False, mma_dtype=torch.float8_e4m3fn, **kwargs)
+    assert torch.equal(o_fp8, o_fp8_nopdl)
+    # Interleaved BF16 call must remain bit-exact after FP8 call.
+    assert torch.equal(o_bf16, run(batch, mma_dtype=torch.bfloat16, **kwargs))
+    assert torch.equal(o_bf16, run(batch, **kwargs))
+
+    with pytest.raises(ValueError, match="unsupported mma_dtype"):
+        run(batch, mma_dtype=torch.float16, **kwargs)
+
+    empty = batch._replace(
+        q=batch.q[:0],
+        swa_idx=batch.swa_idx[:0],
+        swa_len=batch.swa_len[:0],
+        c_idx=batch.c_idx[:0],
+        c_len=batch.c_len[:0],
+    )
+    assert (
+        run(empty, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs([0])).numel() == 0
+    )
+
+
+@pytest.mark.parametrize("case", params([COMBINE, STREAMING]))
+def test_fp8_mma_cuda_graph(case: Case):
+    """CUDA Graph capture and replay under mma_dtype=torch.float8_e4m3fn."""
+    batch = make_batch(case.reqs)
+    kwargs = case_kwargs(case)
+    run(batch, mma_dtype=torch.float8_e4m3fn, **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o = run(batch, mma_dtype=torch.float8_e4m3fn, **kwargs)
+    for _ in range(2):
+        batch.q.copy_(torch.randn_like(batch.q))
+        graph.replay()
+        assert torch.equal(o, run(batch, mma_dtype=torch.float8_e4m3fn, **kwargs))
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("use_fp4", [False, True], ids=["fp8_584b", "fp4_288b"])
+def test_fp8_mma_ragged_c128_bitexact(use_fp4: bool):
+    """Ragged c128_cu_rows under mma_dtype=torch.float8_e4m3fn is bit-exact against uniform predq
+    packing for both 584 B FP8 and 288 B FP4 (including 768-stride c128 pages),
+    CP4 0-token segments, all-zero c128_total_rows==0, and CUDA Graph replay."""
+    from halops import prefill_pair_mla_postmix_quant
+
+    mk = (
+        (
+            lambda reqs: make_batch(
+                reqs, swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache
+            )
+        )
+        if use_fp4
+        else make_batch
+    )
+
+    # 1. Varlen mixed lengths (bit-exact vs uniform).
+    batch = mk(VARLEN_REQS)
+    if use_fp4:
+        assert batch.c128.stride(0) == 768 and batch.swa.stride(0) == 73728
+    lens = [r.tokens for r in VARLEN_REQS]
+    kw = varlen_kwargs(lens)
+    cu_rows, total_rows = _ragged_c128_kwargs(lens, batch.c_len)
+    ref_o = run(batch, mma_dtype=torch.float8_e4m3fn, **kw)
+    rag_o = run(
+        batch,
+        mma_dtype=torch.float8_e4m3fn,
+        c128_cu_rows=cu_rows,
+        c128_total_rows=total_rows,
+        **kw,
+    )
+    assert torch.equal(rag_o, ref_o)
+    check_fp8(rag_o, batch)
+
+    # 2. CP4 with 0-token local segments and >512K uniform rows (bit-exact).
+    reqs = [Req(1, 691357), Req(1, 691357)] + [Req(1, 512) for _ in range(105)]
+    cp = 4
+    pad = -sum(r.tokens for r in reqs) % cp
+    reqs_padded = reqs + ([Req(pad, pad)] if pad else [])
+    local, cp_lens = cp_local(mk(reqs_padded), cp, 0)
+    local = local._replace(c_idx=local.c_idx[..., :5401].contiguous())
+    kw_cp = varlen_kwargs(cp_lens, swa_shift=cp)
+    cu_cp, tot_cp = _ragged_c128_kwargs(cp_lens, local.c_len)
+    assert tot_cp < 64 * 1024
+    o_cp_rag = run(
+        local,
+        mma_dtype=torch.float8_e4m3fn,
+        c128_cu_rows=cu_cp,
+        c128_total_rows=tot_cp,
+        **kw_cp,
+    )
+    assert torch.equal(
+        o_cp_rag, run(local, mma_dtype=torch.float8_e4m3fn, **kw_cp)
+    )
+
+    # 3. Fused postmix_quant with mma_dtype=torch.float8_e4m3fn: ragged bit-exact vs uniform.
+    t = local.q.shape[0]
+    mix = torch.eye(HEADS, dtype=torch.bfloat16, device="cuda")
+    pos = torch.arange(t, dtype=torch.int64, device="cuda")
+    freqs = rope_freqs(max(t, 16))
+    xq_u, xsf_u = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        mma_dtype=torch.float8_e4m3fn,
+        **kw_cp,
+    )
+    xq_r, xsf_r = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        c128_cu_rows=cu_cp,
+        c128_total_rows=tot_cp,
+        mma_dtype=torch.float8_e4m3fn,
+        **kw_cp,
+    )
+    assert torch.equal(xq_r, xq_u) and torch.equal(xsf_r, xsf_u)
+
+    # 4. All-zero c128_total_rows == 0 (SWA-only tokens).
+    b0 = mk([Req(16, 256), Req(8, 256)])
+    b0 = b0._replace(c_len=torch.zeros_like(b0.c_len))
+    kw0 = varlen_kwargs([16, 8])
+    cu0 = torch.tensor([0, 0, 0], dtype=torch.int32, device="cuda")
+    assert torch.equal(
+        run(
+            b0,
+            mma_dtype=torch.float8_e4m3fn,
+            c128_cu_rows=cu0,
+            c128_total_rows=0,
+            **kw0,
+        ),
+        run(b0, mma_dtype=torch.float8_e4m3fn, **kw0),
+    )
+
+    # 5. CUDA Graph capture with ragged c128_cu_rows + mma_dtype=torch.float8_e4m3fn.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        o_g = run(
+            batch,
+            mma_dtype=torch.float8_e4m3fn,
+            c128_cu_rows=cu_rows,
+            c128_total_rows=total_rows,
+            **kw,
+        )
+    batch.q.copy_(torch.randn_like(batch.q))
+    graph.replay()
+    assert torch.equal(
+        o_g,
+        run(
+            batch,
+            mma_dtype=torch.float8_e4m3fn,
+            c128_cu_rows=cu_rows,
+            c128_total_rows=total_rows,
+            **kw,
+        ),
+    )
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("use_fp4", [False, True], ids=["fp8_584b", "fp4_288b"])
+def test_fp8_mma_nan_poisoned_allocator(use_fp4: bool):
+    """Uninitialized uint8 kv_rows poisoned with 0x7F (float8_e4m3fn NaN) must
+    never leak into mma_dtype=torch.float8_e4m3fn outputs across partial tiles or 0-key rows."""
+    mk = (
+        (
+            lambda reqs: make_batch(
+                reqs, swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache
+            )
+        )
+        if use_fp4
+        else make_batch
+    )
+    poison = torch.full((256 * 1024, DIM), 0x7F, dtype=torch.uint8, device="cuda")
+    del poison
+    batch = mk(VARLEN_REQS)
+    check_fp8(
+        run(batch, mma_dtype=torch.float8_e4m3fn, **case_kwargs(STREAMING)), batch
+    )
+
+    poison = torch.full((256 * 1024, DIM), 0x7F, dtype=torch.uint8, device="cuda")
+    del poison
+    req = Req(64, 5000)
+    b2 = mk([req])
+    swa_len, c_len = b2.swa_len.clone(), b2.c_len.clone()
+    swa_len[0::2] = 0
+    c_len[0::2] = 0
+    b2 = b2._replace(swa_len=swa_len, c_len=c_len)
+    o2 = run(
+        b2, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs([req.tokens])
+    ).view(-1, HEADS, DIM)
+    assert torch.isfinite(o2).all()
+    assert not o2[0::2].any()
+    check_fp8(o2, b2, rows=list(range(1, req.tokens, 2)))
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("use_fp4", [False, True], ids=["fp8_584b", "fp4_288b"])
+@pytest.mark.parametrize(
+    "reqs,use_qnr",
+    [
+        pytest.param([Req(2, 65536)], False, id="combine"),
+        pytest.param(VARLEN_REQS, False, id="varlen"),
+        pytest.param(VARLEN_REQS, True, id="varlen-qnr"),
+    ],
+)
+def test_fp8_mma_postmix_quant_matches_unfused(
+    use_fp4: bool, reqs: list[Req], use_qnr: bool
+):
+    """Fused prefill_pair_mla_postmix_quant(..., mma_dtype=torch.float8_e4m3fn) matches
+    prefill_pair_mla(..., mma_dtype=torch.float8_e4m3fn) followed by vha_postmix_quant."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+    from tests.utils.gemm_utils import MXFP8_BLOCK_SIZE, ulp_diff
+
+    mk = (
+        (lambda r: make_batch(r, swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache))
+        if use_fp4
+        else make_batch
+    )
+    batch = mk(reqs)
+    t = batch.q.shape[0]
+    pos = positions(reqs)
+    freqs = rope_freqs(max(r.ctx for r in reqs))
+    freqs_f32 = torch.view_as_real(freqs).reshape(freqs.size(0), 64).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda")
+        + torch.randn(HEADS, HEADS, device="cuda") * 0.05
+    ).bfloat16()
+    kw = varlen_kwargs([r.tokens for r in reqs])
+    qnr_kw = (
+        dict(q_positions=pos, q_freqs=freqs, q_norm_eps=QNR_EPS) if use_qnr else {}
+    )
+    o = run(batch, mma_dtype=torch.float8_e4m3fn, **qnr_kw, **kw).view(t, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(
+        o, mix, freqs_f32, pos, groups=8, group_major=True
+    )
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        batch.q,
+        batch.swa,
+        batch.swa_idx,
+        batch.swa_len,
+        batch.c128,
+        batch.c_idx,
+        batch.c_len,
+        batch.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        groups=8,
+        group_major=True,
+        mma_dtype=torch.float8_e4m3fn,
+        **qnr_kw,
+        **kw,
+    )
+    sf_diff = (xsf.int() - ref_sf.int()).abs()
+    assert sf_diff.max() <= 1 and (sf_diff > 0).float().mean() <= 1e-3
+    rows = 8 * t
+    same_scale = (sf_diff == 0)[:rows].repeat_interleave(MXFP8_BLOCK_SIZE, -1)
+    code_diff = ulp_diff(xq.view(rows, -1), ref_q.view(rows, -1))
+    assert code_diff[same_scale].max() <= 1
+
+
+@pytest.mark.quick
+def test_fp8_mma_fp4_qnr_and_cp():
+    """C4A8 full path: 288 B FP4 KV (768-stride c128, 73728-stride swa) + QNR + CP=4."""
+    cp, rank = 4, 2
+    reqs = cp_reqs(cp)
+    batch = make_batch(reqs, swa_page=FP4_SWA_PAGE, cache_factory=make_fp4_cache)
+    t = batch.q.shape[0]
+    q = (
+        torch.randn(t, HEADS, DIM, device="cuda")
+        * (torch.rand(1, HEADS, 1, device="cuda") * 4 + 0.5)
+    ).bfloat16()
+    batch = batch._replace(q=q)
+    pos = positions(reqs)
+    freqs = rope_freqs(max(r.ctx for r in reqs))
+    local, lens = cp_local(batch, cp, rank)
+    lpos = pos[rank::cp].contiguous()
+    o = run_qnr(
+        local, lpos, freqs, mma_dtype=torch.float8_e4m3fn, **varlen_kwargs(lens, swa_shift=cp)
+    )
+    q_ref = q_norm_rope(local.q, lpos, freqs, QNR_EPS)
+    check_fp8(o, local, q=q_ref)
