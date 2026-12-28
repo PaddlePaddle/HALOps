@@ -81,8 +81,8 @@ def nf12_gemm(
 
     Pass a packed weight alone to use NF12 for any M. Exceptional groups
     are restored from the packed buffers. Passing the original BF16 weight
-    with its matching nf12_weight enables torch.matmul for M >= 256 when
-    block_m=0. This fallback ignores sm_count and use_pdl.
+    with its matching nf12_weight uses native HALOps BF16 for M >= 256
+    when block_m=0. Native BF16 shape and alignment requirements apply.
     Set block_m to 16, 32, 64, 128 or 256 to force the corresponding kernel.
     The kernel reads contiguous BF16 input and writes contiguous BF16 output
     [M, N] on the same CUDA device. An omitted output is allocated here.
@@ -111,10 +111,29 @@ def nf12_gemm(
         or output.device != input.device
     ):
         raise ValueError("output must be a BF16 matrix [M, N] on the input device")
-    if original is not None and block_m == 0 and m >= FALLBACK_M:
-        return torch.matmul(input, original.t(), out=output)
     if output is None:
         output = input.new_empty((m, n))
+    if original is not None and block_m == 0 and m >= FALLBACK_M:
+        if not input.is_cuda or not all(
+            t.is_contiguous() and t.data_ptr() % 16 == 0
+            for t in (input, original, output)
+        ):
+            raise ValueError(
+                "Native BF16 requires contiguous, 16-byte aligned CUDA matrices"
+            )
+        from halops.gemm.dense_gemm import dense_gemm
+
+        dense_gemm(
+            input,
+            original,
+            None,
+            None,
+            output,
+            sm_count=sm_count,
+            mode="bf16",
+            use_pdl=use_pdl,
+        )
+        return output
     halops_kernel.nf12_gemm(
         input,
         packed.tiles,

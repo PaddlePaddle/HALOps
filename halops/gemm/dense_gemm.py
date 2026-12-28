@@ -111,7 +111,7 @@ def dense_gemm(
 
         nf12_weight: Optional prepacked copy of weight from nf12_pack, for
             mode="bf16" with identity epilogue only. Uses NF12 for M < 256
-            and torch.matmul on the original weight otherwise.
+            and native HALOps BF16 for M >= 256 with its shape restrictions.
 
     Returns:
         None. The result is written in-place to output.

@@ -86,21 +86,19 @@ def test_nf12_invalid_parameters():
         dense_gemm(x, w, None, None, out, bias=w[:, 0], mode="bf16", nf12_weight=packed)
 
 
-def test_nf12_matmul_fallback():
-    m, n, k = FALLBACK
-    x = torch.randn(m, k, device="cpu", dtype=torch.bfloat16)
-    w = _weight(FALLBACK, "cpu")
+@pytest.mark.parametrize("m", [255, 256, 512])
+def test_nf12_boundary(m):
+    _, _, k = FALLBACK
+    w = _weight(FALLBACK, "cuda")
     packed = nf12_pack(w)
-    expected = x @ w.T
-    assert torch.equal(nf12_gemm(x, w, packed), expected)
-    out = torch.empty((m, n), device="cpu", dtype=torch.bfloat16)
-    assert dense_gemm(x, w, None, None, out, mode="bf16", nf12_weight=packed) is None
-    assert torch.equal(out, expected)
+    x = torch.eye(m, k, device="cuda", dtype=torch.bfloat16)
+    out = nf12_gemm(x, w, packed)
+    assert torch.equal(out, w[:, :m].T)
 
 
-@pytest.mark.parametrize("shape", [DECODE, N_TAIL, WIDE])
+@pytest.mark.parametrize("shape", [DECODE, N_TAIL, WIDE, FALLBACK])
 @pytest.mark.parametrize("use_pdl", [False, True])
-def test_nf12_dense_cuda(shape, use_pdl):
+def test_nf12_dense(shape, use_pdl):
     m, n, k = shape
     w = _weight(shape, "cuda")
     packed = nf12_pack(w)
@@ -122,7 +120,7 @@ def test_nf12_dense_cuda(shape, use_pdl):
 
 
 @pytest.mark.parametrize("block_m", [16, 32, 64, 128, 256])
-def test_nf12_exact_decode_cuda(block_m):
+def test_nf12_exact_decode(block_m):
     m, n, k = FALLBACK
     w = _weight(FALLBACK, "cuda")
     w[:, ::16] = 0
@@ -138,7 +136,7 @@ def test_nf12_exact_decode_cuda(block_m):
 
 
 @pytest.mark.parametrize("shape", [DECODE, FALLBACK])
-def test_nf12_packed_only_cuda(shape):
+def test_nf12_packed_only(shape):
     m, n, k = shape
     w = _weight(shape, "cuda")
     w[:, ::16] = 0
@@ -174,7 +172,7 @@ def test_nf12_cuda_graph():
     assert torch.equal(out, w[:, 0].expand(m, n))
 
 
-def test_nf12_invalid_buffers_cuda():
+def test_nf12_invalid_buffers():
     m, n, k = DECODE
     w = _weight(DECODE, "cuda")
     packed = nf12_pack(w)
