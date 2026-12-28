@@ -201,7 +201,7 @@ int64_t bucket_kv_rows(int64_t rows) {
 }
 
 int64_t bucket_tokens(int64_t tokens) {
-    // Start at 64K tokens (512 KiB for {2, cap} int32 bases) and double.
+    // Start at 64K tokens (768 KiB for {3, cap} int32 bases) and double.
     constexpr int64_t kMinTokens = 65536;
     int64_t cap = kMinTokens;
     while (cap < tokens && cap < (int64_t(1) << 30)) cap <<= 1;
@@ -240,9 +240,10 @@ PredqScratch allocate_predq_scratch(const torch::Tensor& q, int64_t c128_rows,
     const auto i32 = q.options().dtype(torch::kInt);
     // Unused tail/guard rows are zeroed in smem by relay_wg::zero_invalid_rows,
     // so uninitialized empty storage avoids a per-call HBM memset.  Combine
-    // c128_base and swa_base into one bucketed buffer to halve allocator calls.
+    // c128_base, swa_base, and c128_eff_len into one bucketed buffer to avoid
+    // extra allocator calls.
     return {torch::empty({alloc_rows, T::kDim}, q.options()),
-            torch::empty({2, tok_cap}, i32), tok_cap};
+            torch::empty({3, tok_cap}, i32), tok_cap};
 }
 
 }  // namespace
@@ -276,6 +277,7 @@ void predequant_kv(PredqParams& p, PairMlaMaps& maps,
     p.c128_rows = (p.ld[0] + T::kTile - 1) / T::kTile * T::kTile;
     p.swa_bf = p.c128_bf + rows * T::kDim;
     p.swa_base = p.c128_base + scratch.token_stride;
+    p.c128_eff_len = p.swa_base + scratch.token_stride;
     p.swa_rows = int(swa_rows);
     EncodeTmaDesc<2>(&maps.bf16, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.c128_bf,
                      {uint64_t(T::kDim), uint64_t(rows + swa_rows + T::kTile)},
@@ -370,7 +372,6 @@ torch::Tensor prefill_pair_mla(
     PairMlaMaps maps{};
     set_pool<T>(dq, 0, c128_k_cache, c128_indices, c128_lengths);
     set_pool<T>(dq, 1, swa_k_cache, swa_indices, swa_lengths);
-    p.len[0] = dq.len[0];
     p.len[1] = dq.len[1];
     p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     p.sink = attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
@@ -436,6 +437,7 @@ torch::Tensor prefill_pair_mla(
     }
     p.row0[0] = dq.c128_base;
     p.row0[1] = dq.swa_base;
+    p.len[0] = dq.c128_eff_len;
     // kQst for short pairs: an estimate is enough, it picks a Q staging
     // strategy rather than a bound.
     const bool qst = (dq.ld[0] + dq.ld[1] + T::kTile - 1) / T::kTile <=
@@ -527,7 +529,6 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     PairMlaMaps maps{};
     set_pool<T>(dq, 0, c128_k_cache, c128_indices, c128_lengths);
     set_pool<T>(dq, 1, swa_k_cache, swa_indices, swa_lengths);
-    p.len[0] = dq.len[0];
     p.len[1] = dq.len[1];
     p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     p.sink = attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
@@ -580,6 +581,7 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     }
     p.row0[0] = dq.c128_base;
     p.row0[1] = dq.swa_base;
+    p.len[0] = dq.c128_eff_len;
     const bool qst = (dq.ld[0] + dq.ld[1] + T::kTile - 1) / T::kTile <=
                      PairSchedTraits::kQstMaxTiles;
     using Kernel = void (*)(PairMlaParams, PairMlaMaps);

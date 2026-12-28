@@ -91,8 +91,12 @@ def prefill_pair_mla(
         swa_lengths: [T] int32 valid SWA rows per token.
         c128_k_cache: Compressed cache, same layout as ``swa_k_cache``.
         c128_indices: [T, Wc] or [T, 1, Wc] int32 contiguous row ids, oldest
-            first, ``Wc`` in [1, 2^29].  A negative id is an empty row, so
-            rows past the extend tokens may keep their -1 padding.
+            first, ``Wc`` in [1, 2^29].  A single-slot empty history
+            (``c128_lengths == 1`` with a negative or out-of-pool first id,
+            including ``-1`` padding rows) is normalized to length 0 so no
+            compressed block participates in attention.  Mid-prefix invalid
+            ids when ``c128_lengths > 1`` are zero-filled rather than
+            masked out.
         c128_lengths: [T] int32 valid compressed rows per token.
         attn_sink: Optional [64] float32 per-head sink logits.
         softmax_scale: Scale of ``q k^T``.
