@@ -15,6 +15,7 @@
 """
 
 import math
+import warnings
 
 import pytest
 import torch
@@ -866,6 +867,19 @@ def _alloc_vmm_guarded_u8(num_bytes: int):
             )
             == 0
         )
+
+        start_ptr = va_base.value + mapped - num_bytes
+        assert start_ptr % 16 == 0 and start_ptr + num_bytes == va_base.value + mapped
+
+        class _View:
+            __cuda_array_interface__ = {
+                "shape": (num_bytes,),
+                "typestr": "|u1",
+                "data": (start_ptr, False),
+                "version": 3,
+            }
+
+        tensor = torch.as_tensor(_View(), device="cuda")
     except Exception:
         if mapped_ok:
             libcuda.cuMemUnmap(ctypes.c_uint64(va_base.value), ctypes.c_size_t(mapped))
@@ -876,19 +890,6 @@ def _alloc_vmm_guarded_u8(num_bytes: int):
                 ctypes.c_uint64(va_base.value), ctypes.c_size_t(total_va)
             )
         raise
-
-    start_ptr = va_base.value + mapped - num_bytes
-    assert start_ptr % 16 == 0 and start_ptr + num_bytes == va_base.value + mapped
-
-    class _View:
-        __cuda_array_interface__ = {
-            "shape": (num_bytes,),
-            "typestr": "|u1",
-            "data": (start_ptr, False),
-            "version": 3,
-        }
-
-    tensor = torch.as_tensor(_View(), device="cuda")
 
     def _cleanup():
         libcuda.cuMemUnmap(ctypes.c_uint64(va_base.value), ctypes.c_size_t(mapped))
@@ -984,12 +985,16 @@ def test_decode_wide_sparse_mla_fp8_144b_vmm_guard_pool_top(
         torch.cuda.synchronize()
         assert torch.equal(out_g, out)
     finally:
-        g = None
-        z_in = z_144 = kv_u8 = z_raw = kv_raw = None
         try:
             torch.cuda.synchronize()
-        except Exception:
-            pass
+        except RuntimeError as exc:
+            warnings.warn(
+                f"CUDA synchronize failed during VMM cleanup: {exc}",
+                RuntimeWarning,
+                stacklevel=1,
+            )
+        g = None
+        z_in = z_144 = kv_u8 = z_raw = kv_raw = None
         if clean_z is not None:
             clean_z()
         if clean_kv is not None:
