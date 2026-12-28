@@ -201,7 +201,7 @@ int64_t bucket_kv_rows(int64_t rows) {
 }
 
 int64_t bucket_tokens(int64_t tokens) {
-    // Start at 64K tokens (512 KiB for {2, cap} int32 bases) and double.
+    // Start at 64K tokens (768 KiB for {3, cap} int32 bases) and double.
     constexpr int64_t kMinTokens = 65536;
     int64_t cap = kMinTokens;
     while (cap < tokens && cap < (int64_t(1) << 30)) cap <<= 1;
@@ -372,7 +372,6 @@ torch::Tensor prefill_pair_mla(
     PairMlaMaps maps{};
     set_pool<T>(dq, 0, c128_k_cache, c128_indices, c128_lengths);
     set_pool<T>(dq, 1, swa_k_cache, swa_indices, swa_lengths);
-    p.len[0] = dq.len[0];
     p.len[1] = dq.len[1];
     p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     p.sink = attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
@@ -530,7 +529,6 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     PairMlaMaps maps{};
     set_pool<T>(dq, 0, c128_k_cache, c128_indices, c128_lengths);
     set_pool<T>(dq, 1, swa_k_cache, swa_indices, swa_lengths);
-    p.len[0] = dq.len[0];
     p.len[1] = dq.len[1];
     p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
     p.sink = attn_sink.has_value() ? attn_sink->data_ptr<float>() : nullptr;
