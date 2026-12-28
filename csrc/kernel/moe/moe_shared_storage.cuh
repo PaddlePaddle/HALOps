@@ -519,17 +519,7 @@ template <std::uint32_t NumSlots, std::uint32_t TileShapeN,
           std::uint32_t TileShapeK, std::uint32_t GemmN, std::uint32_t GemmK,
           std::uint32_t QuantBlock>
 struct QuantizedActivationSmem<NumSlots, TileShapeN, TileShapeK, GemmN, GemmK,
-                               QuantBlock, QuantMethod::kNone> {
-    using Quant = QuantSpec<QuantMethod::kNone, QuantBlock>;
-    using ElementType = typename Quant::ElementType;
-    using ElementScale = typename Quant::ScaleType;
-
-    static constexpr std::uint32_t kNumSlots = NumSlots;
-    static constexpr std::uint32_t kLboChunkK = LboChunkK<ElementType>::value;
-    static constexpr std::uint32_t kNumLboChunksK = TileShapeK / kLboChunkK;
-    static_assert(TileShapeK % kLboChunkK == 0u,
-                  "a tile must be whole 16-B chunks");
-};
+                               QuantBlock, QuantMethod::kNone> {};
 
 template <typename GemmTraits>
 struct RouterSmem {

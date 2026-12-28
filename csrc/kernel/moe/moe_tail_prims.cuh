@@ -106,7 +106,7 @@ struct OneShotAllReduce {
                               ? Geometry::kLatentSize
                               : Geometry::kHiddenSize;
         return (slot * Geometry::kMaxTokens * Geometry::kHiddenSize +
-                int64_t(token) * width) *
+                static_cast<int64_t>(token) * width) *
                sizeof(DataType::ElementOut);
     }
 

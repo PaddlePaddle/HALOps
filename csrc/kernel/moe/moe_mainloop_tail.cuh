@@ -30,6 +30,7 @@ struct TailPhase {
     using SharedStorage = MoESharedStorage<Dims>;
     using Workspace = MoEWorkspace<Dims>;
     using Geometry = TailGeometryT<Dims>;
+    using WeightQuant = typename Geometry::WeightQuant;
     using LatentInput = moe::LatentInput<Geometry>;
 
     template <class P>
@@ -64,12 +65,12 @@ struct TailPhase {
                                           ? (kWeightBytes - off)
                                           : kPrefetchChunk);
         }
-        if constexpr (!Geometry::kNoQuant) {
+        if constexpr (WeightQuant::kMethod != QuantMethod::kNone) {
             const std::uint8_t* sf_begin;
             std::uint64_t sf_bytes;
-            if constexpr (Geometry::kMxfp8) {
+            if constexpr (WeightQuant::kMethod == QuantMethod::kMXFP8) {
                 sf_begin = params.latent_up_weight_scale + row0 * kScaleCols;
-                sf_bytes = std::uint64_t(kChunkRows) * kScaleCols;
+                sf_bytes = static_cast<std::uint64_t>(kChunkRows) * kScaleCols;
             } else {
                 const std::uint64_t first = row0 / kScaleBlock;
                 const std::uint64_t last =
