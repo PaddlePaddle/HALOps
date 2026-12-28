@@ -778,6 +778,9 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
                 }
             });
 
+        if (local_tid == 0) {
+            bulk_wait_all();
+        }
         NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
                                   PrefillBn64Config::kSoftmaxBarId);
         if (local_tid < KernelBase::WarpSize) {

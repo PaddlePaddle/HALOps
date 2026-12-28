@@ -86,10 +86,6 @@ CUTE_DEVICE void rescale_o_all(float scale_factor) {
     }
 }
 
-CUTE_DEVICE void tma_store_wait_read_0() {
-    asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-}
-
 // WG0 (Warps 0..3): Softmax + O Rescale + TMA Epilogue shared by P and D.
 template <int kNumBufs, bool kUseSwizzle, int kNumIndexBufs = kNumBufs,
           bool kDirectStageMask = false, class Params, class Smem>
@@ -148,7 +144,8 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
                 }
             }
             if (tok_iter > 0) {
-                tma_store_wait_read_0();
+                // Only wait for SMEM o_buf read completion before reusing it.
+                cute::tma_store_wait<0>();
             }
             ++tok_iter;
             smem.bar_last_store_done.arrive();
@@ -360,7 +357,8 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
         });
 
     if (tok_iter > 0) {
-        cute::tma_store_wait<0>();
+        // Drain all global-memory TMA stores to completion before CTA exit.
+        bulk_wait_all();
     }
     NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
                               NamedBarIds::kWg0Sync);
