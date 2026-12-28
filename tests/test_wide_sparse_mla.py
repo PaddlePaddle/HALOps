@@ -772,3 +772,176 @@ def test_prefill_wide_sparse_mla_bn64_small_k_empty_blocks(k_width, max_ctas):
     assert torch.equal(out[0], torch.zeros_like(out[0]))
     assert torch.equal(out[3], torch.zeros_like(out[3]))
     torch.testing.assert_close(out, ref, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+
+def _alloc_vmm_guarded_u8(num_bytes: int):
+    import ctypes
+
+    libcuda = ctypes.CDLL("libcuda.so.1")
+
+    class _CUmemLocation(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+    class _CUmemAllocationProp(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_int),
+            ("requestedHandleTypes", ctypes.c_int),
+            ("location", _CUmemLocation),
+            ("win32HandleMetaData", ctypes.c_void_p),
+            ("allocFlags_compressionType", ctypes.c_ubyte),
+            ("allocFlags_gpuDirectRDMACapable", ctypes.c_ubyte),
+            ("allocFlags_usage", ctypes.c_ushort),
+            ("allocFlags_reserved", ctypes.c_ubyte * 4),
+        ]
+
+    class _CUmemAccessDesc(ctypes.Structure):
+        _fields_ = [("location", _CUmemLocation), ("flags", ctypes.c_int)]
+
+    _ = torch.empty(1, device="cuda")
+    dev = torch.cuda.current_device()
+    prop = _CUmemAllocationProp()
+    prop.type = 1  # CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location = _CUmemLocation(1, dev)  # CU_MEM_LOCATION_TYPE_DEVICE
+
+    gran = ctypes.c_size_t(0)
+    if (
+        libcuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0)
+        != 0
+    ):
+        pytest.skip("CUDA VMM API unavailable")
+    g = gran.value
+    mapped = ((num_bytes + g - 1) // g) * g
+    total_va = mapped + g
+
+    va_base = ctypes.c_uint64(0)
+    assert (
+        libcuda.cuMemAddressReserve(
+            ctypes.byref(va_base),
+            ctypes.c_size_t(total_va),
+            ctypes.c_size_t(g),
+            ctypes.c_uint64(0),
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    handle = ctypes.c_uint64(0)
+    assert (
+        libcuda.cuMemCreate(
+            ctypes.byref(handle),
+            ctypes.c_size_t(mapped),
+            ctypes.byref(prop),
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    assert (
+        libcuda.cuMemMap(
+            ctypes.c_uint64(va_base.value),
+            ctypes.c_size_t(mapped),
+            ctypes.c_size_t(0),
+            handle,
+            ctypes.c_ulonglong(0),
+        )
+        == 0
+    )
+    access = _CUmemAccessDesc(_CUmemLocation(1, dev), 3)  # PROT_READWRITE
+    assert (
+        libcuda.cuMemSetAccess(
+            ctypes.c_uint64(va_base.value),
+            ctypes.c_size_t(mapped),
+            ctypes.byref(access),
+            ctypes.c_size_t(1),
+        )
+        == 0
+    )
+
+    start_ptr = va_base.value + mapped - num_bytes
+    assert start_ptr % 16 == 0 and start_ptr + num_bytes == va_base.value + mapped
+
+    class _View:
+        __cuda_array_interface__ = {
+            "shape": (num_bytes,),
+            "typestr": "|u1",
+            "data": (start_ptr, False),
+            "version": 3,
+        }
+
+    tensor = torch.as_tensor(_View(), device="cuda")
+
+    def _cleanup():
+        libcuda.cuMemUnmap(ctypes.c_uint64(va_base.value), ctypes.c_size_t(mapped))
+        libcuda.cuMemRelease(handle)
+        libcuda.cuMemAddressFree(
+            ctypes.c_uint64(va_base.value), ctypes.c_size_t(total_va)
+        )
+
+    return tensor, _cleanup
+
+
+def test_decode_wide_sparse_mla_fp8_144b_vmm_guard_pool_top():
+    """Verify FP8 144B TMA gather4 accesses slot == N_kv - 1 flush against an unmapped VMM guard page."""
+    torch.manual_seed(31)
+    n_pool, t_len, k_width = 4096, 8, 2176
+    kv_src, k_c_ref, k_rope_ref = _make_fp8_kv_cache(n_pool)
+    z_src, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
+
+    kv_raw, clean_kv = _alloc_vmm_guarded_u8(n_pool * 656)
+    z_raw, clean_z = _alloc_vmm_guarded_u8(n_pool * 144)
+    try:
+        kv_u8 = kv_raw.view(n_pool, 656)
+        z_144 = z_raw.view(n_pool, 144)
+        kv_u8.copy_(kv_src)
+        z_144.copy_(z_src)
+
+        q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+        indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+        # Stress all 4 lanes of gather4 hitting the exact last pool row n_pool - 1
+        indices[:, 0:4] = n_pool - 1
+        indices[:, -4:] = n_pool - 1
+        topk_len = torch.full((t_len,), k_width, dtype=torch.int32)
+        sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+
+        out = decode_wide_sparse_mla(
+            q, kv_u8, z_144, indices, SCALE, topk_lengths=topk_len, attn_sink=sink
+        )
+        torch.cuda.synchronize()
+        ref = _reference_wide_sparse_mla(
+            q, k_c_ref, z_ref, k_rope_ref, indices, SCALE, topk_len, sink
+        )
+        torch.testing.assert_close(out, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+        out_g = torch.empty_like(out)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(2):
+                decode_wide_sparse_mla(
+                    q,
+                    kv_u8,
+                    z_144,
+                    indices,
+                    SCALE,
+                    topk_lengths=topk_len,
+                    attn_sink=sink,
+                    out=out_g,
+                )
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            decode_wide_sparse_mla(
+                q,
+                kv_u8,
+                z_144,
+                indices,
+                SCALE,
+                topk_lengths=topk_len,
+                attn_sink=sink,
+                out=out_g,
+            )
+        out_g.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, out)
+    finally:
+        clean_z()
+        clean_kv()

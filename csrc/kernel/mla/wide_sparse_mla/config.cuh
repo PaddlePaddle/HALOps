@@ -45,8 +45,11 @@ struct WideMlaDims {
 
     static constexpr int kFp8LowrankBytes = kDimLowrank + sizeof(float);  // 132
 
-    static constexpr int kRawCSmemStride = kDimC + 64;        // 576 B
-    static constexpr int kRawZSmemStride = kDimLowrank + 64;  // 192 B
+    static constexpr int kRawCSmemStride = kDimC + 64;  // 576 B
+    static constexpr int kRawZRowBytes =
+        ((kFp8LowrankBytes + 15) / 16) * 16;  // 144 B (matches 16B-aligned row)
+    static constexpr int kRawZGroupSmemStride =
+        ((Sm100::Gather4Rows * kRawZRowBytes + 127) / 128) * 128;  // 640 B
 
     static constexpr int kBlockTopk = 32;
     static constexpr int kMaxSplits = 64;
@@ -61,12 +64,14 @@ struct WideMlaDims {
                       kBlockTopk * kRawCSmemStride <=
                           kBlockTopk * kDimC * static_cast<int>(sizeof(bf16)),
                   "kRawCSmemStride must be bank-conflict-free and fit in k_c");
-    static_assert(kRawZSmemStride % 128 == 64 &&
-                      (4 * kRawZSmemStride) % 128 == 0 &&
-                      kBlockTopk * kRawZSmemStride <=
-                          kBlockTopk * kDimLowrank *
-                              static_cast<int>(sizeof(bf16)),
-                  "kRawZSmemStride must be bank-conflict-free and fit in k_z");
+    static_assert(
+        kRawZRowBytes >= kFp8LowrankBytes && kRawZRowBytes % 16 == 0 &&
+            kRawZGroupSmemStride % 128 == 0 &&
+            kRawZGroupSmemStride >= Sm100::Gather4Rows * kRawZRowBytes &&
+            (kBlockTopk / Sm100::Gather4Rows) * kRawZGroupSmemStride <=
+                kBlockTopk * kDimLowrank * static_cast<int>(sizeof(bf16)),
+        "kRawZRowBytes/kRawZGroupSmemStride must preserve 128B "
+        "gather4 SMEM alignment and fit in k_z");
 };
 
 enum class LowrankMode : int {

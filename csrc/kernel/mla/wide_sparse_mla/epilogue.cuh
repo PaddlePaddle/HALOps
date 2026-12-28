@@ -360,7 +360,7 @@ CUTE_DEVICE void run_softmax_epilogue_wg(const Params& params, Smem& smem,
         });
 
     if (tok_iter > 0) {
-        tma_store_wait_read_0();
+        cute::tma_store_wait<0>();
     }
     NamedBar::arrive_and_wait(KernelBase::ThreadsPerWarpGroup,
                               NamedBarIds::kWg0Sync);

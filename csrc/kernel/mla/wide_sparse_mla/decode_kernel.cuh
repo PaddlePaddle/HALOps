@@ -77,7 +77,8 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
     constexpr int kDimR = WideMlaDims::kDimLowrank;
     constexpr int kDimRope = WideMlaDims::kDimRope;
     constexpr int kRawCSmemStride = WideMlaDims::kRawCSmemStride;
-    constexpr int kRawZSmemStride = WideMlaDims::kRawZSmemStride;
+    constexpr int kRawZRowBytes = WideMlaDims::kRawZRowBytes;
+    constexpr int kRawZGroupSmemStride = WideMlaDims::kRawZGroupSmemStride;
     constexpr int kHeads = WideMlaDims::kHeads;
     constexpr bool kIsFp8Z = (kMode == LowrankMode::kFp8);
     constexpr int64_t kKvHint =
@@ -288,12 +289,13 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                             }
                             tma_gather4(&params.tmap_z,
                                         smem.bar_z_raw_ready[st],
-                                        zr_dst + row * kRawZSmemStride, 0,
-                                        z_cur, kKvHint);
+                                        zr_dst + (row / Sm100::Gather4Rows) *
+                                                     kRawZGroupSmemStride,
+                                        0, z_cur, kKvHint);
                             z_cur = z_nxt;
                         }
                         smem.bar_z_raw_ready[st].arrive_and_expect_tx(
-                            kBlockTopk * kRawZSmemStride);
+                            kBlockTopk * kRawZRowBytes);
                     }
                     uint8_t* raw_dst =
                         reinterpret_cast<uint8_t*>(smem.u.kv.v[st].k_c);
@@ -387,7 +389,8 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                 const int group_idx = lane_idx >> 2;
                 const int idx_in_group = lane_idx & 3;
                 const uint32_t raw_off0 = static_cast<uint32_t>(
-                    group_idx * kRawZSmemStride + idx_in_group * 16);
+                    (group_idx >> 2) * kRawZGroupSmemStride +
+                    (group_idx & 3) * kRawZRowBytes + idx_in_group * 16);
                 const uint32_t raw_off1 = raw_off0 + 64;
                 const uint32_t sts0 = static_cast<uint32_t>(
                     group_idx * 128 +
@@ -395,8 +398,9 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                 const uint32_t sts1 = static_cast<uint32_t>(
                     group_idx * 128 +
                     (((idx_in_group * 2 + 1) ^ group_idx) * 16));
-                const uint32_t my_sc_off =
-                    static_cast<uint32_t>(lane_idx * kRawZSmemStride + kDimR);
+                const uint32_t my_sc_off = static_cast<uint32_t>(
+                    (lane_idx >> 2) * kRawZGroupSmemStride +
+                    (lane_idx & 3) * kRawZRowBytes + kDimR);
 
                 RingState<kNumBufs> r;
                 for_each_tok<true>(
@@ -419,7 +423,7 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                             CUTE_UNROLL
                             for (int p = 0; p < 4; ++p) {
                                 const uint32_t base_p =
-                                    kz_base + p * (8 * kRawZSmemStride);
+                                    kz_base + p * (2 * kRawZGroupSmemStride);
                                 raw0[p] = smem_ld_128b(base_p + raw_off0);
                                 raw1[p] = smem_ld_128b(base_p + raw_off1);
                             }

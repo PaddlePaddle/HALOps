@@ -76,9 +76,10 @@ torch::Tensor DecodeWideSparseMla(
     LowrankMode lowrank_mode = LowrankMode::kBf16;
     if (fp8_z) {
         TORCH_CHECK(z_row_elems >= WideMlaDims::kFp8LowrankBytes &&
+                        z_stride_bytes >= WideMlaDims::kRawZRowBytes &&
                         z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
                     "FP8 lowrank_cache must have >= 132 bytes per row with "
-                    "16-byte aligned base pointer and row stride "
+                    "16-byte aligned base pointer and row stride >= 144 bytes "
                     "(e.g. pad to 144 bytes/row)");
         lowrank_mode = LowrankMode::kFp8;
     } else {
@@ -201,7 +202,7 @@ torch::Tensor DecodeWideSparseMla(
             {static_cast<uint64_t>(WideMlaDims::kFp8LowrankBytes / 4),
              static_cast<uint64_t>(num_pool)},
             {static_cast<uint64_t>(z_stride_bytes)},
-            {static_cast<uint32_t>(WideMlaDims::kRawZSmemStride / 4), 1u},
+            {static_cast<uint32_t>(WideMlaDims::kRawZRowBytes / 4), 1u},
             /*use_swizzle=*/false, CU_TENSOR_MAP_L2_PROMOTION_NONE);
     }
 
