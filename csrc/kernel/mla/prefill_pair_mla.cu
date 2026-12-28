@@ -94,7 +94,7 @@ int64_t check_inputs(const torch::Tensor& q, const torch::Tensor& swa_k_cache,
             q.scalar_type() == torch::kBFloat16 &&
                 (q.dim() == 3 || (q.dim() == 4 && q.size(1) == 1)) &&
                 q.stride(-1) == 1 && q.stride(-2) == T::kDim &&
-                q.stride(0) % T::kElemsPerChunk == 0 &&
+                q.stride(0) % T::kQElemsPerChunk == 0 &&
                 reinterpret_cast<uintptr_t>(q.data_ptr()) % T::kChunk == 0,
             "q must be a bfloat16 [T, 64, 512] view with contiguous heads");
         const torch::Tensor& pos = *q_positions;
@@ -237,11 +237,14 @@ PredqScratch allocate_predq_scratch(const torch::Tensor& q, int64_t c128_rows,
                 "native workspace rows exceed int32");
     const int64_t alloc_rows = bucket_kv_rows(rows);
     const int64_t tok_cap = bucket_tokens(tokens);
+    const auto kv_opts =
+        T::kFp8Mma ? q.options().dtype(torch::kByte) : q.options();
     const auto i32 = q.options().dtype(torch::kInt);
-    // Unused tail/guard rows are zeroed in smem by relay_wg::zero_invalid_rows,
-    // so uninitialized empty storage avoids a per-call HBM memset.  Combine
-    // c128_base and swa_base into one bucketed buffer to halve allocator calls.
-    return {torch::empty({alloc_rows, T::kDim}, q.options()),
+    // Unused tail/guard rows are zeroed in smem by relay_wg::zero_invalid_rows
+    // (bf16) or in predq_kernel (fp8_mma), so uninitialized empty storage
+    // avoids a per-call HBM memset.  Combine c128_base and swa_base into one
+    // bucketed buffer to halve allocator calls.
+    return {torch::empty({alloc_rows, T::kDim}, kv_opts),
             torch::empty({2, tok_cap}, i32), tok_cap};
 }
 
@@ -268,29 +271,35 @@ void predequant_kv(PredqParams& p, PairMlaMaps& maps,
                    const std::optional<torch::Tensor>& c128_cu_rows,
                    int64_t rows, int64_t swa_rows, cudaStream_t stream,
                    bool use_pdl) {
-    p.c128_bf = reinterpret_cast<__nv_bfloat16*>(scratch.kv_rows.data_ptr());
+    p.c128_bf = scratch.kv_rows.data_ptr();
     p.c128_base = scratch.bases.data_ptr<int>();
     p.c128_cu_rows =
         c128_cu_rows.has_value() ? c128_cu_rows->data_ptr<int>() : nullptr;
     p.c128_total_rows = int(rows);
     p.c128_rows = (p.ld[0] + T::kTile - 1) / T::kTile * T::kTile;
-    p.swa_bf = p.c128_bf + rows * T::kDim;
+    p.swa_bf =
+        static_cast<uint8_t*>(p.c128_bf) + rows * T::kDim * T::kElemBytes;
     p.swa_base = p.c128_base + scratch.token_stride;
     p.swa_rows = int(swa_rows);
-    EncodeTmaDesc<2>(&maps.bf16, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, p.c128_bf,
+    const CUtensorMapDataType tma_dtype =
+        T::kFp8Mma ? CU_TENSOR_MAP_DATA_TYPE_UINT8
+                   : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+    EncodeTmaDesc<2>(&maps.bf16, tma_dtype, p.c128_bf,
                      {uint64_t(T::kDim), uint64_t(rows + swa_rows + T::kTile)},
-                     {uint64_t(T::kDim) * sizeof(__nv_bfloat16)},
+                     {uint64_t(T::kDim) * T::kElemBytes},
                      {uint32_t(T::kBlockDims), uint32_t(T::kWarp)},
-                     CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla c128 bf16");
+                     CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla c128 kv");
     cudaLaunchAttribute attr = PdlLaunchAttribute();
     cudaLaunchConfig_t cfg{};
     cfg.stream = stream;
     cfg.attrs = &attr;
     cfg.numAttrs = use_pdl ? 1 : 0;
     cfg.blockDim = dim3(PredqTraits::kThreads);
+    const int64_t total_kv_rows =
+        rows + swa_rows + (T::kFp8Mma ? int64_t(T::kTile) : int64_t(0));
     cfg.gridDim =
         dim3((p.tokens + PredqTraits::kWarps - 1) / PredqTraits::kWarps +
-             (rows + swa_rows + PredqTraits::kWarps - 1) / PredqTraits::kWarps);
+             (total_kv_rows + PredqTraits::kWarps - 1) / PredqTraits::kWarps);
     HALOPS_CUDA_CHECK(cudaLaunchKernelEx(&cfg, predq_kernel<T>, p));
 }
 
@@ -341,7 +350,7 @@ void launch_attention(PairMlaParams& p, const PairMlaMaps& maps,
     }
 }
 
-template <class Dims>
+template <class Dims, bool kFp8Mma = false>
 torch::Tensor prefill_pair_mla(
     const torch::Tensor& q, const torch::Tensor& swa_k_cache,
     const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
@@ -354,7 +363,7 @@ torch::Tensor prefill_pair_mla(
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
     const int64_t c128_total_rows) {
-    using T = PairMlaTraits<Dims>;
+    using T = PairMlaTraits<Dims, KvFmtFp8, kFp8Mma>;
     const CudaDeviceGuard device_guard(q.device());
     const int64_t row_bytes = check_inputs<T>(
         q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
@@ -428,7 +437,7 @@ torch::Tensor prefill_pair_mla(
     // Both pools share one row format; the decode is the only format-aware
     // kernel, and its row layout is fixed at compile time.
     if (row_bytes == kFp4PoolRow) {
-        predequant_kv<PairMlaTraits<Dims, KvFmtFp4>>(
+        predequant_kv<PairMlaTraits<Dims, KvFmtFp4, kFp8Mma>>(
             dq, maps, scratch, c128_cu_rows, rows, swa_rows, stream, use_pdl);
     } else {
         predequant_kv<T>(dq, maps, scratch, c128_cu_rows, rows, swa_rows,
@@ -442,13 +451,14 @@ torch::Tensor prefill_pair_mla(
                      PairSchedTraits::kQstMaxTiles;
     using Kernel = void (*)(PairMlaParams, PairMlaMaps);
     constexpr Kernel kKernels[2][2] = {
-        {pair_mla_kernel<false, false, false, Dims>,
-         pair_mla_kernel<false, true, false, Dims>},
-        {pair_mla_kernel<true, false, false, Dims>,
-         pair_mla_kernel<true, true, false, Dims>}};
+        {pair_mla_kernel<false, false, false, Dims, kFp8Mma>,
+         pair_mla_kernel<false, true, false, Dims, kFp8Mma>},
+        {pair_mla_kernel<true, false, false, Dims, kFp8Mma>,
+         pair_mla_kernel<true, true, false, Dims, kFp8Mma>}};
     const Kernel kernel = kKernels[qst][qnr];
-    const int smem_bytes = qst ? Cfg<true, false, false, Dims>::kSmemBytes
-                               : Cfg<false, false, false, Dims>::kSmemBytes;
+    const int smem_bytes =
+        qst ? Cfg<true, false, false, Dims, kFp8Mma>::kSmemBytes
+            : Cfg<false, false, false, Dims, kFp8Mma>::kSmemBytes;
     launch_attention<T, Dims>(p, maps, ws, max_clusters, stream, kernel,
                               smem_bytes, use_pdl);
     return out;
@@ -478,7 +488,7 @@ void check_postmix_inputs(const torch::Tensor& mix,
                 T::kHeads, ", got ", groups);
 }
 
-template <class Dims>
+template <class Dims, bool kFp8Mma = false>
 std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     const torch::Tensor& q, const torch::Tensor& swa_k_cache,
     const torch::Tensor& swa_indices, const torch::Tensor& swa_lengths,
@@ -493,7 +503,7 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
     const int64_t c128_total_rows) {
-    using T = PairMlaTraits<Dims>;
+    using T = PairMlaTraits<Dims, KvFmtFp8, kFp8Mma>;
     const CudaDeviceGuard device_guard(q.device());
     const int64_t row_bytes = check_inputs<T>(
         q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
@@ -572,7 +582,7 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
         allocate_predq_scratch<T>(q, rows, swa_rows, tokens);
     const cudaStream_t stream = GetCurrentCUDAStream(q);
     if (row_bytes == kFp4PoolRow) {
-        predequant_kv<PairMlaTraits<Dims, KvFmtFp4>>(
+        predequant_kv<PairMlaTraits<Dims, KvFmtFp4, kFp8Mma>>(
             dq, maps, scratch, c128_cu_rows, rows, swa_rows, stream, use_pdl);
     } else {
         predequant_kv<T>(dq, maps, scratch, c128_cu_rows, rows, swa_rows,
@@ -585,8 +595,9 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     using Kernel = void (*)(PairMlaParams, PairMlaMaps);
 
     if (combine) {
-        const int bf16_smem = qst ? Cfg<true, false, false, Dims>::kSmemBytes
-                                  : Cfg<false, false, false, Dims>::kSmemBytes;
+        const int bf16_smem =
+            qst ? Cfg<true, false, false, Dims, kFp8Mma>::kSmemBytes
+                : Cfg<false, false, false, Dims, kFp8Mma>::kSmemBytes;
         torch::Tensor o_tmp =
             torch::empty({tokens, T::kHeads, T::kDim}, q.options());
         p.out = reinterpret_cast<__nv_bfloat16*>(o_tmp.data_ptr());
@@ -595,13 +606,14 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
                          {uint64_t(T::kDim) * sizeof(__nv_bfloat16)},
                          {uint32_t(T::kQBoxDims), uint32_t(T::kHeads)},
                          CU_TENSOR_MAP_SWIZZLE_128B, "prefill_pair_mla out");
-        constexpr Kernel kBf16Kernels[2][2] = {
-            {pair_mla_kernel<false, false, false, Dims>,
-             pair_mla_kernel<false, true, false, Dims>},
-            {pair_mla_kernel<true, false, false, Dims>,
-             pair_mla_kernel<true, true, false, Dims>}};
+        constexpr Kernel kUnfusedKernels[2][2] = {
+            {pair_mla_kernel<false, false, false, Dims, kFp8Mma>,
+             pair_mla_kernel<false, true, false, Dims, kFp8Mma>},
+            {pair_mla_kernel<true, false, false, Dims, kFp8Mma>,
+             pair_mla_kernel<true, true, false, Dims, kFp8Mma>}};
         launch_attention<T, Dims>(p, maps, ws, max_clusters, stream,
-                                  kBf16Kernels[qst][qnr], bf16_smem, use_pdl);
+                                  kUnfusedKernels[qst][qnr], bf16_smem,
+                                  use_pdl);
         const torch::Tensor freqs_f32 =
             postmix_freqs.scalar_type() == torch::kComplexFloat
                 ? torch::view_as_real(postmix_freqs)
@@ -627,10 +639,10 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     p.out_q = reinterpret_cast<uint8_t*>(xq.data_ptr());
     p.out_sf = xsf.data_ptr<uint8_t>();
 
-    const int fused_smem = Cfg<false, false, true, Dims>::kSmemBytes;
+    const int fused_smem = Cfg<false, false, true, Dims, kFp8Mma>::kSmemBytes;
     constexpr Kernel kFusedKernels[2] = {
-        pair_mla_kernel<false, false, true, Dims>,
-        pair_mla_kernel<false, true, true, Dims>};
+        pair_mla_kernel<false, false, true, Dims, kFp8Mma>,
+        pair_mla_kernel<false, true, true, Dims, kFp8Mma>};
     launch_attention<T, Dims>(p, maps, ws, max_clusters, stream,
                               kFusedKernels[qnr], fused_smem, use_pdl);
     return {xq, xsf};
@@ -651,14 +663,21 @@ torch::Tensor PrefillPairMla(
     const std::optional<torch::Tensor>& q_positions,
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
-    const int64_t c128_total_rows) {
+    const int64_t c128_total_rows, const bool fp8_mma) {
     // Model dims from q; only [64, 512] is instantiated.
     const int64_t heads = q.dim() >= 3 ? q.size(-2) : 0;
     const int64_t dim = q.dim() >= 3 ? q.size(-1) : 0;
     TORCH_CHECK(heads == mla::ModelDims::Heads && dim == mla::ModelDims::DimQ,
                 "prefill_pair_mla: unsupported q dims [heads, dim] = [", heads,
                 ", ", dim, "], supported: [64, 512]");
-    return mla::prefill_pair::prefill_pair_mla<mla::ModelDims>(
+    if (fp8_mma) {
+        return mla::prefill_pair::prefill_pair_mla<mla::ModelDims, true>(
+            q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache,
+            c128_indices, c128_lengths, attn_sink, softmax_scale, cu_seqlens,
+            cu_pairs, use_pdl, swa_shift, q_positions, q_freqs, q_norm_eps,
+            c128_cu_rows, c128_total_rows);
+    }
+    return mla::prefill_pair::prefill_pair_mla<mla::ModelDims, false>(
         q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
         c128_lengths, attn_sink, softmax_scale, cu_seqlens, cu_pairs, use_pdl,
         swa_shift, q_positions, q_freqs, q_norm_eps, c128_cu_rows,
@@ -678,14 +697,24 @@ std::vector<torch::Tensor> PrefillPairMlaPostmixQuant(
     const std::optional<torch::Tensor>& q_positions,
     const std::optional<torch::Tensor>& q_freqs, const double q_norm_eps,
     const std::optional<torch::Tensor>& c128_cu_rows,
-    const int64_t c128_total_rows) {
+    const int64_t c128_total_rows, const bool fp8_mma) {
     const int64_t heads = q.dim() >= 3 ? q.size(-2) : 0;
     const int64_t dim = q.dim() >= 3 ? q.size(-1) : 0;
     TORCH_CHECK(heads == mla::ModelDims::Heads && dim == mla::ModelDims::DimQ,
                 "prefill_pair_mla_postmix_quant: unsupported q dims "
                 "[heads, dim] = [",
                 heads, ", ", dim, "], supported: [64, 512]");
-    return mla::prefill_pair::prefill_pair_mla_postmix_quant<mla::ModelDims>(
+    if (fp8_mma) {
+        return mla::prefill_pair::prefill_pair_mla_postmix_quant<
+            mla::ModelDims, true>(
+            q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache,
+            c128_indices, c128_lengths, attn_sink, softmax_scale, cu_seqlens,
+            cu_pairs, mix, postmix_freqs, postmix_positions, groups,
+            group_major, use_pdl, swa_shift, q_positions, q_freqs, q_norm_eps,
+            c128_cu_rows, c128_total_rows);
+    }
+    return mla::prefill_pair::prefill_pair_mla_postmix_quant<
+        mla::ModelDims, false>(
         q, swa_k_cache, swa_indices, swa_lengths, c128_k_cache, c128_indices,
         c128_lengths, attn_sink, softmax_scale, cu_seqlens, cu_pairs, mix,
         postmix_freqs, postmix_positions, groups, group_major, use_pdl,

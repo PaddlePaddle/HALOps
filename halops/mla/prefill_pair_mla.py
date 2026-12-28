@@ -42,6 +42,7 @@ def prefill_pair_mla(
     q_norm_eps: float = 1e-6,
     c128_cu_rows: Optional[torch.Tensor] = None,
     c128_total_rows: int = -1,
+    fp8_mma: bool = False,
 ) -> torch.Tensor:
     """Sparse FP8/FP4 MLA prefill attention over a SWA and a compressed segment.
 
@@ -112,6 +113,10 @@ def prefill_pair_mla(
             ``c128_total_rows``; omit both for uniform per-request allocation.
         c128_total_rows: Total c128 workspace rows (equal to ``c128_cu_rows[-1]``,
             a multiple of 64) passed on host to avoid a D2H sync.
+        fp8_mma: Run 2-CTA SM100 FP8 (``float8_e4m3fn``) Tensor Core MMA for
+            both ``Q K^T`` and ``P V`` with dual-warpgroup ping-pong softmax,
+            staging both FP8 (584 B) and FP4 (288 B) KV caches directly into
+            an FP8 workspace.  Defaults to ``False`` (BF16 MMA).
 
     Returns:
         A new contiguous bfloat16 tensor shaped like ``q``.
@@ -146,6 +151,7 @@ def prefill_pair_mla(
         q_norm_eps,
         c128_cu_rows,
         c128_total_rows,
+        fp8_mma,
     )
 
 
@@ -173,11 +179,12 @@ def prefill_pair_mla_postmix_quant(
     q_norm_eps: float = 1e-6,
     c128_cu_rows: Optional[torch.Tensor] = None,
     c128_total_rows: int = -1,
+    fp8_mma: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused ``prefill_pair_mla`` + inverse RoPE + VHA postmix + MXFP8 quant.
 
-    Returns ``(xq, xsf)`` identical to running ``prefill_pair_mla`` followed by
-    ``vha_postmix_quant(..., groups=groups, group_major=group_major)``.
+    Returns ``(xq, xsf)`` identical to running ``prefill_pair_mla(..., fp8_mma=fp8_mma)``
+    followed by ``vha_postmix_quant(..., groups=groups, group_major=group_major)``.
     """
     xq, xsf = halops_kernel.prefill_pair_mla_postmix_quant(
         q,
@@ -203,5 +210,6 @@ def prefill_pair_mla_postmix_quant(
         q_norm_eps,
         c128_cu_rows,
         c128_total_rows,
+        fp8_mma,
     )
     return xq, xsf

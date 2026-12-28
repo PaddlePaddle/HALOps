@@ -207,14 +207,14 @@ CUTE_DEVICE void load_postmix_freqs(const PairMlaParams& p, float* qfreq,
 template <class C>
 CUTE_DEVICE void inverse_rope_round(uint32_t* w, const float* qfreq) {
     CUTLASS_PRAGMA_UNROLL
-    for (int j = 0; j < C::kQRopeDims / C::kElemsPerChunk; ++j) {
+    for (int j = 0; j < C::kQRopeDims / C::kQElemsPerChunk; ++j) {
         const float4 f0 = reinterpret_cast<const float4*>(qfreq)[2 * j];
         const float4 f1 = reinterpret_cast<const float4*>(qfreq)[2 * j + 1];
-        const float cs[C::kElemsPerChunk] = {f0.x, f0.y, f0.z, f0.w,
-                                             f1.x, f1.y, f1.z, f1.w};
+        const float cs[C::kQElemsPerChunk] = {f0.x, f0.y, f0.z, f0.w,
+                                              f1.x, f1.y, f1.z, f1.w};
         auto* e = reinterpret_cast<__nv_bfloat162*>(w + 4 * j);
         CUTLASS_PRAGMA_UNROLL
-        for (int k = 0; k < C::kElemsPerChunk / 2; ++k) {
+        for (int k = 0; k < C::kQElemsPerChunk / 2; ++k) {
             const float2 x = __bfloat1622float2(e[k]);
             const float c = cs[2 * k], s = cs[2 * k + 1];
             e[k] = __floats2bfloat162_rn(
@@ -448,8 +448,46 @@ CUTE_DEVICE void postmix_quant_round(const PairMlaParams& p,
     postmix_quant_smem<C>(p, sm, token, t, mh, sub, a, sf00, sf01, sf10, sf11);
 }
 
+template <class C>
+CUTE_DEVICE float q_vec_amax(const uint4 (&v)[C::kQVecs]) {
+    uint32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < C::kQVecs; ++i) {
+        m0 = bf16x2_max_abs_xorsign(m0, v[i].x);
+        m1 = bf16x2_max_abs_xorsign(m1, v[i].y);
+        m2 = bf16x2_max_abs_xorsign(m2, v[i].z);
+        m3 = bf16x2_max_abs_xorsign(m3, v[i].w);
+    }
+    m0 = bf16x2_max_abs_xorsign(m0, m1);
+    m2 = bf16x2_max_abs_xorsign(m2, m3);
+    m0 = bf16x2_max_abs_xorsign(m0, m2);
+    return fmaxf(fabsf(bf16_lo(m0)), fabsf(bf16_hi(m0)));
+}
+
+// Per-head dynamic Q scale for !kQnr FP8 path: scale Q to [-448, 448], fold
+// inverse scale (and 1 / kKvScale) into sm.rs[b][head].
+template <class C>
+CUTE_DEVICE void qo_fp8_amax(const PairMlaParams& p, typename C::Smem& sm,
+                             int t, int b, const uint4 (&v)[C::kQVecs]) {
+    const int head = t % C::kHeads;
+    const float local_amax = q_vec_amax<C>(v);
+    if (t < C::kHeads) sm.pp.qamax[head] = local_amax;
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+    if (t >= C::kHeads) {
+        const float amax = fmaxf(sm.pp.qamax[head], local_amax);
+        const bool nz = amax > 1e-6f;
+        sm.pp.qamax[head] = nz ? (448.0f / amax) : 1.0f;
+        sm.rs[b][head] =
+            p.scale_log2 * (nz ? (amax * (1.0f / (448.0f * C::kKvScale)))
+                               : (1.0f / C::kKvScale));
+    }
+    cutlass::arch::fence_view_async_shared();
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+}
 // sglang fused_q_norm_rope with 1 / rms folded into the score scale (sm.rs):
 // Q gets only RoPE; the squares are summed in the reference order.
+// For kFp8Mma, also computes per-head post-RoPE amax and scales Q to full
+// E4M3 range [-448, 448], folding (inv_rms * amax / (448 * kKvScale)) into rs.
 template <class C>
 CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
                               int t, int b, uint4 (&v)[C::kQVecs]) {
@@ -466,32 +504,53 @@ CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
                                         square_chain(v[4 * i + 2], 0.f),
                                         square_chain(v[4 * i + 3], 0.f));
         }
+        if constexpr (C::kFp8Mma) {
+            sm.pp.qamax[head] = q_vec_amax<C>(v);
+        }
     }
     if (freq_lane<C>(t)) asm volatile("cp.async.wait_all;" ::: "memory");
     cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
     if (t >= C::kHeads) {
-        float c[C::kQVecs];
-        CUTLASS_PRAGMA_UNROLL
-        for (int i = 0; i < C::kQVecs / 4; ++i) {
-            const float4 a = part[i][head];
-            c[4 * i] = square_chain(v[4 * i], a.x);
-            c[4 * i + 1] = square_chain(v[4 * i + 1], a.y);
-            c[4 * i + 2] = square_chain(v[4 * i + 2], a.z);
-            c[4 * i + 3] = square_chain(v[4 * i + 3], a.w);
-        }
-        CUTLASS_PRAGMA_UNROLL
-        for (int d = C::kQVecs / 2; d >= 1; d /= 2) {
+        float sum_sq;
+        if constexpr (C::kFp8Mma) {
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
             CUTLASS_PRAGMA_UNROLL
-            for (int l = 0; l < d; ++l) c[l] = add_rn_f32(c[l], c[l + d]);
+            for (int i = 0; i < C::kQVecs / 4; ++i) {
+                const float4 a = part[i][head];
+                s0 = add_rn_f32(s0, square_chain(v[4 * i], a.x));
+                s1 = add_rn_f32(s1, square_chain(v[4 * i + 1], a.y));
+                s2 = add_rn_f32(s2, square_chain(v[4 * i + 2], a.z));
+                s3 = add_rn_f32(s3, square_chain(v[4 * i + 3], a.w));
+            }
+            sum_sq = add_rn_f32(add_rn_f32(s0, s1), add_rn_f32(s2, s3));
+        } else {
+            float c[C::kQVecs];
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < C::kQVecs / 4; ++i) {
+                const float4 a = part[i][head];
+                c[4 * i] = square_chain(v[4 * i], a.x);
+                c[4 * i + 1] = square_chain(v[4 * i + 1], a.y);
+                c[4 * i + 2] = square_chain(v[4 * i + 2], a.z);
+                c[4 * i + 3] = square_chain(v[4 * i + 3], a.w);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int d = C::kQVecs / 2; d >= 1; d /= 2) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int l = 0; l < d; ++l) c[l] = add_rn_f32(c[l], c[l + d]);
+            }
+            sum_sq = c[0];
         }
-        const float n = rsqrt_approx(fma_rn_f32(c[0], 1.f / C::kDim, p.q_eps));
-        sm.rs[b][head] = n * p.scale_log2;
-        __syncwarp();
-        if (t % C::kWarp == 0)
-            cutlass::arch::ClusterBarrier::arrive(&sm.rs_full[b]);
-        constexpr int kRope0 = C::kQVecs - C::kQRopeDims / C::kElemsPerChunk;
+        const float n =
+            rsqrt_approx(fma_rn_f32(sum_sq, 1.f / C::kDim, p.q_eps));
+        if constexpr (!C::kFp8Mma) {
+            sm.rs[b][head] = n * p.scale_log2;
+            __syncwarp();
+            if (t % C::kWarp == 0)
+                cutlass::arch::ClusterBarrier::arrive(&sm.rs_full[b]);
+        }
+        constexpr int kRope0 = C::kQVecs - C::kQRopeDims / C::kQElemsPerChunk;
         CUTLASS_PRAGMA_UNROLL
-        for (int j = 0; j < C::kQRopeDims / C::kElemsPerChunk; ++j) {
+        for (int j = 0; j < C::kQRopeDims / C::kQElemsPerChunk; ++j) {
             const float4 f0 =
                 reinterpret_cast<const float4*>(sm.qfreq[b])[2 * j];
             const float4 f1 =
@@ -502,18 +561,44 @@ CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
             rope_pair(w.z, f1.x, f1.y);
             rope_pair(w.w, f1.z, f1.w);
         }
+        if constexpr (C::kFp8Mma) {
+            const float amax = fmaxf(sm.pp.qamax[head], q_vec_amax<C>(v));
+            const bool nz = amax > 1e-6f;
+            sm.pp.qamax[head] = nz ? (448.0f / amax) : 1.0f;
+            sm.rs[b][head] =
+                n * p.scale_log2 *
+                (nz ? (amax * (1.0f / (448.0f * C::kKvScale)))
+                    : (1.0f / C::kKvScale));
+        }
     }
-    // qo_stage and qfreq are read before the next writes into them land.
+    // qo_stage, qfreq, qamax and rs are visible before store_q / next writes.
     cutlass::arch::fence_view_async_shared();
     qo_sync_after<C>(xor_words(v + C::kQVecs - 1, 1));
 }
 
 template <class C>
-CUTE_DEVICE void store_q(typename C::Smem& sm, uint32_t lane_base, int t,
+CUTE_DEVICE void store_q(typename C::Smem& sm, uint32_t lane_base, int t, int b,
                          const uint4 (&v)[C::kQVecs]) {
-    CUTLASS_PRAGMA_UNROLL
-    for (int q = 0; q < C::kQVecs; ++q) {
-        tmem_st_32dp32bNx<4>(lane_base + C::kTmemQ + 4 * q, &v[q]);
+    if constexpr (C::kFp8Mma) {
+        const nv_bfloat162 s2 =
+            __float2bfloat162_rn(sm.pp.qamax[t % C::kHeads]);
+        // Pack 4 uint4 (64 e4m3 = 16 TMEM cols) per wide TMEM store.
+        CUTLASS_PRAGMA_UNROLL
+        for (int g = 0; g < C::kQVecs / 8; ++g) {
+            uint4 out[4];
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < 4; ++j) {
+                const int q = 4 * g + j;
+                out[j] = bf16_16_to_e4m3_16(scale_bf16_u4(v[2 * q], s2),
+                                            scale_bf16_u4(v[2 * q + 1], s2));
+            }
+            tmem_st_32dp32bNx<16>(lane_base + C::kTmemQ + 16 * g, out);
+        }
+    } else {
+        CUTLASS_PRAGMA_UNROLL
+        for (int q = 0; q < C::kQVecs; ++q) {
+            tmem_st_32dp32bNx<4>(lane_base + C::kTmemQ + 4 * q, &v[q]);
+        }
     }
     cutlass::arch::fence_view_async_tmem_store();
     tcgen05_before_thread_sync();
@@ -645,7 +730,7 @@ CUTE_DEVICE void load_mix_smem(const __nv_bfloat16* mix, uint8_t* dst, int t) {
     for (int q = 0; q < kHalfChunks; ++q) {
         const int c = half * kHalfChunks + q;
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(
-            mix + head * C::kHeads + c * C::kElemsPerChunk));
+            mix + head * C::kHeads + c * C::kQElemsPerChunk));
         *reinterpret_cast<uint4*>(dst + sw128_offset<C>(head, c)) = v;
     }
     cutlass::arch::fence_view_async_shared();
@@ -1106,7 +1191,10 @@ CUTE_DEVICE void store_o(const PairMlaParams& p, const PairMlaMaps& maps,
     const bool lone = cta == 1 && !u.g.has_b;
     if (!u.split) {
         const float scale =
-            sum > 0.0f ? 1.0f / (sum + exp2f(sink_log2 - m)) : 0.0f;
+            sum > 0.0f
+                ? (1.0f / C::kKvScale) /
+                      (sum + exp2f(sink_log2 - m + C::kPExpOffset))
+                : 0.0f;
         qo_wait<C>(&sm.o_full, unit & 1, t);
         tcgen05_after_thread_sync();
         store_out_rows<C>(p, maps, sm, u.g.a, u.g.has_b, cta, lane_base, t, b,
@@ -1117,8 +1205,9 @@ CUTE_DEVICE void store_o(const PairMlaParams& p, const PairMlaMaps& maps,
     __nv_bfloat16* const out =
         p.out + (int64_t(u.g.a + cta) * C::kHeads + head) * C::kDim +
         half * C::kHalfDims;
-    const float own_scale = sum > 0.0f ? 1.0f / sum : 0.0f;
-    const float own_lse = sum > 0.0f ? m + log2f(sum) : -CUDART_INF_F;
+    const float own_scale = sum > 0.0f ? (1.0f / C::kKvScale) / sum : 0.0f;
+    const float own_lse =
+        sum > 0.0f ? (m - C::kPExpOffset) + log2f(sum) : -CUDART_INF_F;
     qo_wait<C>(&sm.o_full, unit & 1, t);
     tcgen05_after_thread_sync();
     if (lone) {
@@ -1576,19 +1665,25 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
             }
             if constexpr (C::kQnr) {
                 qo_norm_rope<C>(p, sm, t, unit % 2, qv);
-            } else if constexpr (C::kPostmix) {
-                if (freq_lane<C>(t))
-                    asm volatile("cp.async.wait_all;" ::: "memory");
-                cutlass::arch::fence_view_async_shared();
-                qo_sync_after<C>(
-                    xor_words(qv + (C::kQoRounds - 1) * C::kChunksPerBox,
-                              C::kChunksPerBox));
+            } else {
+                if constexpr (C::kPostmix) {
+                    if (freq_lane<C>(t))
+                        asm volatile("cp.async.wait_all;" ::: "memory");
+                }
+                if constexpr (C::kFp8Mma) {
+                    qo_fp8_amax<C>(p, sm, t, unit % 2, qv);
+                } else if constexpr (C::kPostmix) {
+                    cutlass::arch::fence_view_async_shared();
+                    qo_sync_after<C>(
+                        xor_words(qv + (C::kQoRounds - 1) * C::kChunksPerBox,
+                                  C::kChunksPerBox));
+                }
             }
             if (unit > 0) {
                 qo_wait<C>(&sm.q_empty, (unit - 1) & 1, t);
                 tcgen05_after_thread_sync();
             }
-            store_q<C>(sm, lane_base, t, qv);
+            store_q<C>(sm, lane_base, t, unit % 2, qv);
             if constexpr (C::kPostmix) {
                 // Resolve current unit & next qpos after store_q (qv dead,
                 // qk_warp running, before store_o STGs).
