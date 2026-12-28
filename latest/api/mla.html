@@ -904,8 +904,12 @@ first; <code class="docutils literal notranslate"><span class="pre">W</span></co
 <li><p><strong>swa_lengths</strong> (<em>torch.Tensor</em>) – [T] int32 valid SWA rows per token.</p></li>
 <li><p><strong>c128_k_cache</strong> (<em>torch.Tensor</em>) – Compressed cache, same layout as <code class="docutils literal notranslate"><span class="pre">swa_k_cache</span></code>.</p></li>
 <li><p><strong>c128_indices</strong> (<em>torch.Tensor</em>) – [T, Wc] or [T, 1, Wc] int32 contiguous row ids, oldest
-first, <code class="docutils literal notranslate"><span class="pre">Wc</span></code> in [1, 2^29].  A negative id is an empty row, so
-rows past the extend tokens may keep their -1 padding.</p></li>
+first, <code class="docutils literal notranslate"><span class="pre">Wc</span></code> in [1, 2^29].  A single-slot empty history
+(<code class="docutils literal notranslate"><span class="pre">c128_lengths</span> <span class="pre">==</span> <span class="pre">1</span></code> with a negative or out-of-pool first id,
+including <code class="docutils literal notranslate"><span class="pre">-1</span></code> padding rows) is normalized to length 0 so no
+compressed block participates in attention.  Mid-prefix invalid
+ids when <code class="docutils literal notranslate"><span class="pre">c128_lengths</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> are zero-filled rather than
+masked out.</p></li>
 <li><p><strong>c128_lengths</strong> (<em>torch.Tensor</em>) – [T] int32 valid compressed rows per token.</p></li>
 <li><p><strong>attn_sink</strong> (<em>torch.Tensor</em><em> | </em><em>None</em>) – Optional [64] float32 per-head sink logits.</p></li>
 <li><p><strong>softmax_scale</strong> (<em>float</em>) – Scale of <code class="docutils literal notranslate"><span class="pre">q</span> <span class="pre">k^T</span></code>.</p></li>
