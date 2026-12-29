@@ -753,23 +753,18 @@ natural [4096, 16] uint8 rows from
 <code class="docutils literal notranslate"><span class="pre">group_wise_quant(use_swizzle=False)</span></code> for “w8a8-mxfp8” and
 “w4a8-mxfp4”.</p></li>
 <li><p><strong>latent_down_weight</strong> (<em>Tensor</em>) – Latent down-projection weight in the
-kernel layout, shape [2048, 4096], dtype float8_e4m3fn.
-Quantize it in this layout and pass it directly.</p></li>
-<li><p><strong>latent_down_weight_scale</strong> (<em>Tensor</em>) – Scales of
+kernel layout, shape [2048, 4096], dtype float8_e4m3fn or bfloat16.</p></li>
+<li><p><strong>latent_down_weight_scale</strong> (<em>Tensor</em><em> or </em><em>None</em>) – Scales of
 <code class="docutils literal notranslate"><span class="pre">latent_down_weight</span></code>: shape [16, 32] and dtype float32 for
 “w8a8-blockwise”, or a [2048, 128] uint8 table for “w8a8-mxfp8”
 and “w4a8-mxfp4” — plain rows from
 <code class="docutils literal notranslate"><span class="pre">group_wise_quant(use_swizzle=False)</span></code>, or the SfAtom table from
-<code class="docutils literal notranslate"><span class="pre">use_swizzle=True</span></code> when <code class="docutils literal notranslate"><span class="pre">latent_use_swizzle</span></code> is set.</p></li>
-<li><p><strong>latent_up_weight</strong> (<em>Tensor</em>) – [4096, 2048] float8_e4m3fn latent up
-weight.</p></li>
-<li><p><strong>latent_up_weight_scale</strong> (<em>Tensor</em>) – Scales of <code class="docutils literal notranslate"><span class="pre">latent_up_weight</span></code>,
-following the latent recipe of <code class="docutils literal notranslate"><span class="pre">quant_mode</span></code>: shape [32, 16] and
-dtype float32 (powers of two) for “w8a8-blockwise”; shape
-[4096, 64] and dtype uint8 (UE8M0, one per row per 32 columns) for
-“w8a8-mxfp8” and “w4a8-mxfp4”, plain row-major as from
-<code class="docutils literal notranslate"><span class="pre">group_wise_quant(use_swizzle=False)</span></code> or the SfAtom table when
-<code class="docutils literal notranslate"><span class="pre">latent_use_swizzle</span></code> is set.</p></li>
+<code class="docutils literal notranslate"><span class="pre">use_swizzle=True</span></code> when <code class="docutils literal notranslate"><span class="pre">latent_use_swizzle</span></code> is set. Required
+for float8 weights and None for bfloat16.</p></li>
+<li><p><strong>latent_up_weight</strong> (<em>Tensor</em>) – Latent up-projection weight in the kernel
+layout, shape [4096, 2048], dtype float8_e4m3fn or bfloat16.</p></li>
+<li><p><strong>latent_up_weight_scale</strong> (<em>Tensor</em><em> or </em><em>None</em>) – Quantization scales; required
+for float8 weights and None for bfloat16.</p></li>
 <li><p><strong>norm_weight</strong> (<em>Tensor</em>) – [2048] bfloat16 RMSNorm weight.</p></li>
 <li><p><strong>correction_bias</strong> (<em>Tensor</em><em> or </em><em>None</em>) – [512] float32 CUDA router bias
 (<code class="docutils literal notranslate"><span class="pre">e_score_correction_bias</span></code>). It is added to each expert’s score
