@@ -386,6 +386,13 @@ __global__ void __launch_bounds__(PrefillBn64Config::kNumThreads, 1, 1)
 
                     // 4) k_c[256:512] (16 x 256 bf16 = 8 KB per warp ->
                     // tiles 4..7)
+                    if (num_b == 1) {
+                        if (nz_tok > 0) {
+                            smem.bar_epi_smem_done.wait(((nz_tok - 1) & 1) !=
+                                                        0);
+                        }
+                        smem.bar_q_utccp.wait((nz_tok & 1) != 0);
+                    }
                     if (cnt_st > 0) {
                         smem.bar_kv_empty_1[st].wait(prev_ph);
                     }

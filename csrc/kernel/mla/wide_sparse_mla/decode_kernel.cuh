@@ -314,14 +314,15 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                                     kKvHint);
                         cur_r4 = nxt_r4;
                     }
+                    if (!waited_q && b == num_b - 1) {
+                        smem.bar_q_utccp.wait(job.tok_phase);
+                        waited_q = true;
+                    }
                     smem.bar_raw_ready[st].arrive_and_expect_tx(
                         kBlockTopk * kRawCSmemStride);
                     smem.bar_coord_free[ist].arrive();
                     r.step();
                     r_idx.step();
-                }
-                if (!waited_q) {
-                    smem.bar_q_utccp.wait(job.tok_phase);
                 }
             });
 
@@ -371,14 +372,15 @@ __global__ void __launch_bounds__(DecodeConfig::kNumThreads, 1, 1)
                                         64, cur_r4, kKvHint);
                                     cur_r4 = nxt_r4;
                                 }
+                                if (!waited_q && b == num_b - 1) {
+                                    smem.bar_q_utccp.wait(job.tok_phase);
+                                    waited_q = true;
+                                }
                                 smem.bar_zr_ready[st].arrive_and_expect_tx(
                                     kBlockTopk * kDimR * sizeof(bf16));
                                 smem.bar_coord_free[ist].arrive();
                                 r.step();
                                 r_idx.step();
-                            }
-                            if (!waited_q) {
-                                smem.bar_q_utccp.wait(job.tok_phase);
                             }
                         });
                 }

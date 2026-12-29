@@ -29,6 +29,60 @@
 
 namespace halops {
 
+namespace {
+
+struct LowrankRowLayout {
+    int64_t rows = 0;
+    int64_t row_elems = 0;
+    int64_t row_stride_bytes = 0;
+    uintptr_t ptr_addr = 0;
+    bool flattenable = false;
+};
+
+LowrankRowLayout extract_lowrank_row_layout(const torch::Tensor& t) {
+    LowrankRowLayout out{};
+    const int64_t ndim = t.dim();
+    if (ndim < 2 || t.stride(-1) != 1) return out;
+    out.row_elems = t.size(-1);
+    out.ptr_addr = reinterpret_cast<uintptr_t>(t.data_ptr());
+
+    int64_t rows = 1;
+    bool has_row_stride = false;
+    int64_t row_stride_elems = 0;
+    int64_t expected_stride = 0;
+    bool flattenable = true;
+
+    for (int64_t d = ndim - 2; d >= 0; --d) {
+        const int64_t sz = t.size(d);
+        if (sz == 0) {
+            out.rows = 0;
+            out.flattenable = true;
+            return out;
+        }
+        rows *= sz;
+        if (sz == 1) continue;
+        const int64_t st = t.stride(d);
+        if (!has_row_stride) {
+            row_stride_elems = st;
+            expected_stride = st * sz;
+            has_row_stride = true;
+        } else if (st != expected_stride) {
+            flattenable = false;
+        } else {
+            expected_stride *= sz;
+        }
+    }
+    if (!has_row_stride) {
+        row_stride_elems = t.stride(ndim - 2);
+    }
+    out.rows = rows;
+    out.row_stride_bytes = row_stride_elems * t.element_size();
+    out.flattenable = flattenable;
+    return out;
+}
+
+}  // namespace
+
 torch::Tensor DecodeWideSparseMlaLegacy132B(
     const torch::Tensor& q, const torch::Tensor& kv_cache,
     const torch::Tensor& lowrank_cache, const torch::Tensor& indices,
@@ -55,18 +109,23 @@ torch::Tensor DecodeWideSparseMla(
                         lowrank_cache.scalar_type() == torch::kFloat8_e4m3fn);
     if (fp8_z && lowrank_cache.is_cuda() && lowrank_cache.dim() >= 2 &&
         lowrank_cache.stride(-1) == 1) {
-        const int64_t z_row_elems = lowrank_cache.size(-1);
-        const int64_t z_rows =
-            lowrank_cache.numel() / std::max<int64_t>(1, z_row_elems);
-        if (z_rows > 0) {
-            const torch::Tensor z_2d =
-                lowrank_cache.reshape({z_rows, z_row_elems});
-            const int64_t z_stride_bytes = z_2d.stride(0) * z_2d.element_size();
-            const uintptr_t z_ptr_addr =
-                reinterpret_cast<uintptr_t>(z_2d.data_ptr());
+        const LowrankRowLayout z_layout =
+            extract_lowrank_row_layout(lowrank_cache);
+        if (z_layout.rows > 0) {
+            TORCH_CHECK(
+                z_layout.flattenable,
+                "lowrank_cache outer dimensions must be flattenable without "
+                "copy");
+            if (z_layout.row_elems >= WideMlaDims::kFp8LowrankBytes) {
+                TORCH_CHECK(
+                    z_layout.row_stride_bytes >= WideMlaDims::kFp8LowrankBytes,
+                    "FP8 lowrank_cache must have >= 132 bytes per row with "
+                    "4-byte aligned base pointer and row stride >= 132 bytes");
+            }
             const bool aligned_144b =
-                (z_stride_bytes >= WideMlaDims::kRawZRowBytes) &&
-                (z_ptr_addr % 16 == 0) && (z_stride_bytes % 16 == 0);
+                (z_layout.row_stride_bytes >= WideMlaDims::kRawZRowBytes) &&
+                (z_layout.ptr_addr % 16 == 0) &&
+                (z_layout.row_stride_bytes % 16 == 0);
             if (!aligned_144b) {
                 return DecodeWideSparseMlaLegacy132B(
                     q, kv_cache, lowrank_cache, indices, softmax_scale,
@@ -97,14 +156,15 @@ torch::Tensor DecodeWideSparseMla(
                     lowrank_cache.dim() >= 2 && lowrank_cache.stride(-1) == 1,
                 "lowrank_cache must be on the same CUDA device with contiguous "
                 "last dim");
-    const int64_t z_row_elems = lowrank_cache.size(-1);
-    const int64_t z_rows =
-        lowrank_cache.numel() / std::max<int64_t>(1, z_row_elems);
-    TORCH_CHECK(z_rows == num_pool,
+    const LowrankRowLayout z_layout = extract_lowrank_row_layout(lowrank_cache);
+    TORCH_CHECK(
+        z_layout.flattenable,
+        "lowrank_cache outer dimensions must be flattenable without copy");
+    TORCH_CHECK(z_layout.rows == num_pool,
                 "lowrank_cache row count must match kv_cache row count");
-    const torch::Tensor z_2d = lowrank_cache.reshape({num_pool, z_row_elems});
-    const int64_t z_stride_bytes = z_2d.stride(0) * z_2d.element_size();
-    const uintptr_t z_ptr_addr = reinterpret_cast<uintptr_t>(z_2d.data_ptr());
+    const int64_t z_row_elems = z_layout.row_elems;
+    const int64_t z_stride_bytes = z_layout.row_stride_bytes;
+    const uintptr_t z_ptr_addr = z_layout.ptr_addr;
 
     LowrankMode lowrank_mode = LowrankMode::kBf16;
     if (fp8_z) {
@@ -116,11 +176,14 @@ torch::Tensor DecodeWideSparseMla(
                     "(e.g. pad to 144 bytes/row)");
         lowrank_mode = LowrankMode::kFp8;
     } else {
-        TORCH_CHECK(lowrank_cache.scalar_type() == torch::kBFloat16 &&
-                        z_row_elems == WideMlaDims::kDimLowrank &&
-                        z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
-                    "BF16 lowrank_cache must be bfloat16 with last dim 128 and "
-                    "16-byte aligned base pointer and row stride");
+        TORCH_CHECK(
+            lowrank_cache.scalar_type() == torch::kBFloat16 &&
+                z_row_elems == WideMlaDims::kDimLowrank &&
+                z_stride_bytes >= WideMlaDims::kDimLowrank *
+                                      static_cast<int64_t>(sizeof(bf16)) &&
+                z_ptr_addr % 16 == 0 && z_stride_bytes % 16 == 0,
+            "BF16 lowrank_cache must be bfloat16 with last dim 128 and "
+            "16-byte aligned base pointer and row stride");
         lowrank_mode = LowrankMode::kBf16;
     }
 
@@ -223,15 +286,15 @@ torch::Tensor DecodeWideSparseMla(
     if (lowrank_mode == LowrankMode::kBf16) {
         params.tmap_z = CreateTmaDesc<2, __nv_bfloat16>(
             "decode_wide_sparse_mla.z",
-            reinterpret_cast<const __nv_bfloat16*>(z_2d.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(lowrank_cache.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kDimLowrank),
              static_cast<uint64_t>(num_pool)},
-            {static_cast<uint64_t>(z_2d.stride(0) * sizeof(bf16))}, {64u, 1u},
+            {static_cast<uint64_t>(z_stride_bytes)}, {64u, 1u},
             /*use_swizzle=*/true, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
     } else {
         params.tmap_z = CreateTmaDesc<2, uint32_t>(
             "decode_wide_sparse_mla.z_raw",
-            reinterpret_cast<const uint32_t*>(z_2d.data_ptr()),
+            reinterpret_cast<const uint32_t*>(lowrank_cache.data_ptr()),
             {static_cast<uint64_t>(WideMlaDims::kFp8LowrankBytes / 4),
              static_cast<uint64_t>(num_pool)},
             {static_cast<uint64_t>(z_stride_bytes)},

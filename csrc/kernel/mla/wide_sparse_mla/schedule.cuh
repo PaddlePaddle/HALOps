@@ -121,7 +121,8 @@ CUTE_DEVICE void for_each_tok(const Params& params, int cta_id, int g_start,
                            ? max(0, min(__ldg(params.topk_len_ptr + phys_tok),
                                         params.K))
                            : params.K;
-            const int eff_blocks = (topk_len + kTileTopk - 1) / kTileTopk;
+            const int eff_blocks =
+                (topk_len > 0) ? ((topk_len - 1) / kTileTopk + 1) : 0;
             end_b = max(start_b, min(raw_end_b, eff_blocks));
         } else {
             topk_len =

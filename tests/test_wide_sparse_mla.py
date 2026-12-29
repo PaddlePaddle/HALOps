@@ -445,6 +445,8 @@ def test_gather_unpack_lowrank_128(src_mode, use_row_map):
         ("bad_z_fp8_align", "4-byte aligned"),
         ("bad_z_fp8_stride_small", "row stride >= 132 bytes"),
         ("bad_z_fp8_stride_zero", "row stride >= 132 bytes"),
+        ("bad_z_fp8_stride_zero_4d", "row stride >= 132 bytes"),
+        ("bad_z_outer_noncontig", "flattenable without copy"),
         ("bad_indices_dtype", "indices must be contiguous int32"),
         ("bad_sink_shape", "attn_sink must be contiguous float32"),
     ],
@@ -475,6 +477,10 @@ def test_decode_wide_sparse_mla_invalid_inputs(case, match):
         z = torch.zeros(64 * 144, dtype=torch.uint8).as_strided((64, 132), (128, 1))
     elif case == "bad_z_fp8_stride_zero":
         z = torch.zeros(1, 144, dtype=torch.uint8).expand(64, 144)
+    elif case == "bad_z_fp8_stride_zero_4d":
+        z = torch.zeros(1, 1, 1, 144, dtype=torch.uint8).expand(1, 64, 1, 144)
+    elif case == "bad_z_outer_noncontig":
+        z = torch.zeros(16, 2, 4, 144, dtype=torch.uint8)[:, 1, :, :]
     elif case == "bad_indices_dtype":
         idx = idx.long()
     elif case == "bad_sink_shape":
@@ -820,10 +826,11 @@ def _alloc_vmm_guarded_u8(num_bytes: int, align: int = 16):
     prop.location = _CUmemLocation(1, dev)  # CU_MEM_LOCATION_TYPE_DEVICE
 
     gran = ctypes.c_size_t(0)
-    assert (
+    if (
         libcuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0)
-        == 0
-    ), "CUDA VMM API unavailable"
+        != 0
+    ):
+        pytest.skip("CUDA VMM not supported in this environment")
     g = gran.value
     mapped = ((num_bytes + g - 1) // g) * g
     total_va = mapped + g
@@ -1018,3 +1025,86 @@ def test_decode_wide_sparse_mla_fp8_144b_vmm_guard_pool_top(
             clean_z()
         if clean_kv is not None:
             clean_kv()
+
+
+def test_decode_wide_sparse_mla_fp8_dispatch_alignment_and_4d_singleton():
+    """Verify non-16B-aligned >=144B rows fall back to legacy and N=1 4D 144B slices work."""
+    n_pool, t_len, k_width = 64, 4, 64
+    kv_u8, k_c_ref, k_rope_ref = _make_fp8_kv_cache(n_pool)
+    z_144, z_ref = _make_fp8_lowrank_cache(n_pool, dtype=torch.uint8, row_bytes=144)
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    indices = torch.randint(0, n_pool, (t_len, k_width), dtype=torch.int32)
+    ref = _reference_wide_sparse_mla(q, k_c_ref, z_ref, k_rope_ref, indices, SCALE)
+
+    # 144B stride with +4B base pointer offset (4B-aligned, non-16B-aligned -> legacy)
+    raw = torch.zeros(n_pool * 144 + 16, dtype=torch.uint8)
+    z_unaligned_ptr = raw[4 : 4 + n_pool * 144].view(n_pool, 144)
+    z_unaligned_ptr.copy_(z_144)
+    out_ptr = decode_wide_sparse_mla(q, kv_u8, z_unaligned_ptr, indices, SCALE)
+    torch.testing.assert_close(out_ptr, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    # 16B base pointer with 148B row stride (%4 == 0, %16 != 0 -> legacy)
+    z_148 = torch.zeros(n_pool, 148, dtype=torch.uint8)
+    z_148[:, :132].copy_(z_144[:, :132])
+    out_148 = decode_wide_sparse_mla(q, kv_u8, z_148, indices, SCALE)
+    torch.testing.assert_close(out_148, ref, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+    # N_pool == 1 with 4D sliced 144B layout (keeps physical 144B stride without reshape collapse)
+    kv_1, kc_1, kr_1 = _make_fp8_kv_cache(1)
+    z_1, z1_ref = _make_fp8_lowrank_cache(1, dtype=torch.uint8, row_bytes=144)
+    idx_1 = torch.zeros((2, 32), dtype=torch.int32)
+    q_1 = q[:2]
+    ref_1 = _reference_wide_sparse_mla(q_1, kc_1, z1_ref, kr_1, idx_1, SCALE)
+    out_1 = decode_wide_sparse_mla(
+        q_1, kv_1, z_1.view(1, 1, 1, 144)[..., :132], idx_1, SCALE
+    )
+    torch.testing.assert_close(out_1, ref_1, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL)
+
+
+def test_consecutive_single_block_barrier_regression():
+    """Verify consecutive num_b==1 tokens on a single CTA across BN64, BN32, and Decode."""
+    torch.manual_seed(31)
+    t_len, n_kv = 4, 256
+    q = torch.randn(t_len, HEADS, D_QK, dtype=torch.bfloat16) * 0.5
+    sink = torch.randn(HEADS, dtype=torch.float32) * 0.3
+
+    # BN64 prefill: T=4, K=64, max_ctas=1 -> 4 consecutive num_b==1 jobs on 1 CTA
+    k_c = torch.randn(n_kv, D_NOPE, dtype=torch.bfloat16) * 0.5
+    k_z = torch.randn(n_kv, D_LOWRANK, dtype=torch.bfloat16) * 0.5
+    k_r = torch.randn(n_kv, D_ROPE, dtype=torch.bfloat16) * 0.5
+    idx64 = torch.randint(0, n_kv, (t_len, 64), dtype=torch.int32)
+    ref64 = _reference_wide_sparse_mla(q, k_c, k_z, k_r, idx64, SCALE, attn_sink=sink)
+    out64 = prefill_wide_sparse_mla(
+        q, k_c, k_z, k_r, idx64, SCALE, attn_sink=sink, max_ctas=1
+    )
+    torch.testing.assert_close(out64, ref64, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+    # BN32 prefill (K=32 < 64): T=4, K=32, max_ctas=1 -> 4 consecutive num_b==1 jobs
+    idx32 = torch.randint(0, n_kv, (t_len, 32), dtype=torch.int32)
+    ref32 = _reference_wide_sparse_mla(q, k_c, k_z, k_r, idx32, SCALE, attn_sink=sink)
+    out32 = prefill_wide_sparse_mla(
+        q, k_c, k_z, k_r, idx32, SCALE, attn_sink=sink, max_ctas=1
+    )
+    torch.testing.assert_close(out32, ref32, atol=WIDE_BF16_ATOL, rtol=WIDE_BF16_RTOL)
+
+    # Decode (FP8 144B & BF16): T=4, K=32, max_ctas=1 -> 4 consecutive num_b==1 jobs
+    kv_u8, kc_d, kr_d = _make_fp8_kv_cache(n_kv)
+    z_144, kz_d = _make_fp8_lowrank_cache(n_kv, dtype=torch.uint8, row_bytes=144)
+    ref_d_fp8 = _reference_wide_sparse_mla(
+        q, kc_d, kz_d, kr_d, idx32, SCALE, attn_sink=sink
+    )
+    out_d_fp8 = decode_wide_sparse_mla(
+        q, kv_u8, z_144, idx32, SCALE, attn_sink=sink, max_ctas=1
+    )
+    torch.testing.assert_close(
+        out_d_fp8, ref_d_fp8, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL
+    )
+    ref_d_bf16 = _reference_wide_sparse_mla(
+        q, kc_d, k_z, kr_d, idx32, SCALE, attn_sink=sink
+    )
+    out_d_bf16 = decode_wide_sparse_mla(
+        q, kv_u8, k_z, idx32, SCALE, attn_sink=sink, max_ctas=1
+    )
+    torch.testing.assert_close(
+        out_d_bf16, ref_d_bf16, atol=WIDE_FP8_ATOL, rtol=WIDE_FP8_RTOL
+    )

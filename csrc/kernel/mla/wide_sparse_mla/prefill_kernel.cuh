@@ -89,14 +89,15 @@ CUTE_DEVICE void run_prefill_kc_tma_warp(const PrefillParams& params,
                     }
                     cur_r4 = nxt_r4;
                 }
+                if (!waited_q && b == num_b - 1) {
+                    smem.bar_q_utccp.wait(job.tok_phase);
+                    waited_q = true;
+                }
                 bar_kc_ready[st].arrive_and_expect_tx(kBlockTopk * 256 *
                                                       sizeof(bf16));
                 smem.bar_coord_free[ist].arrive();
                 r.step();
                 r_idx.step();
-            }
-            if (!waited_q) {
-                smem.bar_q_utccp.wait(job.tok_phase);
             }
         });
 }
@@ -368,6 +369,10 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                                     kr_dst + row * 64, 0, cur_r4, kNormalHint);
                                 cur_r4 = nxt_r4;
                             }
+                            if (!waited_q && b == num_b - 1) {
+                                smem.bar_q_utccp.wait(job.tok_phase);
+                                waited_q = true;
+                            }
                             smem.bar_zr_ready[st].arrive_and_expect_tx(
                                 kBlockTopk * (kDimR + kDimRope) * sizeof(bf16));
                         }
@@ -375,9 +380,6 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                         cur_idx = next_idx;
                         r.step();
                         r_idx.step();
-                    }
-                    if (!waited_q) {
-                        smem.bar_q_utccp.wait(job.tok_phase);
                     }
                 });
         }
