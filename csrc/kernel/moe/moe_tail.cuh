@@ -43,12 +43,11 @@ struct OutputChunkLayout {
 template <typename Dims>
 struct TailGeometryT {
     using Config = typename Dims::KernelConfig;
-    using WeightQuant =
-        QuantSpec<Dims::kQuantConfig.kTailQuant, Dims::kQuantConfig.kBlockSize>;
-    static constexpr bool kMxfp8 =
-        Dims::kQuantConfig.kTailQuant == QuantMethod::kMXFP8;
+    using WeightQuant = QuantSpec<Dims::kQuantConfig.kLatentQuant,
+                                  Dims::kQuantConfig.kBlockSize>;
     using ElementWeight = typename WeightQuant::ElementType;
     using ElementScale = typename WeightQuant::ScaleType;
+    static constexpr int kElementBytes = sizeof(ElementWeight);
     static constexpr int kTpSize = Config::kTpSize;
     static constexpr int kMaxTokens = static_cast<int>(Dims::kNumTokens);
     static constexpr int kTokensPerGroup = Config::kTailTokensPerGroup;
@@ -60,10 +59,12 @@ struct TailGeometryT {
 
     static constexpr std::uint32_t kNumCtas =
         (kMaxTokens / kTokensPerGroup) * kCtasPerGroup;
+    // Two parity buffers each for the latent and output AllReduces.
     static constexpr std::int64_t kSlotRegionBytes =
-        std::int64_t(2) * 2 * kTpSize * kMaxTokens * kHiddenSize * 2;
+        static_cast<std::int64_t>(4) * kTpSize * kMaxTokens * kHiddenSize *
+        sizeof(DataType::ElementOut);
     static constexpr std::int64_t kXbufRegionBytes =
-        std::int64_t(2) * kMaxTokens * kLatentSize * 2;
+        static_cast<std::int64_t>(2) * kMaxTokens * kLatentSize * 2;
 
     // Output chunk layout and Round-A geometry.
     using Chunks = OutputChunkLayout<kHiddenSize, kTpSize, kCtasPerGroup>;
@@ -83,7 +84,10 @@ struct TailGeometryT {
                     : kHiddenRows;
     static constexpr int kNumHiddenTiles = kHiddenRows / kHiddenTileRows;
     static constexpr int kNumStageBuffers =
-        kTpSize == 1 || kNumHiddenTiles < 2 ? kNumHiddenTiles : 2;
+        (kTpSize == 1 && WeightQuant::kMethod != QuantMethod::kNone) ||
+                kNumHiddenTiles < 2
+            ? kNumHiddenTiles
+            : 2;
     static constexpr int kHiddenMmaTiles = kHiddenTileRows / 16;
     static constexpr int kKSplitCount =
         kHiddenMmaTiles >= static_cast<int>(kWarps)
@@ -97,18 +101,26 @@ struct TailGeometryT {
     // Round-B K/scale decomposition.
     static constexpr int kSuperBlocksPerKChunk =
         Config::kTailSuperBlocksPerKChunk;
-    static constexpr int kKSuperBlockSize = kTpSize == 1 ? 32 : 64;
+    static constexpr int kKSuperBlockSize =
+        kTpSize == 1 && WeightQuant::kMethod != QuantMethod::kNone ? 32 : 64;
     static constexpr int kScaleBlock =
-        static_cast<int>(WeightQuant::kBlockSize);
+        WeightQuant::kMethod == QuantMethod::kNone
+            ? 32
+            : static_cast<int>(WeightQuant::kBlockSize);
     static constexpr int kXPad = Config::kTailXPad;
     static constexpr int kKAlignment =
         kKSplitCount * kSuperBlocksPerKChunk * kKSuperBlockSize;
     static constexpr int kPaddedLatentSize =
         (kLatentSize + kKAlignment - 1) / kKAlignment * kKAlignment;
     static constexpr int kXStride = kPaddedLatentSize + kXPad;
-    static constexpr int kScaleCols = kLatentSize / kScaleBlock;
+    static constexpr int kScaleCols = WeightQuant::kMethod == QuantMethod::kNone
+                                          ? 0
+                                          : kLatentSize / kScaleBlock;
     static constexpr int kSfAtomGroups = (kScaleCols + 3) / 4 * 4;
     static constexpr int kStageLd = kPaddedLatentSize;
+    static constexpr int kWStride = kStageLd + kWStagePad;
+    static constexpr int kWStrideBytes = kWStride * kElementBytes;
+    static constexpr int kWRowBytes = kLatentUpLd * kElementBytes;
     static constexpr bool kSfBulk = kPaddedLatentSize == kLatentSize;
 
     // Shared-memory layout.
@@ -120,7 +132,8 @@ struct TailGeometryT {
     static constexpr std::uint32_t kSmemWStage = 0;
     static constexpr std::uint32_t kStageBufferBytes =
         static_cast<std::uint32_t>(
-            stage_smem_bytes<kHiddenTileRows, kStageLd, kWStagePad>());
+            stage_smem_bytes<kHiddenTileRows, kStageLd, kWStagePad,
+                             kElementBytes>());
     static constexpr std::uint32_t kSmemWStageBytes =
         kStage == 0 ? 0u : kNumStageBuffers * kStageBufferBytes;
     static constexpr std::uint32_t kSmemWBar =
@@ -128,45 +141,34 @@ struct TailGeometryT {
     static constexpr std::uint32_t kSmemSf =
         align_up(kSmemWBar + 8u * kNumStageBuffers, 16);
     static constexpr std::uint32_t kSmemSfBytes =
-        kMxfp8
+        WeightQuant::kMethod == QuantMethod::kMXFP8
             ? static_cast<std::uint32_t>(kHiddenRows) * (kPaddedLatentSize / 32)
             : 0u;
     static constexpr std::uint32_t kSmemX =
         align_up(kSmemSf + kSmemSfBytes, 16);
-    static constexpr std::uint32_t kSmemWarp =
-        align_up(kSmemX + std::uint32_t(kTokensPerGroup * kXStride) * 2, 16);
+    static constexpr std::uint32_t kSmemWarp = align_up(
+        kSmemX + static_cast<std::uint32_t>(kTokensPerGroup * kXStride) * 2,
+        16);
     static constexpr std::uint32_t kSmemPart =
         align_up(kSmemWarp + kWarps * 4, 16);
-    static constexpr std::uint32_t kSmemCol = align_up(
-        kSmemPart +
-            std::uint32_t(kKSplitCount * kTokensPerGroup * kHiddenRows) * 4,
-        16);
+    static constexpr std::uint32_t kSmemCol =
+        align_up(kSmemPart + static_cast<std::uint32_t>(
+                                 kKSplitCount * kTokensPerGroup * kHiddenRows) *
+                                 4,
+                 16);
     static constexpr std::uint32_t kSmemBytes = align_up(
-        kSmemCol + std::uint32_t(kTokensPerGroup * kHiddenRows) * 4, 128);
+        kSmemCol +
+            static_cast<std::uint32_t>(kTokensPerGroup * kHiddenRows) * 4,
+        128);
 
-    static_assert(kHiddenSize % kElementsPerVector == 0 &&
-                      (kMxfp8 || kHiddenSize % kScaleBlock == 0),
-                  "hidden size must be 16B-vector aligned and, for block-wise "
-                  "FP8, a multiple "
-                  "of the scale block");
-    static_assert(kLatentSize <= kHiddenSize && kLatentSize % kScaleBlock == 0,
-                  "latent size must fit in hidden-size mailbox slots and be a "
-                  "multiple of the "
-                  "latent_up scale block (block-wise FP8: 128, MXFP8: 32)");
-    static_assert(
-        kMxfp8
-            ? (kScaleBlock == 32 && kKSuperBlockSize % kScaleBlock == 0)
-            : (kScaleBlock == 128 &&
-               kSuperBlocksPerKChunk % (kScaleBlock / kKSuperBlockSize) == 0),
-        "K splits must satisfy the quantization scale alignment");
+    static_assert(WeightQuant::kMethod == QuantMethod::kNone ||
+                      kLatentSize % kScaleBlock == 0,
+                  "latent size must be a multiple of the scale block size");
     static_assert(kHiddenRows % kHiddenTileRows == 0 &&
                       kHiddenTileRows % 16 == 0,
                   "passes must tile the CTA's rows in mma M tiles");
     static_assert(kMaxTokens % kTokensPerGroup == 0,
                   "tail groups tile the token capacity");
-    static_assert(kThreads == static_cast<int>(WarpRole::kCalcWarpCount *
-                                               WarpRole::kThreadsPerWarp),
-                  "the tail runs on exactly the calc warps");
 };
 
 template <typename Dims>

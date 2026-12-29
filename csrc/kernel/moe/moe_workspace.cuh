@@ -81,6 +81,10 @@ struct LatentScaleImage<Dims, true> {
 
     alignas(16) Element data[kNumSlots][kSfAtomBytes];
 
+    __device__ __forceinline__ Element* row(std::uint32_t slot) {
+        return data[slot];
+    }
+
     __device__ __forceinline__ Element* slab(std::uint32_t slot) {
         return data[slot];
     }
@@ -105,12 +109,6 @@ struct LatentDownOutput {
 
     static constexpr std::uint32_t kDataBytes = sizeof(data);
     static constexpr std::uint32_t kScaleBytes = sizeof(scale);
-
-    __device__ __forceinline__ void store_cell(std::uint32_t chunk,
-                                               std::uint32_t row,
-                                               uint4 const& bytes) {
-        *reinterpret_cast<uint4*>(&data[chunk][row][0]) = bytes;
-    }
 
     __device__ __forceinline__ void clear_pad_row(std::uint32_t chunk) {
         *reinterpret_cast<uint4*>(&data[chunk][kNumRows][0]) =

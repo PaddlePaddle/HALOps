@@ -515,6 +515,12 @@ struct QuantizedActivationSmem {
     alignas(128) ScaleArray scale;
 };
 
+template <std::uint32_t NumSlots, std::uint32_t TileShapeN,
+          std::uint32_t TileShapeK, std::uint32_t GemmN, std::uint32_t GemmK,
+          std::uint32_t QuantBlock>
+struct QuantizedActivationSmem<NumSlots, TileShapeN, TileShapeK, GemmN, GemmK,
+                               QuantBlock, QuantMethod::kNone> {};
+
 template <typename GemmTraits>
 struct RouterSmem {
     ActivationSmem<GemmTraits::kNumInputSlots, GemmTraits::kTileShapeN,
@@ -567,10 +573,6 @@ struct LatentDownSmem {
     alignas(
         16) DataType::ElementA act_out[kNumOutChunks][kNumOutRows][kOutChunkK];
     alignas(16) float token_amax[kNumOutRows];
-
-    static constexpr std::uint32_t kNumOutGroups =
-        GemmTraits::kTileShapeM / 32u;
-    alignas(16) float token_group_amax[kNumOutRows][kNumOutGroups];
 
     alignas(16) float splited_mma_out[GemmTraits::kTileShapeM]
                                      [GemmTraits::kTileShapeN];

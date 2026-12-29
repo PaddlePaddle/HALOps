@@ -86,26 +86,23 @@ struct LatentDownGemmTraits {
     static constexpr std::uint32_t kTileShapeN = Dims::kNumTokens;
     static constexpr std::uint32_t kNumTilesN = kGemmN / kTileShapeN;
 
-    static constexpr bool kUseSplitK = Dims::KernelConfig::kLatentDownUseSplitK;
-
-    static constexpr std::uint32_t kNumSplits =
-        kUseSplitK ? kNumCtas / ((kGemmM / 128u) * kNumTilesN) : 1u;
-    static_assert(!kUseSplitK ||
-                      kNumCtas % ((kGemmM / 128u) * kNumTilesN) == 0u,
-                  "the split groups must divide the CTAs");
+    // A 32 KiB weight tile at K=256 covers 64 BF16 or 128 FP8 rows.
+    static constexpr std::uint32_t kNumSplits = [] {
+        if constexpr (!Dims::KernelConfig::kLatentDownUseSplitK) return 1u;
+        constexpr std::uint32_t kTileM = 128u / sizeof(MmaElement);
+        constexpr auto kNumTiles = cute::ceil_div(kGemmM, kTileM) * kNumTilesN;
+        return kNumCtas % kNumTiles == 0u ? kNumCtas / kNumTiles : 1u;
+    }();
 
     using GemmShape = GemmTileShape<kGemmM, kGemmN, kGemmK, kTileShapeN,
                                     kNumCtas / kNumSplits, /*UseUmma=*/true>;
-
-    static constexpr std::uint32_t kTileShapeM =
-        kUseSplitK ? 128u : GemmShape::kTileShapeM;
+    static constexpr std::uint32_t kTileShapeM = GemmShape::kTileShapeM;
     static constexpr std::uint32_t kTileShapeK = GemmShape::kTileShapeK;
-    using TileShape =
-        cute::Shape<cute::Int<kTileShapeM>, cute::Int<kTileShapeN>,
-                    cute::Int<kTileShapeK>>;
-
-    static constexpr std::uint32_t kNumTilesM = kGemmM / kTileShapeM;
+    static constexpr std::uint32_t kNumTilesM = GemmShape::kNumTilesM;
     static constexpr std::uint32_t kNumTilesK = GemmShape::kNumTilesK;
+    static_assert(kNumTilesK % kNumSplits == 0u,
+                  "K tiles must divide evenly across splits");
+    using TileShape = typename GemmShape::TileShape;
 
     static constexpr std::uint32_t kClusterSize = cute::max(
         (OutputQuant::kBlockSize + kTileShapeM - 1) / kTileShapeM, kNumSplits);
@@ -113,9 +110,14 @@ struct LatentDownGemmTraits {
     using MmaCore = moe::UmmaCore<WeightQuant, InputQuant, float, TileShape>;
 
     static constexpr std::uint32_t kNumAccSlots =
-        MmaCore::kUseBlockscaled ? 1 : Dims::KernelConfig::kNumAccSlots;
+        (MmaCore::kUseBlockscaled || Dims::KernelConfig::kLatentUseBfloat16)
+            ? 1u
+            : Dims::KernelConfig::kNumAccSlots;
     static constexpr std::uint32_t kMaxWeightSlots =
-        (128u * 1024u) / (kTileShapeM * kTileShapeK);
+        WeightQuant::kMethod == QuantMethod::kNone
+            ? (216u * 1024u) / (MmaCore::kWeightTileBytes +
+                                kTileShapeN * kTileShapeK * sizeof(MmaElement))
+            : (128u * 1024u) / MmaCore::kWeightTileBytes;
     static constexpr std::uint32_t kNumWeightSlots =
         Dims::KernelConfig::kNumLatentDownWeightSlots < kMaxWeightSlots
             ? Dims::KernelConfig::kNumLatentDownWeightSlots

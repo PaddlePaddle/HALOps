@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include "common/cuda_utils.h"
 #include "kernel/moe/moe_kernel.cuh"
@@ -44,11 +45,16 @@ void CheckRouterWeightShape(const torch::Tensor& router_weight) {
 }
 
 template <typename MoEDims>
-void CheckLatentDownShape(const torch::Tensor& latent_down_weight) {
+void CheckLatentShape(const torch::Tensor& latent_down_weight,
+                      const torch::Tensor& latent_up_weight) {
     TORCH_CHECK(latent_down_weight.dim() == 2 &&
                     latent_down_weight.size(0) == MoEDims::kLatentSize &&
                     latent_down_weight.size(1) == MoEDims::kHiddenSize,
                 "latent_down_weight must be [kLatentSize, kHiddenSize].");
+    TORCH_CHECK(latent_up_weight.dim() == 2 &&
+                    latent_up_weight.size(0) == MoEDims::kHiddenSize &&
+                    latent_up_weight.size(1) == MoEDims::kLatentSize,
+                "latent_up_weight must be [H, L].");
 }
 
 template <typename MoEDims>
@@ -95,24 +101,6 @@ void CheckRoutingVectors(const std::optional<torch::Tensor>& correction_bias,
                     "correction_bias and per_expert_scale must have "
                     "num_experts elements, or be None.");
     }
-}
-
-template <typename MoEDims>
-void CheckLatentUpShape(const torch::Tensor& latent_up_weight,
-                        const torch::Tensor& latent_up_weight_scale) {
-    constexpr std::int64_t kBlock =
-        moe::TailGeometryT<MoEDims>::WeightQuant::kBlockSize;
-    constexpr std::int64_t kScaleRows = moe::TailGeometryT<MoEDims>::kMxfp8
-                                            ? MoEDims::kHiddenSize
-                                            : MoEDims::kHiddenSize / kBlock;
-    constexpr std::int64_t kScaleCols = moe::TailGeometryT<MoEDims>::kScaleCols;
-    TORCH_CHECK(
-        latent_up_weight.sizes() ==
-                at::IntArrayRef({MoEDims::kHiddenSize, MoEDims::kLatentSize}) &&
-            latent_up_weight_scale.sizes() ==
-                at::IntArrayRef({kScaleRows, kScaleCols}),
-        "latent_up_weight must be [H, L] and latent_up_weight_scale must be [",
-        kScaleRows, ", ", kScaleCols, "].");
 }
 
 // All CTAs must remain resident for the kernel lifetime.
@@ -184,9 +172,9 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
              const torch::Tensor& shared_down_weight,
              const torch::Tensor& shared_down_weight_scale,
              const torch::Tensor& latent_down_weight,
-             const torch::Tensor& latent_down_weight_scale,
+             const std::optional<torch::Tensor>& latent_down_weight_scale,
              const torch::Tensor& latent_up_weight,
-             const torch::Tensor& latent_up_weight_scale,
+             const std::optional<torch::Tensor>& latent_up_weight_scale,
              const torch::Tensor& tail_norm_weight,
              const std::optional<torch::Tensor>& correction_bias,
              const std::optional<torch::Tensor>& per_expert_scale,
@@ -212,10 +200,12 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
     CheckRouterWeightShape<MoEDims>(router_weight);
     CheckRoutedExpertShape<MoEDims>(expert_up_weights, expert_down_weights);
     if constexpr (MoEDims::kUseLatent) {
-        CheckLatentDownShape<MoEDims>(latent_down_weight);
+        TORCH_CHECK(
+            latent_down_weight.scalar_type() == latent_up_weight.scalar_type(),
+            "latent_down_weight and latent_up_weight must use the same dtype.");
+        CheckLatentShape<MoEDims>(latent_down_weight, latent_up_weight);
     }
     CheckSharedExpertShape<MoEDims>(shared_up_weight, shared_down_weight);
-    CheckLatentUpShape<MoEDims>(latent_up_weight, latent_up_weight_scale);
     CheckRoutingVectors<MoEDims>(correction_bias, per_expert_scale);
 
     using Traits = moe::MoEKernelTraits<MoEDims>;
@@ -280,10 +270,12 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
             : nullptr;
     using LatentScale =
         typename moe::LatentDownGemmTraits<MoEDims>::ElementScale;
+    constexpr bool kUseLatentScale =
+        MoEDims::kUseLatent && !MoEDims::KernelConfig::kLatentUseBfloat16;
     args.latent_down_weight_scale =
-        MoEDims::kUseLatent ? static_cast<const LatentScale*>(
-                                  latent_down_weight_scale.const_data_ptr())
-                            : nullptr;
+        kUseLatentScale ? static_cast<const LatentScale*>(
+                              latent_down_weight_scale->const_data_ptr())
+                        : nullptr;
 
     args.workspace = static_cast<char*>(workspace.data_ptr());
 
@@ -299,11 +291,15 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
         static_cast<std::uintptr_t>(tail_mc_base));
     args.tail_epochs = static_cast<std::uint32_t*>(tail_epochs.data_ptr());
     args.latent_up_weight =
-        static_cast<const typename TailGeometry::ElementWeight*>(
-            latent_up_weight.const_data_ptr());
+        MoEDims::kUseLatent
+            ? static_cast<const typename TailGeometry::ElementWeight*>(
+                  latent_up_weight.const_data_ptr())
+            : nullptr;
     args.latent_up_weight_scale =
-        static_cast<const typename TailGeometry::ElementScale*>(
-            latent_up_weight_scale.const_data_ptr());
+        kUseLatentScale
+            ? static_cast<const typename TailGeometry::ElementScale*>(
+                  latent_up_weight_scale->const_data_ptr())
+            : nullptr;
     args.tail_norm_weight = static_cast<const DataType::ElementA*>(
         tail_norm_weight.const_data_ptr());
     args.tail_out = static_cast<DataType::ElementOut*>(tail_out.data_ptr());
@@ -319,37 +315,124 @@ void MoEImpl(const torch::Tensor& input, const torch::Tensor& router_weight,
                 "kernel launch failed: ", cudaGetErrorString(launch_status));
 }
 
+struct MoEKernelDispatcher {
+    static constexpr auto kBWFP8 = QuantMethod::kBlockwiseFP8;
+    static constexpr auto kMXFP8 = QuantMethod::kMXFP8;
+    static constexpr auto kMXFP4 = QuantMethod::kMXFP4;
+    static constexpr auto kNone = QuantMethod::kNone;
+
+    enum class QuantRecipe : std::uint32_t { kBWFP8, kMXFP8, kW4A8 };
+
+    template <typename... Ts>
+    struct TypeList {};
+
+    template <typename... A, typename... B>
+    static constexpr TypeList<A..., B...> concat(TypeList<A...>,
+                                                 TypeList<B...>) {
+        return {};
+    }
+
+    template <auto Config, std::uint32_t Tokens, int TpSize>
+    using DimsFor = std::conditional_t<
+        Tokens == 8u, Dims_BS8_E512_N512_K2048_SM100<Config, true, TpSize>,
+        Dims_BS16_E512_N512_K2048_SM100<Config, true, TpSize>>;
+
+    template <int TpSize, std::uint32_t Tokens>
+    using DimsPerWorld =
+        TypeList<DimsFor<QuantConfig<kBWFP8, kBWFP8, kBWFP8>{}, Tokens, TpSize>,
+                 DimsFor<QuantConfig<kMXFP8, kMXFP8, kMXFP8>{}, Tokens, TpSize>,
+                 DimsFor<QuantConfig<kMXFP8, kMXFP8, kMXFP4>{}, Tokens, TpSize>,
+                 DimsFor<QuantConfig<kNone, kBWFP8, kBWFP8>{}, Tokens, TpSize>,
+                 DimsFor<QuantConfig<kNone, kMXFP8, kMXFP8>{}, Tokens, TpSize>,
+                 DimsFor<QuantConfig<kNone, kMXFP8, kMXFP4>{}, Tokens, TpSize>>;
+
+    using DimsAll =
+        decltype(concat(concat(DimsPerWorld<1, 8>{}, DimsPerWorld<4, 8>{}),
+                        concat(DimsPerWorld<1, 16>{}, DimsPerWorld<4, 16>{})));
+
+    template <typename Dims>
+    static constexpr QuantRecipe recipe_of() {
+        if constexpr (Dims::kQuantConfig.kExpertsQuant == kMXFP4) {
+            return QuantRecipe::kW4A8;
+        } else if constexpr (Dims::kQuantConfig.kExpertsQuant == kMXFP8 ||
+                             Dims::kQuantConfig.kSharedQuant == kMXFP8) {
+            return QuantRecipe::kMXFP8;
+        } else {
+            return QuantRecipe::kBWFP8;
+        }
+    }
+
+    template <typename Dims>
+    static constexpr bool is_wide() {
+        return Dims::kNumTokens > 8u;
+    }
+
+    template <typename Dims>
+    static constexpr bool is_bf16_latent() {
+        return Dims::KernelConfig::kLatentUseBfloat16;
+    }
+
+    template <typename... Dims>
+    static int64_t workspace_size(TypeList<Dims...>, int64_t max_tokens) {
+        std::size_t bytes = 0;
+        auto include = [&](auto dims) {
+            using D = decltype(dims);
+            if (max_tokens <= 0 || is_wide<D>() == (max_tokens > 8)) {
+                bytes = std::max(bytes, sizeof(MoEWorkspace<D>));
+            }
+        };
+        (include(Dims{}), ...);
+        return static_cast<int64_t>(bytes);
+    }
+
+    template <typename... Dims>
+    static int64_t tail_bytes(TypeList<Dims...>, bool wide, int64_t tp_size) {
+        int64_t bytes = 0;
+        auto include = [&](auto dims) {
+            using D = decltype(dims);
+            if (is_wide<D>() == wide && D::KernelConfig::kTpSize == tp_size) {
+                bytes = std::max(bytes, tail_region_bytes<D>());
+            }
+        };
+        (include(Dims{}), ...);
+        return bytes;
+    }
+
+    template <typename... Dims, typename Launch>
+    static bool launch_matching(TypeList<Dims...>, int64_t tp_size, bool wide,
+                                QuantRecipe recipe, bool bf16_latent,
+                                Launch&& launch) {
+        return ((is_wide<Dims>() == wide &&
+                         Dims::KernelConfig::kTpSize == tp_size &&
+                         recipe_of<Dims>() == recipe &&
+                         is_bf16_latent<Dims>() == bf16_latent
+                     ? (launch(Dims{}), true)
+                     : false) ||
+                ...);
+    }
+
+    static QuantRecipe mode_to_recipe(const std::string& quant_mode) {
+        if (quant_mode == "w4a8-mxfp4") return QuantRecipe::kW4A8;
+        if (quant_mode == "w8a8-mxfp8") return QuantRecipe::kMXFP8;
+        return QuantRecipe::kBWFP8;
+    }
+
+    template <typename Launch>
+    static bool launch(int64_t tp_size, bool wide,
+                       const std::string& quant_mode, bool bf16_latent,
+                       Launch&& launch) {
+        return launch_matching(DimsAll{}, tp_size, wide,
+                               mode_to_recipe(quant_mode), bf16_latent,
+                               std::forward<Launch>(launch));
+    }
+};
+
 }  // namespace moe
 
-template <class Dims>
-constexpr int64_t WorkspaceBytesFor() {
-    return static_cast<int64_t>(sizeof(moe::MoEWorkspace<Dims>));
-}
-
 int64_t GetWorkspaceSize(int64_t max_tokens) {
-    constexpr auto kBWFP8 = moe::QuantMethod::kBlockwiseFP8;
-    constexpr auto kMXFP8 = moe::QuantMethod::kMXFP8;
-    constexpr auto kMXFP4 = moe::QuantMethod::kMXFP4;
-    using QuantBWFP8 = moe::QuantConfig<kBWFP8, kBWFP8, kBWFP8>;
-    using QuantMXFP8 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP8>;
-    using QuantMXFP4 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP4>;
-
-    constexpr int64_t kBs8Bytes = std::max(
-        {WorkspaceBytesFor<moe::Dims_BS8_E512_N512_K2048_SM100<QuantBWFP8{}>>(),
-         WorkspaceBytesFor<moe::Dims_BS8_E512_N512_K2048_SM100<QuantMXFP8{}>>(),
-         WorkspaceBytesFor<
-             moe::Dims_BS8_E512_N512_K2048_SM100<QuantMXFP4{}>>()});
-    constexpr int64_t kBs16Bytes =
-        std::max({WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantBWFP8{}>>(),
-                  WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP8{}>>(),
-                  WorkspaceBytesFor<
-                      moe::Dims_BS16_E512_N512_K2048_SM100<QuantMXFP4{}>>()});
-    if (max_tokens <= 0) {
-        return kBs8Bytes > kBs16Bytes ? kBs8Bytes : kBs16Bytes;
-    }
-    return max_tokens <= 8 ? kBs8Bytes : kBs16Bytes;
+    TORCH_CHECK(max_tokens <= 16, "MoE workspace supports at most 16 tokens.");
+    return moe::MoEKernelDispatcher::workspace_size(
+        moe::MoEKernelDispatcher::DimsAll{}, max_tokens);
 }
 
 void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
@@ -362,9 +445,9 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                const torch::Tensor& shared_down_weight,
                const torch::Tensor& shared_down_weight_scale,
                const torch::Tensor& latent_down_weight,
-               const torch::Tensor& latent_down_weight_scale,
+               const std::optional<torch::Tensor>& latent_down_weight_scale,
                const torch::Tensor& latent_up_weight,
-               const torch::Tensor& latent_up_weight_scale,
+               const std::optional<torch::Tensor>& latent_up_weight_scale,
                const torch::Tensor& tail_norm_weight,
                const std::optional<torch::Tensor>& correction_bias,
                const std::optional<torch::Tensor>& per_expert_scale,
@@ -422,61 +505,20 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
             shared_use_swizzle, latent_use_swizzle);
     };
 
-    constexpr auto kBWFP8 = moe::QuantMethod::kBlockwiseFP8;
-    constexpr auto kMXFP8 = moe::QuantMethod::kMXFP8;
-    constexpr auto kMXFP4 = moe::QuantMethod::kMXFP4;
-    using QuantBWFP8 = moe::QuantConfig<kBWFP8, kBWFP8, kBWFP8>;
-    using QuantMXFP8 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP8>;
-    using QuantMXFP4 = moe::QuantConfig<kMXFP8, kMXFP8, kMXFP4>;
-
-    const auto launch_for_tp_size = [&](auto quant_tag) {
-        if (tp_size == 1) {
-            if (num_tokens <= 8) {
-                launch_func(
-                    moe::Dims_BS8_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                        true, 1>{});
-            } else {
-                launch_func(
-                    moe::Dims_BS16_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                         true, 1>{});
-            }
-        } else {
-            if (num_tokens <= 8) {
-                launch_func(
-                    moe::Dims_BS8_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                        true, 4>{});
-            } else {
-                launch_func(
-                    moe::Dims_BS16_E512_N512_K2048_SM100<decltype(quant_tag){},
-                                                         true, 4>{});
-            }
-        }
-    };
-
-    if (quant_mode == "w4a8-mxfp4") {
-        launch_for_tp_size(QuantMXFP4{});
-    } else if (quant_mode == "w8a8-mxfp8") {
-        launch_for_tp_size(QuantMXFP8{});
-    } else {
-        launch_for_tp_size(QuantBWFP8{});
-    }
+    const bool latent_down_bf16 =
+        latent_down_weight.scalar_type() == at::kBFloat16;
+    const bool launched = moe::MoEKernelDispatcher::launch(
+        tp_size, num_tokens > 8, quant_mode, latent_down_bf16, launch_func);
+    TORCH_CHECK(launched, "no schedule matches quant_mode=", quant_mode,
+                ", latent dtype=", latent_down_bf16 ? "bf16" : "fp8",
+                ", tp_size=", tp_size, ".");
 }
 
 int64_t MoETailRegionBytes(bool wide, int64_t tp_size) {
-    using QuantBWFP8 = moe::QuantConfig<>;
     TORCH_CHECK(tp_size == 1 || tp_size == 4, "tp_size must be 1 or 4.");
-    if (tp_size == 1) {
-        return wide
-                   ? moe::tail_region_bytes<
-                         moe::Dims_BS16_E512_N512_K2048_SM100<QuantBWFP8{},
-                                                              true, 1>>()
-                   : moe::tail_region_bytes<moe::Dims_BS8_E512_N512_K2048_SM100<
-                         QuantBWFP8{}, true, 1>>();
-    }
-    return wide ? moe::tail_region_bytes<moe::Dims_BS16_E512_N512_K2048_SM100<
-                      QuantBWFP8{}, true, 4>>()
-                : moe::tail_region_bytes<moe::Dims_BS8_E512_N512_K2048_SM100<
-                      QuantBWFP8{}, true, 4>>();
+    const auto bytes = moe::MoEKernelDispatcher::tail_bytes(
+        moe::MoEKernelDispatcher::DimsAll{}, wide, tp_size);
+    return bytes;
 }
 
 }  // namespace halops
