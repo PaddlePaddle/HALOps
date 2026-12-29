@@ -103,6 +103,7 @@ setup(
                 "csrc/kernel/mla/prefill_pair_mla.cu",
                 "csrc/kernel/mla/decode_pair_mla.cu",
                 "csrc/kernel/mla/decode_wide_sparse_mla.cu",
+                "csrc/kernel/mla/decode_wide_sparse_mla_legacy.cu",
                 "csrc/kernel/mla/prefill_wide_sparse_mla.cu",
                 "csrc/kernel/moe/mega_ll_moe.cu",
                 "csrc/kernel/mhc/megallmhc.cu",

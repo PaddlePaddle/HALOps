@@ -38,6 +38,7 @@ CUTE_DEVICE void run_prefill_kc_tma_warp(const PrefillParams& params,
                                          PrefillSharedStorage& smem, int cta_id,
                                          int g_start, int g_end) {
     constexpr int kNumBufs = PrefillConfig::kNumBufs;
+    constexpr int kNumIndexBufs = PrefillSharedStorage::kNumIndexBufs;
     constexpr int kBlockTopk = WideMlaDims::kBlockTopk;
     constexpr int kColTileBase = kHalf * 4;
     constexpr int kDstElemOff = kHalf * kBlockTopk * 256;
@@ -46,47 +47,65 @@ CUTE_DEVICE void run_prefill_kc_tma_warp(const PrefillParams& params,
 
     auto& bar_kc_ready = (kHalf == 0) ? smem.bar_kc0_ready : smem.bar_kc1_ready;
     RingState<kNumBufs> r;
-    for_each_tok<false>(params, cta_id, g_start, g_end, [&](const TokJob& job) {
-        smem.bar_q_utccp.wait(job.tok_phase);
-        const int num_b = job.end_b - job.start_b;
-        CUTE_NO_UNROLL
-        for (int b = 0; b < num_b; ++b) {
-            const int st = r.idx();
-            const bool bp = r.phase();
-            smem.bar_coord_ready[st].wait(bp);
-            if (r.count >= kNumBufs) {
-                smem.bar_sv_done[st].wait(!bp);
-            }
-            bf16* dst = smem.u.kv.v[st].k_c + kDstElemOff;
-            int4 cur_r4 =
-                *reinterpret_cast<const int4*>(&smem.tma_coord[st][0]);
-            int4 nxt_r4{};
-            CUTE_UNROLL
-            for (int row = 0; row < kBlockTopk; row += Sm100::Gather4Rows) {
-                if (row + Sm100::Gather4Rows < kBlockTopk) {
-                    nxt_r4 = *reinterpret_cast<const int4*>(
-                        &smem.tma_coord[st][row + Sm100::Gather4Rows]);
+    RingState<kNumIndexBufs> r_idx;
+    for_each_tok<true, kBlockTopk, true>(
+        params, cta_id, g_start, g_end, [&](const TokJob& job) {
+            const int num_b = job.end_b - job.start_b;
+            if (num_b <= 0) return;
+            bool waited_q = false;
+            CUTE_NO_UNROLL
+            for (int b = 0; b < num_b; ++b) {
+                const int st = r.idx();
+                const bool bp = r.phase();
+                const int ist = r_idx.idx();
+                const bool ibp = r_idx.phase();
+                if (st >= 2 && !waited_q) {
+                    smem.bar_q_utccp.wait(job.tok_phase);
+                    waited_q = true;
                 }
+                smem.bar_coord_ready[ist].wait(ibp);
+                if (r.count >= kNumBufs) {
+                    smem.bar_sv_done[st].wait(!bp);
+                }
+                if constexpr (kHalf == 0) {
+                    smem.stage_vmask[st] = smem.valid_mask[ist];
+                }
+                bf16* dst = smem.u.kv.v[st].k_c + kDstElemOff;
+                int4 cur_r4 =
+                    *reinterpret_cast<const int4*>(&smem.tma_coord[ist][0]);
+                int4 nxt_r4{};
                 CUTE_UNROLL
-                for (int t = 0; t < 4; ++t) {
-                    tma_gather4(&params.tmap_k_c, bar_kc_ready[st],
-                                dst + t * kBlockTopk * 64 + row * 64,
-                                (kColTileBase + t) * 64, cur_r4, kNormalHint);
+                for (int row = 0; row < kBlockTopk; row += Sm100::Gather4Rows) {
+                    if (row + Sm100::Gather4Rows < kBlockTopk) {
+                        nxt_r4 = *reinterpret_cast<const int4*>(
+                            &smem.tma_coord[ist][row + Sm100::Gather4Rows]);
+                    }
+                    CUTE_UNROLL
+                    for (int t = 0; t < 4; ++t) {
+                        tma_gather4(&params.tmap_k_c, bar_kc_ready[st],
+                                    dst + t * kBlockTopk * 64 + row * 64,
+                                    (kColTileBase + t) * 64, cur_r4,
+                                    kNormalHint);
+                    }
+                    cur_r4 = nxt_r4;
                 }
-                cur_r4 = nxt_r4;
+                bar_kc_ready[st].arrive_and_expect_tx(kBlockTopk * 256 *
+                                                      sizeof(bf16));
+                smem.bar_coord_free[ist].arrive();
+                r.step();
+                r_idx.step();
             }
-            bar_kc_ready[st].arrive_and_expect_tx(kBlockTopk * 256 *
-                                                  sizeof(bf16));
-            smem.bar_coord_free[st].arrive();
-            r.step();
-        }
-    });
+            if (!waited_q) {
+                smem.bar_q_utccp.wait(job.tok_phase);
+            }
+        });
 }
 
 __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
     prefill_wide_sparse_mla_kernel(
         __grid_constant__ const PrefillParams params) {
     constexpr int kNumBufs = PrefillConfig::kNumBufs;
+    constexpr int kNumIndexBufs = PrefillSharedStorage::kNumIndexBufs;
     constexpr int kBlockTopk = WideMlaDims::kBlockTopk;
     constexpr int kDimC = WideMlaDims::kDimC;
     constexpr int kDimR = WideMlaDims::kDimLowrank;
@@ -97,11 +116,7 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
     const int tid = threadIdx.x;
     const int wg_idx = cutlass::canonical_warp_group_idx();
-    const int local_tid = tid & 127;
-    const int warp_idx = cutlass::canonical_warp_idx_sync();
-    const int lane_idx = tid & 31;
     const int cta_id = blockIdx.x;
-
     const int g_start =
         cta_g_start(cta_id, params.total_blocks, params.num_ctas);
     const int g_end = cta_g_end(cta_id, params.total_blocks, params.num_ctas);
@@ -113,7 +128,7 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
     zero_k_rope_pad<kNumBufs>(smem.k_rope_pad, tid);
 
-    if (warp_idx == 0) {
+    if ((tid >> 5) == 0) {
         if (cute::elect_one_sync()) {
             cute::prefetch_tma_descriptor(&params.tmap_k_c);
             cute::prefetch_tma_descriptor(&params.tmap_k_z);
@@ -128,19 +143,24 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
             smem.bar_last_store_done.init(KernelBase::ThreadsPerWarpGroup);
             smem.bar_q_tma.init(1);
             smem.bar_q_utccp.init(1);
-            for (int s = 0; s < kNumBufs; ++s) {
+            for (int s = 0; s < kNumIndexBufs; ++s) {
                 smem.bar_coord_ready[s].init(KernelBase::WarpSize);
-                smem.bar_coord_free[s].init(1 + 1 +
-                                            KernelBase::ThreadsPerWarpGroup);
+                smem.bar_coord_free[s].init(2);
+            }
+            for (int s = 0; s < kNumBufs; ++s) {
                 smem.bar_kc0_ready[s].init(1);
                 smem.bar_kc1_ready[s].init(1);
                 smem.bar_zr_ready[s].init(1);
                 smem.bar_rope_free[s].init(1);
                 smem.bar_qk_done[s].init(1);
+                smem.bar_sv_z_done[s].init(1);
                 smem.bar_sv_done[s].init(1);
             }
             smem.bar_p_free.init(KernelBase::ThreadsPerWarpGroup);
-            smem.bar_so_ready.init(KernelBase::ThreadsPerWarpGroup);
+            for (int s = 0; s < 2; ++s) {
+                smem.bar_so_ready[s].init(KernelBase::ThreadsPerWarpGroup);
+                smem.bar_s_free[s].init(1);
+            }
             cutlass::arch::fence_barrier_init();
         }
         cute::TMEM::Allocator1Sm().allocate(TmemCols::kTotal,
@@ -152,10 +172,11 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
     if (wg_idx == 0) {
         cutlass::arch::warpgroup_reg_alloc<PrefillConfig::kSoftmaxRegs>();
-        run_softmax_epilogue_wg<kNumBufs, false>(params, smem, cta_id, g_start,
-                                                 g_end, local_tid, lane_idx);
+        run_softmax_epilogue_wg<kNumBufs, true, kNumIndexBufs, true>(
+            params, smem, cta_id, g_start, g_end);
     } else {
         cutlass::arch::warpgroup_reg_dealloc<PrefillConfig::kAuxRegs>();
+        const int lane_idx = tid & 31;
         const int w = cutlass::canonical_warp_idx_sync();
 
         if (w == 4 && cute::elect_one_sync()) {
@@ -196,8 +217,6 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
             auto sQ_rope = cute::make_tensor(cute::make_smem_ptr(smem.sQ_rope),
                                              SmemLayoutQRope{});
-            auto sS_t =
-                cute::make_tensor(cute::make_smem_ptr(smem.sS), SmemLayoutS{});
 
             cute::UMMA::SmemDescriptor sQ_cz_desc = cute::UMMA::make_umma_desc<
                 cute::UMMA::Major::K>(cute::make_tensor(
@@ -208,6 +227,7 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
 
             RingState<kNumBufs> r_qk;
             RingState<kNumBufs> r_pv;
+            RingState<2> r_s;
 
             auto issue_qk = [&]() {
                 const int st = r_qk.idx();
@@ -236,11 +256,11 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                 r_qk.step();
             };
 
-            for_each_tok<false>(
+            for_each_tok<true, kBlockTopk, true>(
                 params, cta_id, g_start, g_end, [&](const TokJob& job) {
-                    load_q_to_tmem(params, smem, sQ_cz_desc, job);
-
                     const int num_b = job.end_b - job.start_b;
+                    if (num_b <= 0) return;
+                    load_q_to_tmem(params, smem, sQ_cz_desc, job);
                     issue_qk();
 
                     CUTE_NO_UNROLL
@@ -249,12 +269,17 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
                             issue_qk();
                         }
 
-                        smem.bar_so_ready.wait(r_pv.count & 1);
+                        const int sst = r_s.idx();
+                        smem.bar_so_ready[sst].wait(r_s.phase());
                         tcgen05_after_thread_sync();
+                        auto sS_t = cute::make_tensor(
+                            cute::make_smem_ptr(smem.sS[sst]), SmemLayoutS{});
 
-                        issue_pv_stage(smem, r_pv.idx(), b == 0, mma_pv_c,
-                                       mma_pv_z, sS_t, tO_c, tO_z);
+                        issue_pv_stage<true>(smem, r_pv.idx(), b == 0, mma_pv_c,
+                                             mma_pv_z, sS_t, tO_c, tO_z,
+                                             smem.bar_s_free[sst]);
                         r_pv.step();
+                        r_s.step();
                     }
                 });
 
@@ -265,117 +290,177 @@ __global__ void __launch_bounds__(PrefillConfig::kNumThreads, 1, 1)
         } else if (w == 7) {
             // Warp 7: Indices/ValidMask (32 lanes) + TMA Gather4 k_z + k_rope.
             RingState<kNumBufs> r;
-            for_each_tok<
-                false>(params, cta_id, g_start, g_end, [&](const TokJob& job) {
-                smem.bar_q_utccp.wait(job.tok_phase);
-                const int* g_idx_row = params.indices_ptr +
-                                       static_cast<int64_t>(job.tok) * params.K;
-                const int num_b = job.end_b - job.start_b;
+            RingState<kNumIndexBufs> r_idx;
+            for_each_tok<true, kBlockTopk, true>(
+                params, cta_id, g_start, g_end, [&](const TokJob& job) {
+                    const int num_b = job.end_b - job.start_b;
+                    if (num_b <= 0) return;
+                    bool waited_q = false;
+                    const int* g_idx_row =
+                        params.indices_ptr +
+                        static_cast<int64_t>(job.tok) * params.K;
 
-                auto load_idx1 = [&](int blk) -> int {
-                    const int col = blk * kBlockTopk + lane_idx;
-                    return (col < params.K) ? __ldg(g_idx_row + col) : -1;
-                };
+                    auto load_idx1 = [&](int blk) -> int {
+                        const int col = blk * kBlockTopk + lane_idx;
+                        return (col < params.K) ? __ldg(g_idx_row + col) : -1;
+                    };
 
-                int cur_idx = load_idx1(job.start_b);
-                CUTE_NO_UNROLL
-                for (int b = 0; b < num_b; ++b) {
-                    const int blk = job.start_b + b;
-                    const int st = r.idx();
-                    const bool bp = r.phase();
+                    int cur_idx = load_idx1(job.start_b);
+                    CUTE_NO_UNROLL
+                    for (int b = 0; b < num_b; ++b) {
+                        const int blk = job.start_b + b;
+                        const int st = r.idx();
+                        const bool bp = r.phase();
+                        const int ist = r_idx.idx();
+                        const bool ibp = r_idx.phase();
 
-                    const int next_idx =
-                        (b + 1 < num_b) ? load_idx1(blk + 1) : -1;
+                        const int next_idx =
+                            (b + 1 < num_b) ? load_idx1(blk + 1) : -1;
 
-                    const int abs_pos = blk * kBlockTopk + lane_idx;
-                    const bool ok = (abs_pos < job.topk_len) &&
-                                    (cur_idx >= 0) &&
-                                    (cur_idx < params.num_kv_rows);
-                    const int c0 = ok ? cur_idx : -1;
-                    const uint32_t vmask = __ballot_sync(0xffffffffu, ok);
+                        const int abs_pos = blk * kBlockTopk + lane_idx;
+                        const bool ok = (abs_pos < job.topk_len) &&
+                                        (cur_idx >= 0) &&
+                                        (cur_idx < params.num_kv_rows);
+                        const int c0 = ok ? cur_idx : -1;
+                        const uint32_t vmask = __ballot_sync(0xffffffffu, ok);
 
-                    if (r.count >= kNumBufs) {
-                        smem.bar_coord_free[st].wait(!bp);
-                    }
-                    smem.tma_coord[st][lane_idx] = c0;
-                    if (lane_idx == 0) smem.valid_mask[st] = vmask;
-                    smem.bar_coord_ready[st].arrive();
-
-                    if (cute::elect_one_sync()) {
-                        if (r.count >= kNumBufs) {
-                            smem.bar_sv_done[st].wait(!bp);
-                            smem.bar_rope_free[st].wait(!bp);
+                        if (r_idx.count >= kNumIndexBufs) {
+                            smem.bar_coord_free[ist].wait(!ibp);
                         }
-                        bf16* kz_dst = smem.u.kv.v[st].k_z;
-                        bf16* kr_dst = smem.k_rope_pad[st];
-                        int4 cur_r4 = *reinterpret_cast<const int4*>(
-                            &smem.tma_coord[st][0]);
-                        int4 nxt_r4{};
-                        CUTE_UNROLL
-                        for (int row = 0; row < kBlockTopk;
-                             row += Sm100::Gather4Rows) {
-                            if (row + Sm100::Gather4Rows < kBlockTopk) {
-                                nxt_r4 = *reinterpret_cast<const int4*>(
-                                    &smem.tma_coord[st]
-                                                   [row + Sm100::Gather4Rows]);
+                        smem.tma_coord[ist][lane_idx] = c0;
+                        if (lane_idx == 0) smem.valid_mask[ist] = vmask;
+                        __syncwarp();
+                        smem.bar_coord_ready[ist].arrive();
+
+                        if (st >= 2 && !waited_q) {
+                            smem.bar_q_utccp.wait(job.tok_phase);
+                            waited_q = true;
+                        }
+                        if (cute::elect_one_sync()) {
+                            if (r.count >= kNumBufs) {
+                                smem.bar_sv_z_done[st].wait(!bp);
+                                smem.bar_rope_free[st].wait(!bp);
                             }
-                            tma_gather4(&params.tmap_k_z, smem.bar_zr_ready[st],
-                                        kz_dst + 0 * kBlockTopk * 64 + row * 64,
-                                        0, cur_r4, kNormalHint);
-                            tma_gather4(&params.tmap_k_z, smem.bar_zr_ready[st],
-                                        kz_dst + 1 * kBlockTopk * 64 + row * 64,
-                                        64, cur_r4, kNormalHint);
-                            tma_gather4(
-                                &params.tmap_k_rope, smem.bar_zr_ready[st],
-                                kr_dst + row * 64, 0, cur_r4, kNormalHint);
-                            cur_r4 = nxt_r4;
+                            bf16* kz_dst = smem.u.kv.v[st].k_z;
+                            bf16* kr_dst = smem.k_rope_pad[st];
+                            int4 cur_r4 = *reinterpret_cast<const int4*>(
+                                &smem.tma_coord[ist][0]);
+                            int4 nxt_r4{};
+                            CUTE_UNROLL
+                            for (int row = 0; row < kBlockTopk;
+                                 row += Sm100::Gather4Rows) {
+                                if (row + Sm100::Gather4Rows < kBlockTopk) {
+                                    nxt_r4 = *reinterpret_cast<const int4*>(
+                                        &smem.tma_coord[ist]
+                                                       [row +
+                                                        Sm100::Gather4Rows]);
+                                }
+                                tma_gather4(
+                                    &params.tmap_k_z, smem.bar_zr_ready[st],
+                                    kz_dst + 0 * kBlockTopk * 64 + row * 64, 0,
+                                    cur_r4, kNormalHint);
+                                tma_gather4(
+                                    &params.tmap_k_z, smem.bar_zr_ready[st],
+                                    kz_dst + 1 * kBlockTopk * 64 + row * 64, 64,
+                                    cur_r4, kNormalHint);
+                                tma_gather4(
+                                    &params.tmap_k_rope, smem.bar_zr_ready[st],
+                                    kr_dst + row * 64, 0, cur_r4, kNormalHint);
+                                cur_r4 = nxt_r4;
+                            }
+                            smem.bar_zr_ready[st].arrive_and_expect_tx(
+                                kBlockTopk * (kDimR + kDimRope) * sizeof(bf16));
                         }
-                        smem.bar_zr_ready[st].arrive_and_expect_tx(
-                            kBlockTopk * (kDimR + kDimRope) * sizeof(bf16));
+                        __syncwarp();
+                        cur_idx = next_idx;
+                        r.step();
+                        r_idx.step();
                     }
-                    __syncwarp();
-                    cur_idx = next_idx;
-                    r.step();
-                }
-            });
+                    if (!waited_q) {
+                        smem.bar_q_utccp.wait(job.tok_phase);
+                    }
+                });
         }
     }
 }
 
-template <bool kFp8Src>
+template <bool kFp8Src, bool kVec16 = false>
 __global__ void __launch_bounds__(256)
     gather_unpack_lowrank_kernel(const uint8_t* __restrict__ src_buf,
                                  const int* __restrict__ row_map,
                                  bf16* __restrict__ out_bf16, int n,
                                  int64_t src_stride_bytes, int num_src_rows) {
-    const int warp_in_blk = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * 8 + warp_in_blk;
-    if (row >= n) return;
-    const int slot = (row_map != nullptr) ? __ldg(row_map + row) : row;
-    uint64_t* dst64 = reinterpret_cast<uint64_t*>(
-        out_bf16 + static_cast<int64_t>(row) * WideMlaDims::kDimLowrank);
-    if (slot < 0 || slot >= num_src_rows) {
-        dst64[lane] = 0ull;
-        return;
-    }
-    if constexpr (kFp8Src) {
+    if constexpr (kVec16 && kFp8Src) {
+        const int sub = threadIdx.x & 7;
+        const int row = blockIdx.x * 32 + (threadIdx.x >> 3);
+        if (row >= n) return;
+        const int slot = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        uint4* dst128 = reinterpret_cast<uint4*>(
+            out_bf16 + static_cast<int64_t>(row) * WideMlaDims::kDimLowrank);
+        if (slot < 0 || slot >= num_src_rows) {
+            const uint4 z4{0, 0, 0, 0};
+            dst128[sub * 2 + 0] = z4;
+            dst128[sub * 2 + 1] = z4;
+            return;
+        }
         const uint8_t* srow =
             src_buf + static_cast<int64_t>(slot) * src_stride_bytes;
-        const uint32_t raw4 =
-            __ldg(reinterpret_cast<const uint32_t*>(srow) + lane);
+        const uint4 raw16 = __ldg(reinterpret_cast<const uint4*>(srow) + sub);
         const float sc = __ldg(
             reinterpret_cast<const float*>(srow + WideMlaDims::kDimLowrank));
         const nv_bfloat16 sc_bf = __float2bfloat16_rn(sc);
-        const auto* f8 = reinterpret_cast<const __nv_fp8x2_e4m3*>(&raw4);
-        nv_bfloat162 o[2];
-        o[0] = fp8x2_to_bf16x2_with_scale(f8[0], sc_bf);
-        o[1] = fp8x2_to_bf16x2_with_scale(f8[1], sc_bf);
-        dst64[lane] = *reinterpret_cast<const uint64_t*>(o);
-    } else {
-        const uint64_t* s64 = reinterpret_cast<const uint64_t*>(
+        const nv_bfloat162 sc2 = __bfloat162bfloat162(sc_bf);
+        uint4 out_lo, out_hi;
+        fp8x4_to_bf16x2x2_mul_u32(raw16.x, sc2, out_lo.x, out_lo.y);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.y, sc2, out_lo.z, out_lo.w);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.z, sc2, out_hi.x, out_hi.y);
+        fp8x4_to_bf16x2x2_mul_u32(raw16.w, sc2, out_hi.z, out_hi.w);
+        dst128[sub * 2 + 0] = out_lo;
+        dst128[sub * 2 + 1] = out_hi;
+    } else if constexpr (kVec16 && !kFp8Src) {
+        const int sub = threadIdx.x & 15;
+        const int row = blockIdx.x * 16 + (threadIdx.x >> 4);
+        if (row >= n) return;
+        const int slot = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        uint4* dst128 = reinterpret_cast<uint4*>(
+            out_bf16 + static_cast<int64_t>(row) * WideMlaDims::kDimLowrank);
+        if (slot < 0 || slot >= num_src_rows) {
+            dst128[sub] = uint4{0, 0, 0, 0};
+            return;
+        }
+        const uint4* s128 = reinterpret_cast<const uint4*>(
             src_buf + static_cast<int64_t>(slot) * src_stride_bytes);
-        dst64[lane] = __ldg(s64 + lane);
+        dst128[sub] = __ldg(s128 + sub);
+    } else {
+        const int warp_in_blk = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int row = blockIdx.x * 8 + warp_in_blk;
+        if (row >= n) return;
+        const int slot = (row_map != nullptr) ? __ldg(row_map + row) : row;
+        uint64_t* dst64 = reinterpret_cast<uint64_t*>(
+            out_bf16 + static_cast<int64_t>(row) * WideMlaDims::kDimLowrank);
+        if (slot < 0 || slot >= num_src_rows) {
+            dst64[lane] = 0ull;
+            return;
+        }
+        if constexpr (kFp8Src) {
+            const uint8_t* srow =
+                src_buf + static_cast<int64_t>(slot) * src_stride_bytes;
+            const uint32_t raw4 =
+                __ldg(reinterpret_cast<const uint32_t*>(srow) + lane);
+            const float sc = __ldg(reinterpret_cast<const float*>(
+                srow + WideMlaDims::kDimLowrank));
+            const nv_bfloat16 sc_bf = __float2bfloat16_rn(sc);
+            const auto* f8 = reinterpret_cast<const __nv_fp8x2_e4m3*>(&raw4);
+            nv_bfloat162 o[2];
+            o[0] = fp8x2_to_bf16x2_with_scale(f8[0], sc_bf);
+            o[1] = fp8x2_to_bf16x2_with_scale(f8[1], sc_bf);
+            dst64[lane] = *reinterpret_cast<const uint64_t*>(o);
+        } else {
+            const uint64_t* s64 = reinterpret_cast<const uint64_t*>(
+                src_buf + static_cast<int64_t>(slot) * src_stride_bytes);
+            dst64[lane] = __ldg(s64 + lane);
+        }
     }
 }
 

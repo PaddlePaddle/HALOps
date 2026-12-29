@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cutlass/arch/barrier.h>
 
 #include <cstdint>
@@ -25,6 +26,25 @@
 #include "kernel/mla/wide_sparse_mla/traits.cuh"
 
 namespace halops::mla::wide_sparse {
+
+CUTE_DEVICE void fp8x4_to_bf16x2x2_mul_u32(uint32_t packed, nv_bfloat162 scale2,
+                                           uint32_t& out0, uint32_t& out1) {
+    uint32_t b0, b1;
+    asm("{\n\t"
+        ".reg .b16 h0, h1;\n\t"
+        "mov.b32 {h0, h1}, %2;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %0, h0;\n\t"
+        "cvt.rn.bf16x2.e4m3x2 %1, h1;\n\t"
+        "}\n"
+        : "=r"(b0), "=r"(b1)
+        : "r"(packed));
+    const nv_bfloat162 p0 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b0), scale2);
+    const nv_bfloat162 p1 =
+        __hmul2(*reinterpret_cast<const nv_bfloat162*>(&b1), scale2);
+    out0 = *reinterpret_cast<const uint32_t*>(&p0);
+    out1 = *reinterpret_cast<const uint32_t*>(&p1);
+}
 
 // Zeroes the permanent upper 32 rows of each k_rope_pad stage once per CTA.
 template <int kNumBufs>
@@ -104,18 +124,27 @@ CUTE_DEVICE void issue_qk_rope_and_z(Smem& smem, int st, bool bp,
 }
 
 // Issues PV_c (64x512) and PV_z (64x128) UMMAs for stage st.
-template <class Smem, class TensorS, class TensorOC, class TensorOZ>
+template <bool kZFirst = false, class Smem, class TensorS, class TensorOC,
+          class TensorOZ>
 CUTE_DEVICE void issue_pv_stage(Smem& smem, int st, bool init_acc,
                                 TiledMMA_PV_C& mma_pv_c,
                                 TiledMMA_PV_Z& mma_pv_z, TensorS& sS_t,
-                                TensorOC& tO_c, TensorOZ& tO_z) {
+                                TensorOC& tO_c, TensorOZ& tO_z,
+                                TransacBar& bar_s_free) {
     auto sV_c = cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_c),
                                   SmemLayoutVTiles<8>{});
     auto sV_z = cute::make_tensor(cute::make_smem_ptr(smem.u.kv.v[st].k_z),
                                   SmemLayoutVTiles<2>{});
-    umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
-    umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+    if constexpr (kZFirst) {
+        umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+        umma_arrive_noelect(smem.bar_sv_z_done[st]);
+        umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
+    } else {
+        umma_ss(mma_pv_c, sS_t, sV_c, tO_c, init_acc);
+        umma_ss(mma_pv_z, sS_t, sV_z, tO_z, init_acc);
+    }
     umma_arrive_noelect(smem.bar_sv_done[st]);
+    umma_arrive_noelect(bar_s_free);
 }
 
 }  // namespace halops::mla::wide_sparse

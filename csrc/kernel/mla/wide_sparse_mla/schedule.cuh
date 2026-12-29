@@ -99,25 +99,36 @@ struct RingState<kNumBufs, true> {
     CUTE_DEVICE void step() { ++count; }
 };
 
-template <bool kUseSwizzle, class Params, class Fn>
+template <bool kUseSwizzle, int kTileTopk = WideMlaDims::kBlockTopk,
+          bool kSkipTailBlocks = false, class Params, class Fn>
 CUTE_DEVICE void for_each_tok(const Params& params, int cta_id, int g_start,
                               int g_end, Fn&& fn) {
     const int first_ltok = g_start / params.blocks_per_tok;
     const int last_ltok = (g_end - 1) / params.blocks_per_tok;
     bool tok_phase = false;
     CUTE_NO_UNROLL
-    for (int ltok = first_ltok; ltok <= last_ltok;
-         ++ltok, tok_phase = !tok_phase) {
+    for (int ltok = first_ltok; ltok <= last_ltok; ++ltok) {
         const int tok_g0 = ltok * params.blocks_per_tok;
         const int start_b = max(0, g_start - tok_g0);
-        const int end_b = min(params.blocks_per_tok, g_end - tok_g0);
+        const int raw_end_b = min(params.blocks_per_tok, g_end - tok_g0);
         const int phys_tok = kUseSwizzle ? map_logical_to_phys_tok(
                                                ltok, params.T, params.swizzle_P)
                                          : ltok;
-        const int topk_len =
-            params.topk_len_ptr
-                ? min(__ldg(params.topk_len_ptr + phys_tok), params.K)
-                : params.K;
+        int topk_len = 0;
+        int end_b = raw_end_b;
+        if constexpr (kSkipTailBlocks) {
+            topk_len = params.topk_len_ptr
+                           ? max(0, min(__ldg(params.topk_len_ptr + phys_tok),
+                                        params.K))
+                           : params.K;
+            const int eff_blocks = (topk_len + kTileTopk - 1) / kTileTopk;
+            end_b = max(start_b, min(raw_end_b, eff_blocks));
+        } else {
+            topk_len =
+                params.topk_len_ptr
+                    ? min(__ldg(params.topk_len_ptr + phys_tok), params.K)
+                    : params.K;
+        }
         const int p_first =
             cta_of_gblock(tok_g0, params.total_blocks, params.num_ctas);
         const int p_last = cta_of_gblock(tok_g0 + params.blocks_per_tok - 1,
@@ -127,6 +138,13 @@ CUTE_DEVICE void for_each_tok(const Params& params, int cta_id, int g_start,
         TokJob job{phys_tok,    start_b,    end_b,     topk_len,
                    is_no_split, accum_slot, tok_phase, ltok == last_ltok};
         fn(job);
+        if constexpr (kSkipTailBlocks) {
+            if (end_b > start_b) {
+                tok_phase = !tok_phase;
+            }
+        } else {
+            tok_phase = !tok_phase;
+        }
     }
 }
 
