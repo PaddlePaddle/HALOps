@@ -42,35 +42,32 @@ struct MixBuf<T, true> {
     alignas(T::kAtomBytes) uint8_t stage2[2][T::kQBoxBytes];
 };
 
-// Ping-pong 2-WG softmax + per-head dynamic Q scale storage (FP8 mode only).
+// Per-head dynamic Q scale & partial sum_sq storage (FP8 mode only).
 template <class T, bool kFp8Mma>
-struct PpSmem {};
+struct Fp8Smem {};
 template <class T>
-struct PpSmem<T, true> {
-    alignas(T::kChunk) float m_pass[2][T::kWarpGroup];
-    alignas(T::kChunk) float l_pass[2][T::kWarpGroup];
+struct Fp8Smem<T, true> {
     float qamax[T::kHeads];
-    uint64_t m_ready[2], m_free[2], l_ready[2], l_free[2];
+    float qsum[T::kHeads];
 };
 
 template <class T, bool kQst, bool kPostmix = false>
 struct PairMlaSmemT {
-    static constexpr int kSwg = T::kFp8Mma ? 2 : 1;
     alignas(T::kAtomBytes) uint8_t kv[T::kKvStages][T::kStageBytes];
     alignas(T::kAtomBytes) uint8_t p[2][T::kHeads * T::kPRowPitch];
     alignas(T::kAtomBytes) uint8_t qo_stage[2][T::kQBoxBytes];  // [dims half]
     [[no_unique_address]] MixBuf<T, kPostmix> pm;
     [[no_unique_address]] QBufs<T, kQst> qb;
-    alignas(T::kChunk) float xchg[kSwg][T::kWarpGroup][T::kHalf];
+    alignas(T::kChunk) float xchg[T::kWarpGroup][T::kHalf];
     alignas(T::kChunk) float qfreq[2][T::kQRopeDims];  // kQnr/kPostmix: per
                                                        // unit parity RoPE
     float rs[2][T::kHeads];  // kQnr / FP8: effective score scale_log2 per head
     // bit j of word w: key 32w + j is valid for this CTA's token / has a row
     uint32_t valid[T::kIdxStages][T::kIndexWarps];
     uint32_t any[T::kIdxStages][T::kIndexWarps];
-    float red[kSwg][T::kWarpGroup];
+    float red[T::kWarpGroup];
     float2 ml[2][T::kWarpGroup];  // per unit parity: row max, partial row sum
-    [[no_unique_address]] PpSmem<T, T::kFp8Mma> pp;
+    [[no_unique_address]] Fp8Smem<T, T::kFp8Mma> fp8;
     int start[3];                 // first pair, its first tile, tile count
     // lengths of the range's pairs from start[0]
     int4 unit_lens[PairSchedTraits::kTableUnits];
@@ -79,7 +76,8 @@ struct PairMlaSmemT {
     int dense;   // every scheduled cluster's range is non-empty
     // cluster c: tiles [bound[c], bound[c + 1])
     int bound[PairSchedTraits::kMaxClusters + 1];
-    uint64_t q_full, q_empty, o_full, o_empty[2], merge_full[T::kMergeBuf];
+    uint64_t q_full[T::kQBufs], q_empty[T::kQBufs], o_full, o_empty[2],
+        merge_full[T::kMergeBuf];
     uint64_t qs_full;  // a Q round landed in qo_stage (not used by kQst)
     uint64_t qb_full[2];
     uint64_t pm_stage_ready, pm_done[2];
@@ -94,7 +92,7 @@ struct PairMlaSmemT {
 
 // kQst: Q buffers for short pairs; kQnr: fused q_norm_rope;
 // kPostmix: fused inverse_rope + VHA postmix + MXFP8 quant;
-// kFp8Mma: 2-CTA e4m3 UMMA with dual-WG ping-pong softmax.
+// kFp8Mma: 2-CTA e4m3 UMMA with double-buffered TMEM Q.
 template <bool kQstV, bool kQnrV, bool kPostmixV = false,
           class Dims = ModelDims, bool kFp8MmaV = false>
 struct Cfg : PairMlaTraits<Dims, KvFmtFp8, kFp8MmaV> {

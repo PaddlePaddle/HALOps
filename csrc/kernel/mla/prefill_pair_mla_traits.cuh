@@ -95,7 +95,7 @@ struct PairMlaTraits {
     // Merge ring: KV-stage boxes a split pair's parts stream through.
     static constexpr int kMergeBuf = 4;
     static constexpr int kIdxStages = 8;
-    static constexpr int kIndexDepth = kFp8Mma ? 2 : 4;
+    static constexpr int kIndexDepth = 4;
 
     static constexpr int kWarp = KernelBase::WarpSize;
     static constexpr int kWarpGroup = KernelBase::ThreadsPerWarpGroup;
@@ -104,22 +104,23 @@ struct PairMlaTraits {
     static constexpr int kThreads = 4 * kWarpGroup;
     static constexpr int kQkWarp = 12, kPvWarp = 13, kIndexWarp = 14,
                          kAllocWarp = 15;
-    static constexpr int kSoftmaxRegs = kFp8Mma ? 120 : 152,
+    static constexpr int kSoftmaxRegs = kFp8Mma ? 192 : 152,
                          kQoRegs = kFp8Mma ? 232 : 200,
-                         kRelayRegs = kFp8Mma ? 120 : 104,
-                         kAuxRegs = kFp8Mma ? 40 : 56;
+                         kRelayRegs = kFp8Mma ? 24 : 104,
+                         kAuxRegs = kFp8Mma ? 64 : 56;
 
     static constexpr int kTmemCols = Sm100::TmemColumns;
     static constexpr int kTmemO = 0;
     static constexpr int kTmemQ = kHalfDims;
     static constexpr int kTmemQCols = kHalfDims * kElemBytes / 4;
-    static constexpr int kTmemS = kTmemQ + kTmemQCols;
+    static constexpr int kQBufs = kFp8Mma ? 2 : 1;
+    static constexpr int kTmemS = kTmemQ + kQBufs * kTmemQCols;
     static constexpr int kTmemSCols = kTile;
     static constexpr int kTmemLd = 32;
 
     static constexpr uint16_t kBothCtas = 0b11;
-    // Named barriers: softmax partner warps (WG0: 1..2, WG2: 5..6) and Q/O (4).
-    static constexpr uint32_t kPairBar = 1, kQoBar = 4, kPairBar2 = 5;
+    // Named barriers: softmax partner warps (1..2) and Q/O (4).
+    static constexpr uint32_t kPairBar = 1, kQoBar = 4;
 
     static constexpr float kMaxInit = -1e30f;
     // Lazy rescale: O is rescaled when a row max grows by more than 2^6.
@@ -170,7 +171,7 @@ struct PairMlaTraits {
     static_assert(kHeads == 64 && 2 * kHeads == kWarpGroup,
                   "a warp group's TMEM lanes hold 64 heads x 2 dims halves");
     static_assert(Dims::DimV == kDim && kDim == 512,
-                  "TMEM holds O (256 columns), Q (128 or 64) and S (2 x 64)");
+                  "TMEM holds O (256 columns), Q (128 or 2 x 64) and S (2 x 64)");
     static_assert(kTmemS + 2 * kTmemSCols <= kTmemCols);
     static_assert(kQRopeDims == 64 && kNope > kHalfDims,
                   "CTA 1 holds the rope dims in its last block");

@@ -29,8 +29,10 @@ template <class C>
 CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
     constexpr int kPairWarps =
         2 * C::kWarpsPerGroup;  // a warp group of both CTAs
-    cutlass::arch::ClusterBarrier::init(&sm.q_full, kPairWarps);
-    cutlass::arch::ClusterBarrier::init(&sm.q_empty, 1);
+    for (int b = 0; b < C::kQBufs; ++b) {
+        cutlass::arch::ClusterBarrier::init(&sm.q_full[b], kPairWarps);
+        cutlass::arch::ClusterBarrier::init(&sm.q_empty[b], 1);
+    }
     cutlass::arch::ClusterBarrier::init(&sm.o_full, 1);
     for (int i = 0; i < C::kMergeBuf; ++i)
         cutlass::arch::ClusterBarrier::init(&sm.merge_full[i], 1);
@@ -71,18 +73,6 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
             &sm.kv_full[s], C::kFp8Mma ? C::kIndexWarps : kPairWarps);
         cutlass::arch::ClusterBarrier::init(&sm.kv_empty[s], 1);
     }
-    if constexpr (C::kFp8Mma) {
-        for (int b = 0; b < 2; ++b) {
-            cutlass::arch::ClusterBarrier::init(&sm.pp.m_ready[b],
-                                                C::kWarpsPerGroup);
-            cutlass::arch::ClusterBarrier::init(&sm.pp.m_free[b],
-                                                C::kWarpsPerGroup);
-            cutlass::arch::ClusterBarrier::init(&sm.pp.l_ready[b],
-                                                C::kWarpsPerGroup);
-            cutlass::arch::ClusterBarrier::init(&sm.pp.l_free[b],
-                                                C::kWarpsPerGroup);
-        }
-    }
     cutlass::arch::fence_barrier_init();
 }
 
@@ -120,30 +110,14 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
     find_range<C>(p, sm, cluster);
     const int n = sm.start[2];
     if (wg == 0) {
-        if constexpr (C::kFp8Mma) {
-            if constexpr (C::kSoftmaxRegs < 128) {
-                cutlass::arch::warpgroup_reg_dealloc<C::kSoftmaxRegs>();
-            } else {
-                cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
-            }
-            softmax_wg_pp<C, 0>(p, sm, tmem, t);
-        } else {
-            cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
-            softmax_wg<C>(p, sm, tmem, t);
-        }
+        cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
+        softmax_wg<C>(p, sm, tmem, t);
     } else if (wg == 1) {
         cutlass::arch::warpgroup_reg_alloc<C::kQoRegs>();
         qo_wg<C>(p, maps, sm, tmem, sink_log2, cta, t, cluster);
     } else if (wg == 2) {
-        if constexpr (C::kFp8Mma) {
-            if constexpr (C::kSoftmaxRegs < 128) {
-                cutlass::arch::warpgroup_reg_dealloc<C::kSoftmaxRegs>();
-            } else {
-                cutlass::arch::warpgroup_reg_alloc<C::kSoftmaxRegs>();
-            }
-            softmax_wg_pp<C, 1>(p, sm, tmem, t);
-        } else {
-            cutlass::arch::warpgroup_reg_dealloc<C::kRelayRegs>();
+        cutlass::arch::warpgroup_reg_dealloc<C::kRelayRegs>();
+        if constexpr (!C::kFp8Mma) {
             relay_wg<C>(sm, n, t);
         }
     } else {
@@ -158,7 +132,7 @@ CUTE_DEVICE void run_attention(const PairMlaParams& p,
             index_warp<C>(p, maps, sm, cta, warp - C::kIndexWarp, lane);
         }
     }
-    pdl_trigger();
+    if (!C::kFp8Mma || wg != 2) pdl_trigger();
     tcgen05_before_thread_sync();
     cute::cluster_sync();
     if (warp == C::kAllocWarp) {
@@ -409,37 +383,40 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
         key = __ldg(p.idx[0] + int64_t(tok.y - 1) * p.ld[0] + j);
     } else {
         const int sw = int(g - c_rows);
-        int lo = 0, hi = p.n_req;
-        while (hi - lo > 1) {
-            const int mid = (lo + hi) / 2;
-            if (__ldg(p.cu_seqlens + mid) * p.swa_shift +
-                    mid * (p.ld[1] - p.swa_shift) <=
-                sw)
-                lo = mid;
-            else
-                hi = mid;
-        }
-        const int2 tok = request_tokens(p, lo);
-        const int s = p.swa_shift;
-        const int j = sw - tok.x * s - lo * (p.ld[1] - s);
-        // A request needs n_query * s + W - s shared rows, not n_query * W.
-        // Recover a row from the earliest nonempty query containing it. This
-        // also handles short initial windows and an empty first query.
-        int t = tok.x + max((j - (p.ld[1] - 1) + s - 1) / s, 0);
-        int slot = (t - tok.x) * s + p.ld[1] - 1 - j;
-        for (; t < tok.y && slot < p.ld[1]; ++t, slot += s) {
-            const int len = max(min(__ldg(p.len[1] + t), p.ld[1]), 0);
-            if (slot < len) {
-                const int candidate =
-                    __ldg(p.idx[1] + int64_t(t) * p.ld[1] + slot);
-                // A hole in one query must not erase another query's valid
-                // use of the same chronological row.
-                if (candidate >= 0 && candidate < p.pool_tokens[1]) {
-                    key = candidate;
-                    break;
+        if (lane == 0) {
+            int lo = 0, hi = p.n_req;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) / 2;
+                if (__ldg(p.cu_seqlens + mid) * p.swa_shift +
+                        mid * (p.ld[1] - p.swa_shift) <=
+                    sw)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const int2 tok = request_tokens(p, lo);
+            const int s = p.swa_shift;
+            const int j = sw - tok.x * s - lo * (p.ld[1] - s);
+            // A request needs n_query * s + W - s shared rows, not n_query * W.
+            // Recover a row from the earliest nonempty query containing it. This
+            // also handles short initial windows and an empty first query.
+            int t = tok.x + max((j - (p.ld[1] - 1) + s - 1) / s, 0);
+            int slot = (t - tok.x) * s + p.ld[1] - 1 - j;
+            for (; t < tok.y && slot < p.ld[1]; ++t, slot += s) {
+                const int len = max(min(__ldg(p.len[1] + t), p.ld[1]), 0);
+                if (slot < len) {
+                    const int candidate =
+                        __ldg(p.idx[1] + int64_t(t) * p.ld[1] + slot);
+                    // A hole in one query must not erase another query's valid
+                    // use of the same chronological row.
+                    if (candidate >= 0 && candidate < p.pool_tokens[1]) {
+                        key = candidate;
+                        break;
+                    }
                 }
             }
         }
+        key = __shfl_sync(~0u, key, 0);
         dst = reinterpret_cast<uint4*>(static_cast<uint8_t*>(p.swa_bf) +
                                        int64_t(sw) * C::kDim * C::kElemBytes);
     }
@@ -461,13 +438,14 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                   row * C::kSfBytes + lane);
         if constexpr (C::kFp8Mma) {
-            const nv_bfloat162 kvs2 = __float2bfloat162_rn(C::kKvScale);
-            dst[lane] = bf16_16_to_e4m3_16(
-                scale_bf16_u4(dequant_fp4_8(raw.x, sb), kvs2),
-                scale_bf16_u4(dequant_fp4_8(raw.y, sb), kvs2));
+            const nv_bfloat162 s = __hmul2(e4m3_to_bf16x2(sb),
+                                           __float2bfloat162_rn(C::kKvScale));
+            dst[lane] = bf16_16_to_e4m3_16(dequant_fp4_8_scaled(raw.x, s),
+                                           dequant_fp4_8_scaled(raw.y, s));
         } else {
-            dst[2 * lane] = dequant_fp4_8(raw.x, sb);
-            dst[2 * lane + 1] = dequant_fp4_8(raw.y, sb);
+            const nv_bfloat162 s = e4m3_to_bf16x2(sb);
+            dst[2 * lane] = dequant_fp4_8_scaled(raw.x, s);
+            dst[2 * lane + 1] = dequant_fp4_8_scaled(raw.y, s);
         }
     } else {
         constexpr int kFp8Lanes = C::kNope / C::kChunk;
