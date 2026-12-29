@@ -52,6 +52,9 @@ def test_nf12_zero_metadata():
     assert packed.escape_rate == 1
     assert packed.escapes.shape[0] == n * k // 8 - 8 * len(packed.tiles)
     assert torch.equal(nf12_unpack(packed), w)
+    packed = nf12_pack(w)
+    assert packed.scale == 2 and packed.escape_rate == 0
+    assert torch.equal(nf12_unpack(packed), w)
     w.fill_(2.0**-8)
     packed = nf12_pack(w)
     assert packed.escape_rate == 0 and packed.bits_per_weight < 12.2
@@ -68,6 +71,9 @@ def test_nf12_invalid_parameters():
         nf12_pack(w[:, 1:])
     with pytest.raises(ValueError, match="scale"):
         nf12_pack(w, scale=200)
+    for value in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            nf12_pack(torch.full_like(w, value))
     packed = nf12_pack(w)
     out = torch.empty((m, n), device="cpu", dtype=torch.bfloat16)
     with pytest.raises(TypeError, match="requires a packed weight"):
@@ -195,12 +201,14 @@ def test_nf12_pdl_chain():
     w = _outlier_weight(4096, 4096, 0.002)
     packed = nf12_pack(w)
     x = torch.randn(64, 4096, device="cuda", dtype=torch.bfloat16)
-    ref = nf12_gemm(x, packed, use_pdl=False)
+    first = nf12_gemm(x, packed, use_pdl=False)
+    ref = nf12_gemm(first, packed, use_pdl=False)
+    mid = torch.full_like(first, float("nan"))
     out = torch.full_like(ref, float("nan"))
-    for _ in range(3):
-        assert nf12_gemm(x, packed, out, use_pdl=True) is out
+    nf12_gemm(x, packed, mid, use_pdl=True)
+    assert nf12_gemm(mid, packed, out, use_pdl=True) is out
     assert torch.equal(out, ref)
-    _check_gemm(out, x, w)
+    _check_gemm(out, mid, w)
 
 
 def test_nf12_zero_tokens():

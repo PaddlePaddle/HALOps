@@ -14,7 +14,12 @@
 # limitations under the License.
 """
 
+from dataclasses import dataclass
+from typing import Optional
+
 import torch
+
+__all__ = ["Nf12Weight", "nf12_pack", "nf12_unpack"]
 
 BLOCK_N = 128
 BLOCK_K = 64
@@ -25,6 +30,27 @@ PAD_BITS = 0x3B80  # BF16 2^-8 never escapes.
 _CHUNK_ELEMENTS = 4 * 1024 * 1024
 
 
+@dataclass(frozen=True, eq=False)
+class Nf12Weight:
+    """Packed NF12 weight of an [n, k] BF16 matrix."""
+
+    tiles: torch.Tensor  # uint8 [ceil(n / 128) * ceil(k / 64), TILE_BYTES]
+    escapes: torch.Tensor  # int32 [max(1, overflow escapes), 4]
+    scale: int  # weights are stored times 2^scale
+    n: int
+    k: int
+    num_escaped_groups: int
+
+    @property
+    def bits_per_weight(self) -> float:
+        nbytes = self.tiles.numel() + self.escapes.numel() * 4
+        return nbytes * 8 / (self.n * self.k)
+
+    @property
+    def escape_rate(self) -> float:
+        return self.num_escaped_groups / (self.n * self.k // 8)
+
+
 def _bits(w: torch.Tensor) -> torch.Tensor:
     return w.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
 
@@ -33,13 +59,17 @@ def _choose_scale(weight: torch.Tensor, rows_per_chunk: int) -> int:
     """Power-of-two shift with the fewest escaped groups (then the smallest
     |s|) that keeps every value exactly representable."""
     hist = torch.zeros(256 * 256, dtype=torch.int64, device=weight.device)
+    positive = torch.zeros_like(hist)
     exp_max, exp_min_nz = 0, 255
     for r0 in range(0, weight.shape[0], rows_per_chunk):
         bits = _bits(weight[r0 : r0 + rows_per_chunk])
         e = (bits >> 7) & 0xFF
         g = e.view(e.shape[0], -1, 8)
         gmin, gmax = g.amin(-1), g.amax(-1)
-        hist += torch.bincount((gmin * 256 + gmax).reshape(-1), minlength=256 * 256)
+        bins = gmin * 256 + gmax
+        hist += torch.bincount(bins.flatten(), minlength=256 * 256)
+        unsigned = (bits.view_as(g) < 0x8000).all(-1)
+        positive += torch.bincount(bins[unsigned], minlength=256 * 256)
         exp_max = max(exp_max, int(gmax.max()))
         # Keep subnormal values intact even when a shift would underflow.
         if ((e == 0) & ((bits & 127) != 0)).any():
@@ -48,12 +78,16 @@ def _choose_scale(weight: torch.Tensor, rows_per_chunk: int) -> int:
         if nz.numel():
             exp_min_nz = min(exp_min_nz, int(nz.min()))
     hist = hist.view(256, 256).cpu()
+    positive = positive.view(256, 256).cpu()
     best = None
     for s in range(-64, 65):
         if exp_max + s > 254 or exp_min_nz + s < 1:
             continue
         window = slice(WINDOW_LO - s, WINDOW_HI + 1 - s)
-        key = (-int(hist[window, window].sum()), abs(s), s)
+        # Nonnegative groups with shifted exponents 112/113 encode the escape marker.
+        zero = slice(WINDOW_LO - s, WINDOW_LO - s + 2)
+        hits = hist[window, window].sum() - positive[zero, zero].sum()
+        key = (-int(hits), abs(s), s)
         if best is None or key < best:
             best = key
     if best is None:
@@ -124,10 +158,15 @@ def _pack_rows(sb: torch.Tensor, k_blocks: int, overflow: list, num_overflow: in
     return tiles, rr.numel(), num_overflow
 
 
-@torch.library.custom_op("halops::nf12_pack", mutates_args=())
-def nf12_pack(
-    weight: torch.Tensor, scale: int | None = None
-) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+@torch.no_grad()
+def nf12_pack(weight: torch.Tensor, scale: Optional[int] = None) -> Nf12Weight:
+    """Pack a BF16 [N, K] weight once, before inference or CUDA graph capture.
+
+    N and K must be positive multiples of eight. Each 128 x 64 tile stores
+    eight exceptional groups inline and indexes any others in an overflow
+    buffer. The optional exponent shift must preserve the weight bit for bit.
+    Repack after modifying the weight. The returned buffers are read-only.
+    """
     if weight.dtype != torch.bfloat16 or weight.ndim != 2:
         raise ValueError("nf12_pack expects a BF16 matrix [N, K]")
     n, k = weight.shape
@@ -137,6 +176,8 @@ def nf12_pack(
         with torch.cuda.device(weight.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Call nf12_pack before CUDA graph capture")
+    if not torch.isfinite(weight).all():
+        raise ValueError("nf12_pack requires finite weights")
     rows_per_chunk = max(1, _CHUNK_ELEMENTS // (k * BLOCK_N)) * BLOCK_N
     s = _choose_scale(weight, rows_per_chunk) if scale is None else scale
     if not isinstance(s, int) or not -126 <= s <= 126:
@@ -169,13 +210,17 @@ def nf12_pack(
         if num_overflow
         else torch.zeros(1, 4, dtype=torch.int32, device=weight.device)
     )
-    return torch.cat(tiles).contiguous(), escapes.contiguous(), s, num_escaped
+    return Nf12Weight(
+        torch.cat(tiles).contiguous(), escapes.contiguous(), s, n, k, num_escaped
+    )
 
 
-@torch.library.custom_op("halops::nf12_unpack", mutates_args=())
-def nf12_unpack(
-    tiles: torch.Tensor, escapes: torch.Tensor, scale: int, n: int, k: int
-) -> torch.Tensor:
+def nf12_unpack(packed: Nf12Weight) -> torch.Tensor:
+    """Recover the original BF16 [N, K] weight from the packed buffers."""
+    if not isinstance(packed, Nf12Weight):
+        raise TypeError("nf12_unpack requires a packed weight from nf12_pack")
+    tiles, escapes = packed.tiles, packed.escapes
+    scale, n, k = packed.scale, packed.n, packed.k
     k_blocks = -(-k // BLOCK_K)
     n_blocks = -(-n // BLOCK_N)
     t = tiles.view(n_blocks, k_blocks, TILE_BYTES)

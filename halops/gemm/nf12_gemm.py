@@ -14,56 +14,14 @@
 # limitations under the License.
 """
 
-from dataclasses import dataclass
 from typing import Optional
 
 import torch
 
 import halops.halops_kernel as halops_kernel
-from halops.ops import nf12
+from halops.ops import Nf12Weight
 
-__all__ = ["Nf12Weight", "nf12_pack", "nf12_unpack", "nf12_gemm"]
-
-
-@dataclass(frozen=True, eq=False)
-class Nf12Weight:
-    """Packed NF12 weight of an [n, k] BF16 matrix."""
-
-    tiles: torch.Tensor  # uint8 [ceil(n / 128) * ceil(k / 64), TILE_BYTES]
-    escapes: torch.Tensor  # int32 [max(1, overflow escapes), 4]
-    scale: int  # weights are stored times 2^scale
-    n: int
-    k: int
-    num_escaped_groups: int
-
-    @property
-    def bits_per_weight(self) -> float:
-        nbytes = self.tiles.numel() + self.escapes.numel() * 4
-        return nbytes * 8 / (self.n * self.k)
-
-    @property
-    def escape_rate(self) -> float:
-        return self.num_escaped_groups / (self.n * self.k // 8)
-
-
-@torch.no_grad()
-def nf12_pack(weight: torch.Tensor, scale: Optional[int] = None) -> Nf12Weight:
-    """Pack a BF16 [N, K] weight once, before inference or CUDA graph capture.
-
-    N and K must be positive multiples of eight. Each 128 x 64 tile stores
-    eight exceptional groups inline and indexes any others in an overflow
-    buffer. The optional exponent shift must preserve the weight bit for bit.
-    Repack after modifying the weight. The returned buffers are read-only.
-    """
-    tiles, escapes, shift, count = nf12.nf12_pack(weight, scale)
-    return Nf12Weight(tiles, escapes, shift, *weight.shape, count)
-
-
-def nf12_unpack(packed: Nf12Weight) -> torch.Tensor:
-    """Recover the original BF16 [N, K] weight from the packed buffers."""
-    return nf12.nf12_unpack(
-        packed.tiles, packed.escapes, packed.scale, packed.n, packed.k
-    )
+__all__ = ["nf12_gemm"]
 
 
 def nf12_gemm(
