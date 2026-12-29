@@ -54,7 +54,7 @@ struct Fp8Smem<T, true> {
 template <class T, bool kQst, bool kPostmix = false>
 struct PairMlaSmemT {
     alignas(T::kAtomBytes) uint8_t kv[T::kKvStages][T::kStageBytes];
-    alignas(T::kAtomBytes) uint8_t p[2][T::kHeads * T::kPRowPitch];
+    alignas(T::kAtomBytes) uint8_t p[T::kPBufs][T::kHeads * T::kPRowPitch];
     alignas(T::kAtomBytes) uint8_t qo_stage[2][T::kQBoxBytes];  // [dims half]
     [[no_unique_address]] MixBuf<T, kPostmix> pm;
     [[no_unique_address]] QBufs<T, kQst> qb;
@@ -80,13 +80,13 @@ struct PairMlaSmemT {
         merge_full[T::kMergeBuf];
     uint64_t qs_full;  // a Q round landed in qo_stage (not used by kQst)
     uint64_t qb_full[2];
-    uint64_t pm_stage_ready, pm_done[2];
+    uint64_t pm_stage_ready[2], pm_done[2];
     uint64_t ml_full[2], ml_empty[2];
     uint64_t rs_full[2];  // kQnr: rs[b] written
     uint64_t idx_full[T::kIdxStages], idx_empty[T::kIdxStages];
     uint64_t raw_full[T::kKvStages], kv_full[T::kKvStages],
         kv_empty[T::kKvStages];
-    uint64_t s_full[2], s_empty[2], p_full[2], pv_done[4];
+    uint64_t s_full[2], s_empty[2], p_full[T::kPBufs], pv_done[4];
     uint32_t tmem_base;
 };
 

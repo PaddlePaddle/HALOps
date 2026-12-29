@@ -604,26 +604,23 @@ CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
     qo_sync_after<C>(xor_words(v + C::kQVecs - 1, 1));
 }
 
-// Quantizes bf16 v[0..31] into e4m3 packed in v[0..15] in-place before q_empty.
-template <class C>
-CUTE_DEVICE void quant_q_fp8_inplace(const typename C::Smem& sm, int t,
-                                     uint4 (&v)[C::kQVecs]) {
-    const nv_bfloat162 s2 = __float2bfloat162_rn(sm.fp8.qamax[t % C::kHeads]);
-    CUTLASS_PRAGMA_UNROLL
-    for (int q = 0; q < C::kQVecs / 2; ++q) {
-        v[q] = bf16_16_to_e4m3_16(scale_bf16_u4(v[2 * q], s2),
-                                  scale_bf16_u4(v[2 * q + 1], s2));
-    }
-}
-
 template <class C>
 CUTE_DEVICE void store_q(typename C::Smem& sm, uint32_t lane_base, int t,
                          int qb, const uint4 (&v)[C::kQVecs]) {
     const uint32_t q_base = lane_base + C::kTmemQ + qb * C::kTmemQCols;
     if constexpr (C::kFp8Mma) {
+        const nv_bfloat162 s2 =
+            __float2bfloat162_rn(sm.fp8.qamax[t % C::kHeads]);
         CUTLASS_PRAGMA_UNROLL
         for (int g = 0; g < C::kQVecs / 8; ++g) {
-            tmem_st_32dp32bNx<16>(q_base + 16 * g, &v[4 * g]);
+            uint4 out[4];
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                const int q = 4 * g + i;
+                out[i] = bf16_16_to_e4m3_16(scale_bf16_u4(v[2 * q], s2),
+                                             scale_bf16_u4(v[2 * q + 1], s2));
+            }
+            tmem_st_32dp32bNx<16>(q_base + 16 * g, out);
         }
     } else {
         CUTLASS_PRAGMA_UNROLL
@@ -821,8 +818,10 @@ CUTE_DEVICE void stage_two_quarters(typename C::Smem& sm, int t,
     cutlass::arch::fence_view_async_shared();
     tcgen05_before_thread_sync();
     __syncwarp();
-    if (t % C::kWarp == 0)
-        cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready, 0, 1);
+    if (t % C::kWarp == 0) {
+        cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready[0], 0, 1);
+        cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready[1], 0, 1);
+    }
 }
 
 // Reads half 0 of O from TMEM directly into sm.qo_stage[0..1] (Q0, t<64) and
@@ -1080,13 +1079,17 @@ CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
         // then drain O half 1 into w1[64] so Batch 1 can reuse all of
         // O[0..255].
         read_o0_to_smem<C>(sm, lane_base, t, scale);
-        uint32_t w1[C::kOHalf / 2];
-        read_o_bf16_keep<C>(lane_base, 1, scale, w1);
         cutlass::arch::fence_view_async_shared();
         tcgen05_before_thread_sync();
         __syncwarp();
         if (t % C::kWarp == 0)
-            cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready, 0, 1);
+            cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready[0], 0, 1);
+        uint32_t w1[C::kOHalf / 2];
+        read_o_bf16_keep<C>(lane_base, 1, scale, w1);
+        tcgen05_before_thread_sync();
+        __syncwarp();
+        if (t % C::kWarp == 0)
+            cutlass::arch::ClusterBarrier::arrive(&sm.pm_stage_ready[1], 0, 1);
 
         // Batch 1: pv_warp issues Q0 (O[0..127]) and Q2 (O[128..255]) UMMAs.
         // Overlap inverse RoPE of w1 (dims 448..511) with Batch 1 UMMAs.
@@ -1711,9 +1714,6 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
                 }
             }
             const int qb = unit % C::kQBufs;
-            if constexpr (C::kFp8Mma) {
-                quant_q_fp8_inplace<C>(sm, t, qv);
-            }
             if (unit >= C::kQBufs) {
                 qo_wait<C>(&sm.q_empty[qb], ((unit / C::kQBufs) & 1) ^ 1, t);
                 tcgen05_after_thread_sync();

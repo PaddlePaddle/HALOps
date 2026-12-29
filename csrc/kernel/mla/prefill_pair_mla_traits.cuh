@@ -92,6 +92,7 @@ struct PairMlaTraits {
     static constexpr int kPvBlocksPerMma = kLocalBlocks / kPvMmas;
 
     static constexpr int kKvStages = kFp8Mma ? 8 : 4;
+    static constexpr int kPBufs = kFp8Mma ? 4 : 2;
     // Merge ring: KV-stage boxes a split pair's parts stream through.
     static constexpr int kMergeBuf = 4;
     static constexpr int kIdxStages = 8;
@@ -104,8 +105,8 @@ struct PairMlaTraits {
     static constexpr int kThreads = 4 * kWarpGroup;
     static constexpr int kQkWarp = 12, kPvWarp = 13, kIndexWarp = 14,
                          kAllocWarp = 15;
-    static constexpr int kSoftmaxRegs = kFp8Mma ? 192 : 152,
-                         kQoRegs = kFp8Mma ? 232 : 200,
+    static constexpr int kSoftmaxRegs = kFp8Mma ? 184 : 152,
+                         kQoRegs = kFp8Mma ? 240 : 200,
                          kRelayRegs = kFp8Mma ? 24 : 104,
                          kAuxRegs = kFp8Mma ? 64 : 56;
 
@@ -123,10 +124,10 @@ struct PairMlaTraits {
     static constexpr uint32_t kPairBar = 1, kQoBar = 4;
 
     static constexpr float kMaxInit = -1e30f;
-    // Lazy rescale: O is rescaled when a row max grows by more than 2^6.
-    static constexpr float kRescaleLog2 = 6.0f;
+    // Lazy rescale: O is rescaled when a row max grows by more than 2^kRescaleLog2.
+    static constexpr float kRescaleLog2 = kFp8Mma ? 4.0f : 6.0f;
     // FP8 P exponent offset: kRescaleLog2 + kPExpOffset = 8 <= log2(448).
-    static constexpr float kPExpOffset = kFp8Mma ? 2.0f : 0.0f;
+    static constexpr float kPExpOffset = kFp8Mma ? 4.0f : 0.0f;
     // Power-of-2 KV prescale in predq (pulls RoPE subnormals into normal e4m3).
     static constexpr float kKvScale = kFp8Mma ? 4.0f : 1.0f;
     static constexpr int kKvScaleShift = kFp8Mma ? 2 : 0;
@@ -180,6 +181,8 @@ struct PairMlaTraits {
                       : kRowBytes == kNope + kQRopeDims * sizeof(__nv_bfloat16),
                   "cache row layout");
     static_assert(kMergeBuf <= kKvStages);
+    static_assert(kPBufs <= 4 && (kPBufs & (kPBufs - 1)) == 0 &&
+                  kPBufs <= kKvStages);
     static_assert(kSoftmaxRegs + kQoRegs + kRelayRegs + kAuxRegs ==
                   4 * kWarpGroup);
 };
@@ -195,6 +198,7 @@ struct PairSchedTraits {
     // Schedule cost of an n-tile pair in quarter tiles: 4 n plus a fixed cost.
     static constexpr int kPairFixQst = 24;
     static constexpr int kPairFix = 24;
+    static constexpr int kPairFixFp8 = 48;
     static constexpr int kTileCost = 4;
 };
 

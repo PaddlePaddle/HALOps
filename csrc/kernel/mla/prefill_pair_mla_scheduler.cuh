@@ -109,10 +109,15 @@ CUTE_DEVICE int range_lo(int c, int total, int clusters) {
 
 template <class C>
 CUTE_DEVICE int pair_cost(int n) {
-    return C::kQst
-               ? PairSchedTraits::kTileCost * n + PairSchedTraits::kPairFixQst
-               : max(PairSchedTraits::kTileCost * n,
-                     PairSchedTraits::kPairFix + n);
+    if constexpr (C::kQst) {
+        return PairSchedTraits::kTileCost * n + PairSchedTraits::kPairFixQst;
+    } else if constexpr (C::kFp8Mma) {
+        return max(PairSchedTraits::kTileCost * n,
+                   PairSchedTraits::kPairFixFp8);
+    } else {
+        return max(PairSchedTraits::kTileCost * n,
+                   PairSchedTraits::kPairFix + n);
+    }
 }
 
 // Clusters to schedule; the rest get an empty range and exit.

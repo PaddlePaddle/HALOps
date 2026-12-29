@@ -42,9 +42,11 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
             cutlass::arch::ClusterBarrier::init(&sm.qb_full[b], 1);
     }
     if constexpr (C::kPostmix) {
-        cutlass::arch::ClusterBarrier::init(&sm.pm_stage_ready, kPairWarps);
-        for (int b = 0; b < 2; ++b)
+        for (int b = 0; b < 2; ++b) {
+            cutlass::arch::ClusterBarrier::init(&sm.pm_stage_ready[b],
+                                                kPairWarps);
             cutlass::arch::ClusterBarrier::init(&sm.pm_done[b], 1);
+        }
     }
     for (int b = 0; b < 2; ++b) {
         cutlass::arch::ClusterBarrier::init(&sm.o_empty[b], kPairWarps);
@@ -54,6 +56,8 @@ CUTE_DEVICE void init_barriers(typename C::Smem& sm) {
                                             C::kWarpsPerGroup / 2);
         cutlass::arch::ClusterBarrier::init(&sm.s_full[b], 1);
         cutlass::arch::ClusterBarrier::init(&sm.s_empty[b], kPairWarps);
+    }
+    for (int b = 0; b < C::kPBufs; ++b) {
         cutlass::arch::ClusterBarrier::init(&sm.p_full[b], kPairWarps);
     }
     for (int b = 0; b < 4; ++b) {

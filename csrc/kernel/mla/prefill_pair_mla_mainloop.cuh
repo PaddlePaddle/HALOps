@@ -446,8 +446,9 @@ CUTE_DEVICE void pv_warp(const PairMlaParams& p, typename C::Smem& sm,
     Unit u;
     for (int i = 0, unit = 0; cur.next<C>(p, sm.unit_lens, u); ++unit) {
         for (int k = 0; k < u.n; ++k, ++i) {
-            const int s = i % C::kKvStages, pb = i % 2;
-            cutlass::arch::ClusterBarrier::wait(&sm.p_full[pb], (i / 2) & 1);
+            const int s = i % C::kKvStages, pb = i % C::kPBufs;
+            cutlass::arch::ClusterBarrier::wait(&sm.p_full[pb],
+                                                (i / C::kPBufs) & 1);
             CUTLASS_PRAGMA_UNROLL
             for (int m = 0; m < C::kPvMmas; ++m) {
                 if (k == 0 && unit > 0)
@@ -490,7 +491,7 @@ CUTE_DEVICE void pv_warp(const PairMlaParams& p, typename C::Smem& sm,
                         CUTLASS_PRAGMA_UNROLL
                         for (int batch = 0; batch < 2; ++batch) {
                             cutlass::arch::ClusterBarrier::wait(
-                                &sm.pm_stage_ready, batch);
+                                &sm.pm_stage_ready[0], batch);
                             tcgen05_after_thread_sync();
                             CUTLASS_PRAGMA_UNROLL
                             for (int ks = 0; ks < kPmSteps; ++ks) {
@@ -505,6 +506,9 @@ CUTE_DEVICE void pv_warp(const PairMlaParams& p, typename C::Smem& sm,
                             __syncwarp();
                             cutlass::arch::umma_arrive_multicast_2x1SM(
                                 &sm.pm_done[0], C::kBothCtas);
+                            cutlass::arch::ClusterBarrier::wait(
+                                &sm.pm_stage_ready[1], batch);
+                            tcgen05_after_thread_sync();
                             CUTLASS_PRAGMA_UNROLL
                             for (int ks = 0; ks < kPmSteps; ++ks) {
                                 PmMma::fma(
@@ -545,16 +549,16 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
                               int i, int k, uint32_t lane_base, int t, int b,
                               float& m, float& l) {
     const int head = t % C::kHeads, half = t / C::kHeads;
-    const int is = i % C::kIdxStages, sb = i % 2;
+    const int is = i % C::kIdxStages, sb = i % 2, pb = i % C::kPBufs;
     constexpr int kQuads = C::kHalf / 4;
     const uint32_t ph_idx = (i / C::kIdxStages) & 1, ph_s = (i / 2) & 1;
     const bool idx_ok =
         cutlass::arch::ClusterBarrier::test_wait(&sm.idx_full[is], ph_idx, 1);
     const bool s_ok =
         cutlass::arch::ClusterBarrier::test_wait(&sm.s_full[sb], ph_s, 1);
-    const int j_prev = i > 1 ? i - 2 : 0;
+    const int j_prev = i >= C::kPBufs ? i - C::kPBufs : 0;
     const bool pv_ok = cutlass::arch::ClusterBarrier::test_wait(
-        &sm.pv_done[j_prev & 3], (j_prev >> 2) & 1, i > 1);
+        &sm.pv_done[j_prev & 3], (j_prev >> 2) & 1, i >= C::kPBufs);
     if (!idx_ok) cutlass::arch::ClusterBarrier::wait(&sm.idx_full[is], ph_idx);
     // Valid word `half` holds this thread's keys [half * kHalf, +kHalf).
     static_assert(C::kHalf == C::kWarp, "one valid word per half");
@@ -573,16 +577,16 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
     tmem_ld_32dp32bNx<C::kHalf>(
         lane_base + C::kTmemS + sb * C::kTmemSCols + half * C::kHalf, own);
     cutlass::arch::fence_view_async_tmem_load();
-    CUTLASS_PRAGMA_UNROLL
-    for (int q = 0; q < kQuads; ++q) {
-        peer[q ^ (t % kQuads)] = make_float4(
-            other[4 * q], other[4 * q + 1], other[4 * q + 2], other[4 * q + 3]);
-    }
     tcgen05_before_thread_sync();
     __syncwarp();
     if (t % C::kWarp == 0) {
         cutlass::arch::ClusterBarrier::arrive(&sm.s_empty[sb], 0, 1);
         cutlass::arch::ClusterBarrier::arrive(&sm.idx_empty[is]);
+    }
+    CUTLASS_PRAGMA_UNROLL
+    for (int q = 0; q < kQuads; ++q) {
+        peer[q ^ (t % kQuads)] = make_float4(
+            other[4 * q], other[4 * q + 1], other[4 * q + 2], other[4 * q + 3]);
     }
     pair_sync<C>(t);
     const float4* const got = reinterpret_cast<const float4*>(sm.xchg[t]);
@@ -634,8 +638,8 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
             const uint16_t lo = f32x2_to_e4m3x2(e0.x, e0.y);
             const uint16_t hi = f32x2_to_e4m3x2(e1.x, e1.y);
             pk[c / 4] = uint32_t(lo) | (uint32_t(hi) << 16);
-            sum = __fadd2_rn(sum, e4m3x2_to_float2(lo));
-            sum1 = __fadd2_rn(sum1, e4m3x2_to_float2(hi));
+            sum = __fadd2_rn(sum, e0);
+            sum1 = __fadd2_rn(sum1, e1);
         }
         sum = __fadd2_rn(sum, sum1);
     } else {
@@ -663,21 +667,21 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
         }
         cutlass::arch::fence_view_async_tmem_store();
     }
-    // P buffer i % 2 is free once PV(i - 2) is done.
-    if (i > 1 && !pv_ok) wait_pv<C>(sm, i - 2);
+    // P buffer i % kPBufs is free once PV(i - kPBufs) is done.
+    if (i >= C::kPBufs && !pv_ok) wait_pv<C>(sm, i - C::kPBufs);
     CUTLASS_PRAGMA_UNROLL
     for (int q = 0; q < C::kHalf / C::kElemsPerChunk; ++q) {
         const int chunk = half * (C::kHalf / C::kElemsPerChunk) + q;
         const int off = C::kFp8Mma ? sw64_offset<C>(head, chunk)
                                    : sw128_offset<C>(head, chunk);
-        *reinterpret_cast<uint4*>(sm.p[sb] + off) =
+        *reinterpret_cast<uint4*>(sm.p[pb] + off) =
             reinterpret_cast<const uint4*>(pk)[q];
     }
     cutlass::arch::fence_view_async_shared();
     tcgen05_before_thread_sync();
     __syncwarp();
     if (t % C::kWarp == 0)
-        cutlass::arch::ClusterBarrier::arrive(&sm.p_full[sb], 0, 1);
+        cutlass::arch::ClusterBarrier::arrive(&sm.p_full[pb], 0, 1);
 }
 
 // Per unit: online softmax over its tiles, row max and sum to the Q/O WG.
