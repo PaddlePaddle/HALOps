@@ -44,7 +44,6 @@ struct RoutedUpProjectionBase
         UpProjectionBase<KernelTraits, typename KernelTraits::RoutedUpGemm>;
     using Base::kAccColsPerThread;
     using Base::kNumSlots;
-    using Base::kQuantGroups;
     using typename Base::Accumulator;
     using typename Base::Dims;
     using typename Base::SharedStorage;
@@ -201,34 +200,29 @@ struct RoutedUpProjectionBase
                                         std::uint32_t e, std::uint32_t gemm_n,
                                         std::uint32_t base_feature,
                                         std::uint32_t tok) {
-        using Quant = typename Base::OutputQuantizer::Quant;
+        using Quantizer = typename Base::OutputQuantizer;
+        using Quant = typename Base::OutputQuant;
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         std::uint32_t dest_row = 0u;
         if (!output_row(smem, e, tok, gemm_n, dest_row)) {
             return;
         }
 
-        typename Quant::ElementType quantized[kQuantGroups];
-        typename Base::OutputQuantizer::ScaleArray scales;
-        typename Base::OutputQuantizer::Values values;
-#pragma unroll
-        for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
-            values[i] =
-                smem->routed_experts.act_up_out[lane_idx + i * 32u][tok];
-        }
-        Base::OutputQuantizer::quantize(values, quantized, scales);
+        typename Base::QuantizedValues quantized;
+        typename Quantizer::ScaleArray scales;
+        Base::quantize_output_row(smem->routed_experts.act_up_out, tok,
+                                  quantized, scales);
         auto* const out =
             &workspace->routed_up_out.values(dest_row, base_feature);
         auto* const scale = &workspace->routed_up_out.scales(
             dest_row, base_feature / Quant::kBlockSize);
 #pragma unroll
-        for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
+        for (std::uint32_t i = 0; i < Quantizer::kValuesPerThread; ++i) {
             out[i * 32u + lane_idx] = quantized[i];
         }
         if (lane_idx == 0u) {
 #pragma unroll
-            for (std::uint32_t i = 0; i < Base::OutputQuantizer::kNumGroups;
-                 ++i) {
+            for (std::uint32_t i = 0; i < Quantizer::kNumGroups; ++i) {
                 scale[i] = scales[i];
             }
         }

@@ -141,7 +141,8 @@ def routed_and_shared(
     # The quantized reference keeps gate/up accumulators in FP32 until activation.
     activation = _mxfp8_activation if quantized else torch.Tensor.bfloat16
     x = activation(inp["input_bf16"])
-    latent = (x @ inp["latent_down_weight"].to(x.dtype).T).bfloat16()
+    latent_x = inp["input_bf16"] if inp.get("latent_dtype") == "bf16" else x
+    latent = (latent_x @ inp["latent_down_weight"].to(latent_x.dtype).T).bfloat16()
     latent = activation(latent)
 
     def expert_gemm(acts: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

@@ -74,6 +74,11 @@ struct QuantizedActivationSmem {
     }
 };
 
+template <std::uint32_t NumSlots, std::uint32_t TileShapeN,
+          std::uint32_t TileShapeK, std::uint32_t QuantBlock>
+struct QuantizedActivationSmem<NumSlots, TileShapeN, TileShapeK, QuantBlock,
+                               QuantMethod::kNone> {};
+
 template <class GemmTraits, std::uint32_t NumSlots,
           bool UseBlockscaled = GemmTraits::MmaCore::kUseBlockscaled>
 struct WeightScaleStorageT;
@@ -186,7 +191,11 @@ struct LatentDownSmemT {
         GemmTraits::InputQuant::kBlockSize, GemmTraits::InputQuant::kMethod>
         quantized_input;
 
-    WeightScaleStorageT<GemmTraits, kWeightScaleSlots, kUseBlockscaled> w_scale;
+    struct NoScale {};
+    std::conditional_t<GemmTraits::WeightQuant::kMethod == QuantMethod::kNone,
+                       NoScale,
+                       WeightScaleStorageT<GemmTraits, kWeightScaleSlots>>
+        w_scale;
 
     static constexpr std::uint32_t kOutLboChunkK =
         LboChunkK<typename GemmTraits::OutputQuant::ElementType>::value;
@@ -194,6 +203,7 @@ struct LatentDownSmemT {
         GemmTraits::kTileShapeM / kOutLboChunkK;
     alignas(16) DataType::ElementA
         act_out[kNumOutChunks][GemmTraits::kTileShapeN][kOutLboChunkK];
+    alignas(16) float token_amax[GemmTraits::kTileShapeN];
 };
 
 // The shared expert's own storage, in the union with the other phases.
@@ -354,10 +364,12 @@ struct GemmSlots<Dims, LatentDownGemmTraits<Dims>> {
     // The blockscaled latent phase refills one SFA/SFB set per K tile.
     static constexpr std::uint32_t kTmemScaleSlots =
         LatentDownGemmTraits<Dims>::MmaCore::kUseBlockscaled ? 1u : 0u;
-    // A blockscaled phase's single accumulator is reused; the blockwise
+    // BF16 and MX reuse a single accumulator. The blockwise
     // pipeline keeps one per ring slot.
     static constexpr std::uint32_t kTmemAccSlots =
-        LatentDownGemmTraits<Dims>::MmaCore::kUseBlockscaled ? 1u : kNumSlots;
+        Gemm::MmaCore::kUseBlockscaled || Config::kLatentUseBfloat16
+            ? 1u
+            : kNumSlots;
 };
 
 // The router's weight and input rings share one depth; it keeps no scale

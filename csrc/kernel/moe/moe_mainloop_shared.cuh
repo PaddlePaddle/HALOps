@@ -54,9 +54,6 @@ struct SharedUpProjectionBase
                   "the shared up and down passes share the phase's CTA range");
 
     static constexpr std::uint32_t kNumUpSlots = Base::kNumSlots;
-    static constexpr std::uint32_t kInputSwizzleBoxK =
-        decltype(SharedExpertSmem<Dims, SharedUpGemm,
-                                  SharedDownGemm>::input)::kSwizzleBoxK;
     // TMA byte count for the staged BF16 input tile.
     static constexpr std::uint32_t kInputTileTxBytes =
         SharedUpGemm::kTileShapeN * SharedUpGemm::kTileShapeK *
@@ -141,31 +138,23 @@ struct SharedUpProjectionBase
 
     // Quantize one staged input K tile and hand its slot back to the loader.
     __device__ static void quantize_input_tile(SharedStorage* __restrict__ smem,
-                                               std::uint32_t gemm_n,
-                                               std::uint32_t k_iter_id,
-                                               std::uint32_t k_tile_base) {
-        constexpr std::uint32_t kBlocksPerTile =
-            SharedUpGemm::MmaCore::kNumSwizzleBoxKs;
+                                               std::uint32_t batch_size,
+                                               std::uint32_t k_iter_id) {
+        using Quantizer = SmemTileQuantizer<typename SharedUpGemm::InputQuant,
+                                            SharedUpGemm::kTileShapeN,
+                                            SharedUpGemm::kTileShapeK>;
+        static_assert(SharedUpGemm::kTileShapeN == SharedUpGemm::kGemmN,
+                      "the staged tile must span the scale table's token axis");
         const std::uint32_t warp_idx = WarpRole::get_calc_warp_idx();
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
         const std::uint32_t slot = k_iter_id % kNumUpSlots;
         smem->barriers.shared_up.wait_weight_empty(k_iter_id);
         smem->barriers.shared_up.input_ready.wait(k_iter_id);
-        const std::uint32_t k_tile = k_tile_base + k_iter_id;
-        const std::uint32_t blocks_base = k_tile * kBlocksPerTile;
-        // A blockwise tile's scale rows live in its staging slot.
-        const SmemTileQuantizer<typename SharedUpGemm::InputQuant,
-                                SharedUpGemm::kTileShapeN, 128u,
-                                kInputSwizzleBoxK, kBlocksPerTile,
-                                SharedUpGemm::MmaCore::kUseBlockscaled>
-            tile(slot, blocks_base, /*scale_row_base=*/slot * kBlocksPerTile,
-                 /*row_start=*/0u, gemm_n);
-        const auto* const act = reinterpret_cast<const DataType::ElementA*>(
-            &smem->shared_expert.input.data[slot][0][0][0]);
-        tile.quantize_warp(warp_idx, WarpRole::kCalcWarpCount, act,
-                           &smem->shared_expert.quantized_input.data[0],
-                           smem->shared_expert.quantized_input.scale_ptr(),
-                           k_tile * SharedUpGemm::kTileShapeK);
+        const Quantizer tile(slot, /*row_start=*/0u, batch_size);
+        const auto* act = &smem->shared_expert.input.data[slot][0][0][0];
+        auto& input = smem->shared_expert.quantized_input;
+        tile.quantize(warp_idx, WarpRole::kCalcWarpCount, act, input.data,
+                      input.scale_ptr());
         cutlass::arch::fence_view_async_shared();
         WarpRole::sync_calc_threads();
         if (warp_idx == 0u && lane_idx == 0u) {
@@ -180,21 +169,16 @@ struct SharedUpProjectionBase
         std::uint32_t slab) {
         const std::uint32_t warp_idx = WarpRole::get_warp_idx();
         const std::uint32_t lane_idx = WarpRole::get_lane_idx();
-        constexpr std::uint32_t kQuantGroups = Base::kOutputFeatureBlock / 32u;
-        constexpr auto kGroupsPerSlab = Base::OutputQuantizer::kNumGroups;
+        using Quantizer = typename Base::OutputQuantizer;
+        constexpr auto kGroupsPerSlab = Quantizer::kNumGroups;
         const std::uint32_t first_group = slab * kGroupsPerSlab;
 #pragma unroll 1
         for (std::uint32_t tok = warp_idx; tok < gemm_n;
              tok += WarpRole::kCalcWarpCount) {
-            DataType::ElementQA quantized[kQuantGroups];
-            typename Base::OutputQuantizer::ScaleArray scales;
-            typename Base::OutputQuantizer::Values values;
-#pragma unroll
-            for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
-                values[i] =
-                    smem->shared_expert.act_up_out[lane_idx + i * 32u][tok];
-            }
-            Base::OutputQuantizer::quantize(values, quantized, scales);
+            typename Base::QuantizedValues quantized;
+            typename Quantizer::ScaleArray scales;
+            Base::quantize_output_row(smem->shared_expert.act_up_out, tok,
+                                      quantized, scales);
             if (lane_idx == 0u) {
 #pragma unroll
                 for (std::uint32_t i = 0; i < kGroupsPerSlab; ++i) {
@@ -203,7 +187,7 @@ struct SharedUpProjectionBase
                 }
             }
 #pragma unroll
-            for (std::uint32_t i = 0; i < kQuantGroups; ++i) {
+            for (std::uint32_t i = 0; i < Quantizer::kValuesPerThread; ++i) {
                 const std::uint32_t feat = lane_idx + i * 32u;
                 const std::uint32_t feature =
                     slab * Base::kOutputFeatureBlock + feat;
@@ -418,14 +402,14 @@ struct SharedUpProjection<KernelTraits, true>
 #pragma unroll 1
             for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
                  ++k_iter_id) {
-                quantize_input_tile(smem, gemm_n, k_iter_id, k_tile_base);
+                Base::quantize_input_tile(smem, gemm_n, k_iter_id);
             }
             load_accumulators(smem, gate, up);
         }
         Base::combine_gated_activation(smem, activation, situ_beta,
                                        situ_linear_beta, gate, up, runtime);
         if (split == 0u && WarpRole::is_calc_warp(warp_idx)) {
-            quantize_output(workspace, smem, gemm_n, slab);
+            Base::quantize_output(workspace, smem, gemm_n, slab);
         }
         // All split readers and publishers finish before the next phase.
         __syncthreads();
@@ -544,7 +528,7 @@ struct SharedUpProjection<KernelTraits, false>
         Base::combine_gated_activation(smem, activation, situ_beta,
                                        situ_linear_beta, gate, up, runtime);
         if (split == 0u && WarpRole::is_calc_warp(warp_idx)) {
-            quantize_output(workspace, smem, gemm_n, slab);
+            Base::quantize_output(workspace, smem, gemm_n, slab);
         }
         // All split readers and publishers finish before the next phase.
         __syncthreads();
@@ -606,11 +590,11 @@ struct SharedUpProjection<KernelTraits, false>
                                        SharedUpGemm::WeightQuant::kBlockSize;
         const std::uint32_t up_row =
             gemm_m / 2u / SharedUpGemm::WeightQuant::kBlockSize + gate_row;
-        quantize_input_tile(smem, gemm_n, 0u, k_tile_base);
+        Base::quantize_input_tile(smem, gemm_n, 0u);
 #pragma unroll 1
         for (std::uint32_t k_iter_id = 1; k_iter_id < num_k_tiles;
              ++k_iter_id) {
-            quantize_input_tile(smem, gemm_n, k_iter_id, k_tile_base);
+            Base::quantize_input_tile(smem, gemm_n, k_iter_id);
             dequant(up_scale, smem, k_iter_id - 1u, gate, up, gate_row, up_row,
                     k_blocks_base, scale_blocks);
         }

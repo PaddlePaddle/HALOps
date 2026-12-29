@@ -69,6 +69,7 @@ def _format_scenario_str(scenario: str, row: dict) -> str:
             row["tp_size"],
             row["quant_mode"],
             row.get("active_experts"),
+            row.get("dtype") if row.get("dtype") in ("fp8", "bf16") else None,
         )
     else:
         return attention_scenario_str(
@@ -169,6 +170,11 @@ def _format_common_config(row: dict) -> str:
             f"H={row['hidden_size']}, N={row['intermediate_size']}, "
             f"L={row['latent_size']}, tp_size={row['tp_size']}, "
             f"{row['quant_mode']}, {row['activation']}"
+            + (
+                f", latent_dtype={row['dtype']}"
+                if row.get("dtype") in ("fp8", "bf16")
+                else ""
+            )
         )
     else:
         return (
@@ -498,11 +504,20 @@ def generate_report(
             df = df.assign(refcheck_reference="golden")
         else:
             df = df.fillna({"refcheck_reference": "golden"})
+        # Legacy CSVs recorded the backend dtype. Both backends used FP8
+        # latent weights for those runs, so keep their rows together.
+        if "dtype" not in df:
+            df = df.assign(dtype="fp8")
+        else:
+            df = df.assign(
+                dtype=df["dtype"].where(df["dtype"].isin(("fp8", "bf16")), "fp8")
+            )
         group_keys = [
             "tokens",
             "top_k",
             "quant_mode",
             "refcheck_reference",
+            "dtype",
             "activation",
             "scoring_func",
             "renormalize",
@@ -510,11 +525,11 @@ def generate_report(
             "grid_cap",
             "use_cuda_graph",
         ]
-        # top_k/quant_mode/activation ride in the config cell, not in columns.
+        # top_k/quant_mode/dtype/activation ride in the config cell.
         sorted_keys = [
             key
             for key in group_keys
-            if key not in ("top_k", "quant_mode", "activation")
+            if key not in ("top_k", "quant_mode", "dtype", "activation")
         ]
     else:
         group_keys = ["batch_size", "s_kv", "s_q"]

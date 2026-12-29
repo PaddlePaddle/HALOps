@@ -29,6 +29,7 @@ struct TailPhase {
     using SharedStorage = MoESharedStorage<Dims>;
     using Workspace = MoEWorkspace<Dims>;
     using Geometry = TailGeometryT<Dims>;
+    using WeightQuant = typename Geometry::WeightQuant;
     using LatentInput = moe::LatentInput<Geometry>;
 
     template <class P>
@@ -37,11 +38,6 @@ struct TailPhase {
         if (threadIdx.x != WarpRole::kPublishWarpId * WarpRole::kThreadsPerWarp)
             return;
         constexpr std::uint32_t ctas_per_group = Geometry::kCtasPerGroup;
-        const std::uint32_t latent_size = params.problem_size.latent_size;
-        const std::uint32_t scale_columns =
-            params.tail_runtime.latent_up_scale_columns;
-        [[maybe_unused]] constexpr std::uint32_t kScaleBlock =
-            Geometry::kScaleBlock;
         const std::uint32_t chunk =
             params.tail_rank * ctas_per_group + blockIdx.x;
         const std::uint32_t row0 =
@@ -49,24 +45,30 @@ struct TailPhase {
             params.tail_runtime.chunk_start_vector(chunk);
         const std::uint32_t rows = params.tail_runtime.chunk_row_count(chunk);
         if (rows == 0u) return;
-        const std::uint32_t bytes = rows * latent_size;
+        const std::uint32_t row_bytes =
+            params.problem_size.latent_size * Geometry::kElementBytes;
         const std::uint8_t* w =
             reinterpret_cast<const std::uint8_t*>(params.latent_up_weight) +
-            static_cast<std::uint64_t>(row0) * latent_size;
-        prefetch_l2_bulk(w, bytes);
-        const std::uint8_t* sf_begin;
-        std::uint64_t sf_bytes;
-        if constexpr (Geometry::kMxfp8) {
-            sf_begin = params.latent_up_weight_scale +
-                       static_cast<std::uint64_t>(row0) * scale_columns;
-            sf_bytes = static_cast<std::uint64_t>(rows) * scale_columns;
-            prefetch_l2_bulk(sf_begin, static_cast<std::uint32_t>(sf_bytes));
-        } else {
+            static_cast<std::uint64_t>(row0) * row_bytes;
+        prefetch_l2_bulk(w, rows * row_bytes);
+        if constexpr (WeightQuant::kMethod == QuantMethod::kMXFP8) {
+            const auto scale_columns =
+                params.tail_runtime.latent_up_scale_columns;
+            const auto* sf_begin =
+                params.latent_up_weight_scale +
+                static_cast<std::uint64_t>(row0) * scale_columns;
+            prefetch_l2_bulk(sf_begin, rows * scale_columns);
+        } else if constexpr (WeightQuant::kMethod ==
+                             QuantMethod::kBlockwiseFP8) {
+            constexpr std::uint32_t kScaleBlock = Geometry::kScaleBlock;
+            const auto scale_columns =
+                params.tail_runtime.latent_up_scale_columns;
             const std::uint64_t first = row0 / kScaleBlock;
             const std::uint64_t last = (row0 + rows - 1) / kScaleBlock;
-            sf_begin = reinterpret_cast<const std::uint8_t*>(
+            const auto* sf_begin = reinterpret_cast<const std::uint8_t*>(
                 params.latent_up_weight_scale + first * scale_columns);
-            sf_bytes = (last - first + 1) * scale_columns * sizeof(float);
+            const auto sf_bytes =
+                (last - first + 1) * scale_columns * sizeof(float);
 #pragma unroll 1
             for (std::uint64_t off = 0; off < sf_bytes; off += 128) {
                 prefetch_l2_line(sf_begin + off);
@@ -82,8 +84,6 @@ struct TailPhase {
                 workspace->cta_comm->wait_shared_down_tasks(smem->launch_parity,
                                                             shared_ctas);
             }
-            // Thread 0 acquired the shared-down stores. The barrier makes
-            // them visible to the other readers in the calc warps.
             WarpRole::sync_calc_threads();
         }
     }

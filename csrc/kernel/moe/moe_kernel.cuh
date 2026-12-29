@@ -47,17 +47,6 @@ __global__ __launch_bounds__(KernelTraits::kThreads, 1) void fused_moe_kernel(
                   "budget.");
     static_assert(Dims::kNumTokens <= 32, "one mask bit per token");
 
-    assert(blockDim.x == Dims::KernelConfig::kBlockSize);
-    assert(blockDim.y == 1 && blockDim.z == 1);
-
-    assert(gridDim.x >= mainloop_params.runtime.get_min_grid());
-    assert(gridDim.x <= Traits::kMaxGridSize);
-    assert(gridDim.y == 1 && gridDim.z == 1);
-
-    assert(mainloop_params.problem_size.num_tokens <= Dims::kNumTokens);
-    assert(mainloop_params.top_k >= 1 &&
-           mainloop_params.top_k <= Dims::kMaxTopk);
-
     extern __shared__ char smem_buffer[];
     MoESharedStorage<Dims>* __restrict__ smem =
         reinterpret_cast<MoESharedStorage<Dims>*>(smem_buffer);
@@ -125,8 +114,6 @@ cudaError_t LaunchMoEKernel(
         Mainloop::to_underlying_arguments(args);
 
     auto* kernel_ptr = &moe::fused_moe_kernel<Traits, Mainloop>;
-    // CalculateGridSize already requested the carveout for clustered launches
-    // before querying their occupancy.
     if (cluster_size == 1u && smem_size >= 48 * 1024) {
         const cudaError_t attribute = cudaFuncSetAttribute(
             kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize,

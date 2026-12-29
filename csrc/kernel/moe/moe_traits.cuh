@@ -47,7 +47,8 @@ struct LatentDownGemmTraits {
     using ElementScale = typename WeightQuant::ScaleType;
 
     static constexpr std::uint32_t kTileShapeN = kGemmN;
-    static constexpr std::uint32_t kTileShapeM = 128u;
+    // Keep the weight tile at 32 KiB for both BF16 and FP8.
+    static constexpr std::uint32_t kTileShapeM = 128u / sizeof(MmaElement);
     static constexpr std::uint32_t kTileShapeK = 256u;
     using TileShape =
         cute::Shape<cute::Int<kTileShapeM>, cute::Int<kTileShapeN>,

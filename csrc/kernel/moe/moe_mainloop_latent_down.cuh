@@ -18,7 +18,9 @@
 #include <cutlass/arch/barrier.h>
 
 #include <cstdint>
+#include <cstring>
 #include <cute/tensor.hpp>
+#include <type_traits>
 
 #include "kernel/moe/mma_core.cuh"
 #include "kernel/moe/moe_cluster.cuh"
@@ -37,16 +39,20 @@ template <typename KernelTraits>
 struct LatentDownProjectionBase {
     using Traits = KernelTraits;
     using Dims = typename Traits::MoEDims;
-    using RouterGemm = typename Traits::RouterGemm;
     using LatentDownGemm = typename Traits::LatentDownGemm;
+    using OutputQuant = typename LatentDownGemm::OutputQuant;
+    using OutputScale = QuantScale<OutputQuant>;
     using SharedStorage = MoESharedStorage<Dims>;
     using Workspace = MoEWorkspace<Dims>;
-    using Element = typename LatentDownGemm::MmaElement;
     using MmaCore = typename LatentDownGemm::MmaCore;
     using ScaleTraits = typename MmaCore::ScaleTraits;
 
     static constexpr std::uint32_t kTileShapeM = LatentDownGemm::kTileShapeM;
     static constexpr std::uint32_t kTileShapeN = LatentDownGemm::kTileShapeN;
+    using OutputQuantizer = RegisterQuantizer<OutputQuant, kTileShapeM>;
+    using OutputValues = typename OutputQuantizer::Values;
+    using QuantizedValues = typename OutputQuantizer::QuantizedValues;
+
     // TMA byte count for the staged BF16 input tile.
     static constexpr std::uint32_t kInputTileTxBytes =
         kTileShapeN * LatentDownGemm::kTileShapeK *
@@ -58,10 +64,12 @@ struct LatentDownProjectionBase {
     static constexpr std::uint32_t kNumSlots =
         GemmSlots<Dims, LatentDownGemm>::kNumSlots;
 
+    static constexpr std::uint32_t kNumFirstWeightTiles =
+        kNumSlots < 3u ? kNumSlots : 3u;
+
     static constexpr std::uint32_t kOutChunkK =
         LatentDownSmem<Dims, LatentDownGemm>::kOutLboChunkK;
     static constexpr std::uint32_t kOutChunks = kTileShapeM / kOutChunkK;
-    static constexpr std::uint32_t kGemmN = LatentDownGemm::kGemmN;
 
     // 8-token columns per `16x256b` read.
     static constexpr std::uint32_t kTokenWindows = kTileShapeN / 8u;
@@ -78,6 +86,15 @@ struct LatentDownProjectionBase {
             cute::make_stride(
                 cute::_16{}, cute::make_stride(cute::_1{}, cute::Int<kBLbo>{})),
             cute::_0{}, cute::Int<2u * static_cast<std::uint32_t>(kBLbo)>{})));
+
+    // Original BF16 input in TMA's SW128 layout.
+    using RawSBLayout = decltype(cute::UMMA::tile_to_mma_shape(
+        cute::UMMA::Layout_K_SW128_Atom<
+            typename LatentDownGemm::InputQuant::ElementType>{},
+        cute::partition_shape_B(
+            typename MmaCore::TiledMma{},
+            cute::make_shape(cute::Int<kTileShapeN>{},
+                             cute::Int<LatentDownGemm::kTileShapeK>{}))));
 
     // A 128-row atom interleaves 16-row groups across warp sub-partitions.
     static constexpr bool kNarrowAtom = MmaCore::kAtomShapeM == 64u;
@@ -98,13 +115,12 @@ struct LatentDownProjectionBase {
         std::uint32_t split;
         std::uint32_t k_tile_base;
         std::uint32_t row_base;
-        std::uint32_t scale_block;
+        std::uint32_t scale_tile_base;
     };
 
     __device__ static SplitView make_view(MoERuntime const& runtime,
                                           std::uint32_t num_k_tiles) {
-        const std::uint32_t cta =
-            blockIdx.x - runtime.num_router_ctas * runtime.num_router_gates;
+        const std::uint32_t cta = cta_idx(runtime);
         int quotient = 0;
         int remainder = 0;
         runtime.latent_splits_divmod.fast_divmod(quotient, remainder,
@@ -112,14 +128,21 @@ struct LatentDownProjectionBase {
         const std::uint32_t split = static_cast<std::uint32_t>(remainder);
         const std::uint32_t row_base =
             static_cast<std::uint32_t>(quotient) * kTileShapeM;
-        return SplitView{split, split * num_k_tiles, row_base, row_base / 128u};
+        const auto scale_tile_base =
+            (row_base / 128u * runtime.num_latent_splits + split) * num_k_tiles;
+        return SplitView{split, split * num_k_tiles, row_base, scale_tile_base};
     }
 
-    __device__ static Element* input_slot(SharedStorage* smem,
-                                          std::uint32_t k_iter_id) {
-        return reinterpret_cast<Element*>(
-            &smem->latent_down.quantized_input
-                 .data[k_iter_id % kNumSlots][0][0][0]);
+    __device__ static auto* input_slot(SharedStorage* smem,
+                                       std::uint32_t k_iter_id) {
+        const auto slot = k_iter_id % kNumSlots;
+        if constexpr (Dims::KernelConfig::kLatentUseBfloat16) {
+            // CuTe's BF16 fragment requires its own storage-compatible type.
+            return reinterpret_cast<typename MmaCore::TiledMma::ValTypeB*>(
+                &smem->latent_down.input.data[slot][0][0][0]);
+        } else {
+            return &smem->latent_down.quantized_input.data[slot][0][0][0];
+        }
     }
 
     __device__ static void run_load_input_k_loop(
@@ -140,20 +163,66 @@ struct LatentDownProjectionBase {
         }
     }
 
+    // Packed MX scales and weights share one transaction barrier, including
+    // the tiles issued in the prologue.
     __device__ static void load_weight_tile(
         CUtensorMap const& tma_latent_down_weight_desc,
+        const typename LatentDownGemm::ElementScale* __restrict__ scale,
         SharedStorage* __restrict__ smem, std::uint32_t k_iter_id,
-        std::uint32_t transaction_bytes, SplitView const& view) {
+        ScaleLayout scale_layout, SplitView const& view,
+        std::uint64_t cache_hint) {
         const std::uint32_t slot = k_iter_id % kNumSlots;
-        smem->barriers.latent_down.weight_ready.arrive(k_iter_id,
-                                                       transaction_bytes);
-        constexpr std::uint32_t kChunkK = LatentDownGemm::MmaCore::kSwizzleBoxK;
-        const std::uint32_t k_start =
-            (view.k_tile_base + k_iter_id) * LatentDownGemm::kTileShapeK;
+        auto& ready = smem->barriers.latent_down.weight_ready;
+        const bool packed =
+            MmaCore::kUseBlockscaled && scale_layout == ScaleLayout::kSfAtom;
+        ready.arrive(k_iter_id, MmaCore::kWeightTileBytes +
+                                    (packed ? ScaleTraits::kSfaSmemBytes : 0u));
+        const auto k_tile = view.k_tile_base + k_iter_id;
         tma_load_3d(tma_latent_down_weight_desc, /*coord0=*/0u,
-                    /*coord1=*/view.row_base, /*coord2=*/k_start / kChunkK,
+                    /*coord1=*/view.row_base,
+                    /*coord2=*/k_tile * MmaCore::kNumSwizzleBoxKs,
                     &smem->latent_down.w_latent_down[slot][0][0][0],
-                    smem->barriers.latent_down.weight_ready.raw(slot));
+                    ready.raw(slot), cache_hint);
+        if constexpr (MmaCore::kUseBlockscaled) {
+            if (packed) {
+                const auto tile = view.scale_tile_base + k_iter_id;
+                tma_load_1d(scale + tile * ScaleTraits::kSfaSmemBytes,
+                            ScaleTraits::kSfaSmemBytes,
+                            smem->latent_down.w_scale[k_iter_id],
+                            ready.raw(slot));
+            }
+        }
+    }
+
+    __device__ static void prefetch_first_weight_tiles(
+        CUtensorMap const& tma_latent_down_weight_desc,
+        SharedStorage* __restrict__ smem, MoEProblemSize const& problem_size,
+        MoERuntime const& runtime,
+        const typename LatentDownGemm::ElementScale* __restrict__ scale,
+        ScaleLayout scale_layout) {
+        const auto num_k_tiles = k_tiles_per_split(problem_size, runtime);
+        const auto view = make_view(runtime, num_k_tiles);
+#pragma unroll
+        for (std::uint32_t tile = 0; tile < kNumFirstWeightTiles; ++tile) {
+            if (tile < num_k_tiles) {
+                load_weight_tile(tma_latent_down_weight_desc, scale, smem, tile,
+                                 scale_layout, view, get_tma_cache_hint(true));
+            }
+        }
+    }
+
+    __device__ static void run_load_weight_k_loop(
+        CUtensorMap const& tma_latent_down_weight_desc,
+        const typename LatentDownGemm::ElementScale* __restrict__ scale,
+        SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
+        ScaleLayout scale_layout, SplitView const& view) {
+#pragma unroll 1
+        for (std::uint32_t i = kNumFirstWeightTiles; i < num_k_tiles; ++i) {
+            smem->barriers.latent_down.wait_weight_empty(i);
+            load_weight_tile(tma_latent_down_weight_desc, scale, smem, i,
+                             scale_layout, view,
+                             get_tma_cache_hint(!MmaCore::kUseBlockscaled));
+        }
     }
 
     template <typename CtaMma>
@@ -172,132 +241,195 @@ struct LatentDownProjectionBase {
         return kNarrowAtom ? 32u * warp_idx : 16u * group_idx(warp_idx);
     }
 
-    // Quantize one staged input K tile and hand its slot back to the loader.
+    // Quantize a staged BF16 tile and publish its FP8 operand to the MMA.
     __device__ static void quantize_input_tile(SharedStorage* __restrict__ smem,
                                                std::uint32_t batch_size,
-                                               std::uint32_t k_iter_id,
-                                               SplitView const& view) {
-        const std::uint32_t slot = k_iter_id % kNumSlots;
-        const std::uint32_t warp_idx = WarpRole::get_calc_warp_idx();
-        if constexpr (LatentDownGemm::InputQuant::kMethod ==
-                      QuantMethod::kMXFP8) {
+                                               std::uint32_t k_iter_id) {
+        using InputQuant = typename LatentDownGemm::InputQuant;
+        constexpr bool kMxfp8 = InputQuant::kMethod == QuantMethod::kMXFP8;
+        using Quantizer = SmemTileQuantizer<InputQuant, kTileShapeN,
+                                            LatentDownGemm::kTileShapeK>;
+        static_assert(kTileShapeN == LatentDownGemm::kGemmN,
+                      "the staged tile must span the scale table's token axis");
+        auto& barriers = smem->barriers.latent_down;
+        if constexpr (kMxfp8) {
             // Input and weight slots share the previous MMA's completion.
-            smem->barriers.latent_down.wait_weight_empty(k_iter_id);
+            barriers.wait_weight_empty(k_iter_id);
+        } else if constexpr (kNumSlots == 2u) {
+            // With one tile staged ahead, the next slot still holds scales
+            // that other warps may be reading during dequantization.
+            barriers.wait_accumulator_empty(k_iter_id);
         }
-        smem->barriers.latent_down.input_ready.wait(k_iter_id);
-        const std::uint32_t k_tile = view.k_tile_base + k_iter_id;
-        const std::uint32_t block_base = k_tile * MmaCore::kNumSwizzleBoxKs;
-        // The source offset follows the tile's global K block; a blockwise
-        // tile's scale rows live in its staging slot.
-        const SmemTileQuantizer<
-            typename LatentDownGemm::InputQuant, kTileShapeN, 128u,
-            SwizzleBoxK<DataType::ElementA>::value, MmaCore::kNumSwizzleBoxKs,
-            LatentDownGemm::InputQuant::kMethod == QuantMethod::kMXFP8>
-            tile(slot, block_base,
-                 /*scale_row_base=*/slot * MmaCore::kNumSwizzleBoxKs,
-                 /*row_start=*/0u, batch_size);
-        const auto* const act = reinterpret_cast<const DataType::ElementA*>(
-            &smem->latent_down.input.data[slot][0][0][0]);
-        tile.quantize_warp(warp_idx, WarpRole::kCalcWarpCount, act,
-                           &smem->latent_down.quantized_input.data[0],
-                           smem->latent_down.quantized_input.scale_ptr(),
-                           k_tile * LatentDownGemm::kTileShapeK);
-        // Make FP8 stores visible to the async proxy before signaling
-        // readiness.
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        barriers.input_ready.wait(k_iter_id);
 
+        const auto slot = k_iter_id % kNumSlots;
+        const auto warp_idx = WarpRole::get_calc_warp_idx();
+        const Quantizer quantizer(slot, /*row_start=*/0u, batch_size);
+        auto& output = smem->latent_down.quantized_input;
+        quantizer.quantize(warp_idx, WarpRole::kCalcWarpCount,
+                           &smem->latent_down.input.data[slot][0][0][0],
+                           output.data, output.scale_ptr());
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         WarpRole::sync_calc_threads();
         if (warp_idx == 0u && WarpRole::get_lane_idx() == 0u) {
-            smem->barriers.latent_down.input_empty.arrive(k_iter_id);
+            barriers.input_empty.arrive(k_iter_id);
         }
     }
 
-    // Quantize this block's staged latent output into the workspace.
-    __device__ static void quantize_output(
+    // Each lane owns the same features when loading BF16 and storing FP8.
+    __device__ static OutputValues load_output_values(
+        SharedStorage* __restrict__ smem, std::uint32_t tok,
+        std::uint32_t lane_idx) {
+        OutputValues values;
+#pragma unroll
+        for (std::uint32_t i = 0; i < OutputQuantizer::kValuesPerThread; ++i) {
+            const auto feature = i * WarpRole::kThreadsPerWarp + lane_idx;
+            const float value = __bfloat162float(
+                smem->latent_down
+                    .act_out[feature / kOutChunkK][tok][feature % kOutChunkK]);
+            values[i] = value == value ? value : 0.0f;
+        }
+        return values;
+    }
+
+    __device__ static void store_output_values(
+        Workspace const* __restrict__ workspace, std::uint32_t token,
+        std::uint32_t lane_idx, const QuantizedValues& quantized,
+        SplitView const& view) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < OutputQuantizer::kValuesPerThread; ++i) {
+            const auto feature = i * WarpRole::kThreadsPerWarp + lane_idx;
+            workspace->latent_down_out.value(token, view.row_base + feature) =
+                quantized[i];
+        }
+    }
+
+    // One lane writes the scales shared by a warp or a group of CTAs.
+    __device__ static void store_output_scales(
+        Workspace const* __restrict__ workspace, std::uint32_t token,
+        const typename OutputQuantizer::ScaleArray& scales,
+        SplitView const& view) {
+        auto& output = workspace->latent_down_out;
+        constexpr auto kGroups = OutputQuantizer::kNumGroups;
+        const auto first_group = view.row_base / OutputQuant::kBlockSize;
+        if constexpr (OutputQuant::kMethod == QuantMethod::kMXFP8) {
+            // Each tile covers one aligned 2- or 4-byte slice of an SfAtom.
+            static_assert(sizeof(scales) == kGroups &&
+                          (kGroups == 2u || kGroups == 4u));
+            auto* dest = &output.scale(token, first_group);
+            memcpy(__builtin_assume_aligned(dest, kGroups), scales,
+                   sizeof(scales));
+        } else {
+            static_assert(kGroups == 1u);
+            output.scale(token, first_group) = scales[0];
+        }
+    }
+
+    // A calc warp owns one token and all complete scale groups in its M tile.
+    __device__ static void quantize_local_output(
         Workspace const* __restrict__ workspace,
         SharedStorage* __restrict__ smem, std::uint32_t batch_size,
         SplitView const& view) {
-        using OutputQuant = typename LatentDownGemm::OutputQuant;
-        using Scale = QuantScale<OutputQuant>;
-        using Quantizer = RegisterQuantizer<OutputQuant, kTileShapeM>;
-        static_assert(kTileShapeM % OutputQuant::kBlockSize == 0u,
-                      "a scale group must not straddle CTAs");
-        if constexpr (OutputQuant::kMethod == QuantMethod::kMXFP8) {
-            static_assert(Traits::RoutedUpGemm::kTileShapeK % kTileShapeM == 0u,
-                          "an MXFP8 CTA's rows must sit inside one up K tile");
-        }
-        const std::uint32_t chunk_base = view.row_base / kOutChunkK;
-        const std::uint32_t warp_idx = WarpRole::get_warp_idx();
-        // One warp quantizes one token, lane `L` owning the rows `L + 32 * i`.
-        if (WarpRole::is_calc_warp(warp_idx)) {
-            const std::uint32_t lane_idx = WarpRole::get_lane_idx();
-            for (std::uint32_t tok = warp_idx; tok < kTileShapeN;
-                 tok += WarpRole::kCalcWarpCount) {
-                typename Quantizer::ElementType
-                    quantized[Quantizer::kValuesPerThread] = {};
-                typename Quantizer::ScaleArray scales;
-                if (tok < batch_size) {
-                    typename Quantizer::Values values;
-#pragma unroll
-                    for (std::uint32_t i = 0; i < Quantizer::kValuesPerThread;
-                         ++i) {
-                        const std::uint32_t row =
-                            i * WarpRole::kThreadsPerWarp + lane_idx;
-                        const float v = __bfloat162float(
-                            smem->latent_down.act_out[row / kOutChunkK][tok]
-                                                     [row % kOutChunkK]);
-                        values[i] = (v == v) ? v : 0.0f;
-                    }
-                    Quantizer::quantize(values, quantized, scales);
-                } else {
-                    // Padding tokens carry the padding scale.
-#pragma unroll
-                    for (std::uint32_t g = 0; g < Quantizer::kNumGroups; ++g) {
-                        scales[g] = Scale::kPadding;
-                    }
-                }
+        using Quantizer = OutputQuantizer;
+        const auto warp_idx = WarpRole::get_warp_idx();
+        if (!WarpRole::is_calc_warp(warp_idx)) return;
 
-                const std::uint32_t k_group_base =
-                    view.row_base / OutputQuant::kBlockSize;
-                if constexpr (OutputQuant::kMethod == QuantMethod::kMXFP8) {
-                    static_assert(Quantizer::kNumGroups <= 8u,
-                                  "the group scales must pack into one word");
-                    std::uint64_t scale_bits = 0u;
+        const auto lane_idx = WarpRole::get_lane_idx();
+        for (auto tok = warp_idx; tok < kTileShapeN;
+             tok += WarpRole::kCalcWarpCount) {
+            QuantizedValues quantized = {};
+            typename Quantizer::ScaleArray scales;
+            if (tok < batch_size) {
+                const auto values = load_output_values(smem, tok, lane_idx);
+                Quantizer::quantize(values, quantized, scales);
+            } else {
 #pragma unroll
-                    for (std::uint32_t g = 0; g < Quantizer::kNumGroups; ++g) {
-                        scale_bits |= static_cast<std::uint64_t>(scales[g])
-                                      << (8u * g);
-                    }
-                    if (lane_idx < Quantizer::kNumGroups) {
-                        const std::uint32_t k_group = k_group_base + lane_idx;
-                        workspace->latent_down_out.scale(tok, k_group) =
-                            static_cast<std::uint8_t>(scale_bits >>
-                                                      (8u * lane_idx));
-                    }
-                } else {
-#pragma unroll
-                    for (std::uint32_t g = 0; g < Quantizer::kNumGroups; ++g) {
-                        if (lane_idx == g) {
-                            workspace->latent_down_out.scale(
-                                tok, k_group_base + g) = scales[g];
-                        }
-                    }
+                for (std::uint32_t g = 0; g < Quantizer::kNumGroups; ++g) {
+                    scales[g] = OutputScale::kPadding;
                 }
+            }
+            store_output_values(workspace, tok, lane_idx, quantized, view);
+            if (lane_idx == 0u) {
+                store_output_scales(workspace, tok, scales, view);
+            }
+        }
+    }
+
+    // A 128-feature scale spans two 64-row BF16 tiles. Keep each lane's
+    // values in registers while the CTAs exchange their token maxima.
+    __device__ static void quantize_cluster_output(
+        Workspace const* __restrict__ workspace,
+        SharedStorage* __restrict__ smem, std::uint32_t batch_size,
+        SplitView const& view, MoERuntime const& runtime) {
+        constexpr auto kGroupSize = OutputQuant::kBlockSize / kTileShapeM;
+        static_assert(OutputQuant::kMethod == QuantMethod::kBlockwiseFP8 &&
+                      kGroupSize * kTileShapeM == OutputQuant::kBlockSize);
+        static_assert(kTileShapeN % WarpRole::kCalcWarpCount == 0u);
+        constexpr auto kTokensPerWarp = kTileShapeN / WarpRole::kCalcWarpCount;
+        const auto warp_idx = WarpRole::get_warp_idx();
+        const auto lane_idx = WarpRole::get_lane_idx();
+        const auto rank = (view.row_base / kTileShapeM) % kGroupSize;
+        // Only split leaders exchange values. All splits join the barriers.
+        const bool is_calc =
+            view.split == 0u && WarpRole::is_calc_warp(warp_idx);
+        OutputValues values[kTokensPerWarp];
+        float amax[kTokensPerWarp] = {};
+        if (is_calc) {
 #pragma unroll
-                for (std::uint32_t i = 0; i < Quantizer::kValuesPerThread;
-                     ++i) {
-                    const std::uint32_t row =
-                        i * WarpRole::kThreadsPerWarp + lane_idx;
-                    workspace->latent_down_out.value(tok, view.row_base + row) =
-                        quantized[i];
+            for (std::uint32_t t = 0; t < kTokensPerWarp; ++t) {
+                const auto tok = warp_idx + t * WarpRole::kCalcWarpCount;
+                if (tok >= batch_size) continue;
+                values[t] = load_output_values(smem, tok, lane_idx);
+                const float local_max =
+                    OutputQuantizer::get_lane_abs_max(values[t], 0u);
+                // Use the warp intrinsic to keep all lanes in the reduction
+                // even though only lane 0 consumes the result.
+                amax[t] = __uint_as_float(
+                    __reduce_max_sync(0xffffffffu, __float_as_uint(local_max)));
+                if (lane_idx == 0u) {
+                    smem->latent_down.token_amax[tok] = amax[t];
                 }
             }
         }
-        for (std::uint32_t i = threadIdx.x; i < kOutChunks;
-             i += Traits::kThreads) {
-            workspace->latent_down_out.clear_pad_row(chunk_base + i);
+        cluster_arrive_and_wait();
+
+        if (is_calc && lane_idx == 0u) {
+#pragma unroll
+            for (std::uint32_t t = 0; t < kTokensPerWarp; ++t) {
+                const auto tok = warp_idx + t * WarpRole::kCalcWarpCount;
+                if (tok >= batch_size) continue;
+                auto* local = &smem->latent_down.token_amax[tok];
+#pragma unroll
+                for (std::uint32_t r = 0; r < kGroupSize; ++r) {
+                    if (r == rank) continue;
+                    const auto base = cute::block_rank_in_cluster() -
+                                      rank * runtime.num_latent_splits;
+                    const auto peer = cluster_map_shared_rank(
+                        local, base + r * runtime.num_latent_splits);
+                    amax[t] = fmaxf(amax[t], cluster_load_f32(peer));
+                }
+            }
         }
-        __syncthreads();
+        // Finish all peer reads before any CTA reuses its shared memory.
+        cluster_arrive_and_wait();
+
+        if (!is_calc) return;
+#pragma unroll
+        for (std::uint32_t t = 0; t < kTokensPerWarp; ++t) {
+            const auto tok = warp_idx + t * WarpRole::kCalcWarpCount;
+            QuantizedValues quantized = {};
+            typename OutputQuantizer::ScaleArray scales = {
+                OutputScale::kPadding};
+            if (tok < batch_size) {
+                const float group_max = __shfl_sync(0xffffffffu, amax[t], 0);
+                scales[0] = OutputQuantizer::quantize_from_amax(
+                    values[t], 0u, group_max, quantized);
+            }
+            store_output_values(workspace, tok, lane_idx, quantized, view);
+            if (rank == 0u && lane_idx == 0u) {
+                store_output_scales(workspace, tok, scales, view);
+            }
+        }
     }
 
     __device__ static void epilogue(Workspace const* __restrict__ workspace,
@@ -317,15 +449,31 @@ struct LatentDownProjectionBase {
         if (runtime.num_latent_splits > 1u) {
             join_split_k(workspace, smem, view, runtime);
         }
+        constexpr bool kClusterOutput = OutputQuant::kBlockSize > kTileShapeM;
+        if constexpr (kClusterOutput) {
+            // The first cluster barrier also releases the split-K readers.
+            quantize_cluster_output(workspace, smem, batch_size, view, runtime);
+        } else {
+            // Release peer reads now and wait after output quantization.
+            if (runtime.num_latent_splits > 1u) ClusterSplitK<Dims>::arrive();
+            if (view.split == 0u) {
+                quantize_local_output(workspace, smem, batch_size, view);
+            }
+        }
+        // Routed up counts one task per M tile, regardless of split count.
         if (view.split == 0u) {
-            quantize_output(workspace, smem, batch_size, view);
+            if (threadIdx.x < kOutChunks) {
+                workspace->latent_down_out.clear_pad_row(
+                    view.row_base / kOutChunkK + threadIdx.x);
+            }
+            __syncthreads();
             if (threadIdx.x == 0u) {
                 workspace->cta_comm->publish_latent_tasks(smem->launch_parity,
                                                           1u);
             }
         }
-        if (runtime.num_latent_splits > 1u) {
-            if (view.split == 0u) ClusterSplitK<Dims>::wait();
+        if constexpr (!kClusterOutput) {
+            if (runtime.num_latent_splits > 1u) ClusterSplitK<Dims>::wait();
         }
     }
 
@@ -409,11 +557,23 @@ struct LatentDownProjectionBase {
                 }
                 WarpRole::sync_calc_threads();
             }
-            // Release peer reads now; wait after output quantization.
-            ClusterSplitK<Dims>::arrive();
-        } else {
-            ClusterSplitK<Dims>::arrive();
-            ClusterSplitK<Dims>::wait();
+        }
+    }
+
+    // Read the completed TMEM sum once for this split.
+    __device__ static void load_accumulators(SharedStorage* __restrict__ smem,
+                                             float (&acc)[kTokenWindows][4]) {
+        const std::uint32_t warp_idx = WarpRole::get_warp_idx();
+        // Each warp reads its 16-row TMEM fragment.
+        constexpr std::uint32_t kReaderWarps = kTileShapeM / 16u;
+        smem->barriers.latent_down.accumulator_ready.wait(0u);
+        tcgen05_fence_after_thread_sync();
+        if (warp_idx >= kReaderWarps) return;
+#pragma unroll
+        for (std::uint32_t g = 0; g < kTokenWindows; ++g) {
+            tmem_ld_16x256b1x(
+                tmem_addr(smem->tmem_ptr, lane_base(warp_idx), g * 8u), acc[g]);
+            cutlass::arch::fence_view_async_tmem_load();
         }
     }
 };
@@ -514,9 +674,9 @@ struct LatentDownProjection<KernelTraits, true>
             Base::run_load_input_k_loop(tma_input_desc, smem, num_k_tiles,
                                         view);
         } else if (WarpRole::is_weight_loader_thread()) {
-            run_load_weight_k_loop(tma_latent_down_weight_desc,
-                                   latent_down_weight_scale, smem, num_k_tiles,
-                                   latent_scale_layout, view, runtime);
+            Base::run_load_weight_k_loop(
+                tma_latent_down_weight_desc, latent_down_weight_scale, smem,
+                num_k_tiles, latent_scale_layout, view);
         } else if (WarpRole::is_mma_issuer_warp(warp_idx)) {
             run_mma_k_loop(smem, smem->tmem_ptr, num_k_tiles);
         } else if (WarpRole::is_calc_warp(warp_idx)) {
@@ -528,39 +688,11 @@ struct LatentDownProjection<KernelTraits, true>
 #pragma unroll 1
             for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
                  ++k_iter_id) {
-                quantize_input_tile(smem, batch_size, k_iter_id, view);
+                Base::quantize_input_tile(smem, batch_size, k_iter_id);
             }
-            load_accumulators(smem, acc);
+            Base::load_accumulators(smem, acc);
         }
-        epilogue(workspace, smem, batch_size, acc, view, runtime);
-    }
-
-    // Packed scales share the weight TMA barrier.
-    __device__ static void run_load_weight_k_loop(
-        CUtensorMap const& tma_latent_down_weight_desc,
-        const std::uint8_t* __restrict__ scale,
-        SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
-        ScaleLayout scale_layout, Base::SplitView const& view,
-        MoERuntime const& runtime) {
-        const bool packed = scale_layout == ScaleLayout::kSfAtom;
-        const auto bytes = MmaCore::kWeightTileBytes +
-                           (packed ? ScaleTraits::kSfaSmemBytes : 0u);
-        const std::size_t sfa_base =
-            static_cast<std::size_t>(view.scale_block) * num_k_tiles *
-                runtime.num_latent_splits +
-            view.k_tile_base;
-#pragma unroll 1
-        for (std::uint32_t i = 0; i < num_k_tiles; ++i) {
-            smem->barriers.latent_down.wait_weight_empty(i);
-            Base::load_weight_tile(tma_latent_down_weight_desc, smem, i, bytes,
-                                   view);
-            if (packed) {
-                tma_load_1d(scale + (sfa_base + i) * ScaleTraits::kSfaSmemBytes,
-                            ScaleTraits::kSfaSmemBytes,
-                            smem->latent_down.w_scale[i],
-                            smem->barriers.latent_down.weight_ready.raw(i));
-            }
-        }
+        Base::epilogue(workspace, smem, batch_size, acc, view, runtime);
     }
 
     __device__ static void run_mma_k_loop(SharedStorage* __restrict__ smem,
@@ -602,29 +734,9 @@ struct LatentDownProjection<KernelTraits, true>
         cutlass::arch::umma_arrive(
             smem->barriers.latent_down.accumulator_ready.raw(0u));
     }
-
-    // Read the completed TMEM sum once for this split.
-    __device__ static void load_accumulators(
-        SharedStorage* __restrict__ smem,
-        float (&acc)[Base::kTokenWindows][4]) {
-        const std::uint32_t warp_idx = WarpRole::get_warp_idx();
-        // Each warp reads its 16-row TMEM fragment.
-        constexpr std::uint32_t kReaderWarps = Base::kTileShapeM / 16u;
-        smem->barriers.latent_down.accumulator_ready.wait(0u);
-        tcgen05_fence_after_thread_sync();
-        if (warp_idx >= kReaderWarps) return;
-#pragma unroll
-        for (std::uint32_t g = 0; g < Base::kTokenWindows; ++g) {
-            tmem_ld_16x256b1x(
-                tmem_addr(smem->tmem_ptr, Base::lane_base(warp_idx), g * 8u),
-                acc[g]);
-            cutlass::arch::fence_view_async_tmem_load();
-        }
-    }
 };
 
-// Blockwise FP8 applies FP32 scales and emits one scale per 128-row token
-// block.
+// Non-blockscaled MMA uses BF16 or blockwise FP8 operands.
 template <typename KernelTraits>
 struct LatentDownProjection<KernelTraits, false>
     : LatentDownProjectionBase<KernelTraits> {
@@ -632,7 +744,6 @@ struct LatentDownProjection<KernelTraits, false>
     using typename Base::Dims;
     using typename Base::LatentDownGemm;
     using typename Base::MmaCore;
-    using typename Base::SBLayout;
     using typename Base::SharedStorage;
     using typename Base::Traits;
     using typename Base::Workspace;
@@ -644,7 +755,10 @@ struct LatentDownProjection<KernelTraits, false>
     static constexpr std::uint32_t kTmemAccSlots =
         GemmSlots<Dims, LatentDownGemm>::kTmemAccSlots;
     static constexpr std::uint32_t kAccColumns =
-        get_gemm_acc_columns<Traits::RoutedUpGemm>();
+        get_gemm_acc_columns<LatentDownGemm>();
+    static constexpr bool kUseBfloat16 = Dims::KernelConfig::kLatentUseBfloat16;
+    static_assert(!kUseBfloat16 || kTmemAccSlots == 1u,
+                  "BF16 accumulates all K tiles in one TMEM slot");
 
     __device__ static void run(
         CUtensorMap const& tma_latent_down_weight_desc,
@@ -652,8 +766,7 @@ struct LatentDownProjection<KernelTraits, false>
         const typename LatentDownGemm::
             ElementScale* __restrict__ latent_down_weight_scale,
         Workspace const* __restrict__ workspace,
-        SharedStorage* __restrict__ smem,
-        [[maybe_unused]] ScaleLayout latent_scale_layout,
+        SharedStorage* __restrict__ smem, ScaleLayout latent_scale_layout,
         MoEProblemSize const& problem_size, MoERuntime const& runtime) {
         if (!runtime.is_latent_cta()) return;
 
@@ -667,34 +780,30 @@ struct LatentDownProjection<KernelTraits, false>
             Base::run_load_input_k_loop(tma_input_desc, smem, num_k_tiles,
                                         view);
         } else if (WarpRole::is_weight_loader_thread()) {
-            run_load_weight_k_loop(tma_latent_down_weight_desc, smem,
-                                   num_k_tiles, view);
+            Base::run_load_weight_k_loop(
+                tma_latent_down_weight_desc, latent_down_weight_scale, smem,
+                num_k_tiles, latent_scale_layout, view);
         } else if (WarpRole::is_mma_issuer_warp(warp_idx)) {
             run_mma_k_loop(smem, smem->tmem_ptr, num_k_tiles);
         } else if (WarpRole::is_calc_warp(warp_idx)) {
-            run_quantize_and_dequant_k_loop(smem, latent_down_weight_scale,
-                                            batch_size, num_k_tiles, acc, view,
-                                            runtime);
+            if constexpr (kUseBfloat16) {
+                Base::load_accumulators(smem, acc);
+            } else {
+                run_quantize_and_dequant_k_loop(smem, latent_down_weight_scale,
+                                                batch_size, num_k_tiles, acc,
+                                                view);
+            }
         }
-        epilogue(workspace, smem, batch_size, acc, view, runtime);
-    }
-
-    __device__ static void run_load_weight_k_loop(
-        CUtensorMap const& tma_latent_down_weight_desc,
-        SharedStorage* __restrict__ smem, std::uint32_t num_k_tiles,
-        Base::SplitView const& view) {
-#pragma unroll 1
-        for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
-             ++k_iter_id) {
-            smem->barriers.latent_down.wait_weight_empty(k_iter_id);
-            Base::load_weight_tile(tma_latent_down_weight_desc, smem, k_iter_id,
-                                   MmaCore::kWeightTileBytes, view);
-        }
+        Base::epilogue(workspace, smem, batch_size, acc, view, runtime);
     }
 
     __device__ static void run_mma_k_loop(SharedStorage* __restrict__ smem,
                                           std::uint32_t tmem_base,
                                           std::uint32_t num_k_tiles) {
+        using BLayout =
+            std::conditional_t<kUseBfloat16, typename Base::RawSBLayout,
+                               typename Base::SBLayout>;
+        auto& barriers = smem->barriers.latent_down;
         typename MmaCore::TiledMma tiled_mma{};
         auto cta_mma = tiled_mma.get_slice(cute::_0{});
         cute::Tensor tCt = Base::make_accumulator_fragment(cta_mma);
@@ -703,21 +812,30 @@ struct LatentDownProjection<KernelTraits, false>
              ++k_iter_id) {
             const std::uint32_t acc_slot = k_iter_id % kTmemAccSlots;
             const std::uint32_t w_slot = k_iter_id % Base::kNumSlots;
-            smem->barriers.latent_down.template wait_mma_ready<true, true>(
+            // FP8 waits for input quantization and a free accumulator slot.
+            barriers.template wait_mma_ready<!kUseBfloat16, !kUseBfloat16>(
                 k_iter_id);
             auto tCsB = cute::make_tensor(
                 cute::make_smem_ptr(Base::input_slot(smem, k_iter_id)),
-                SBLayout{});
+                BLayout{});
             cute::Tensor tCrB = cta_mma.make_fragment_B(tCsB);
-            MmaCore::run<MmaCore::kNumSwizzleBoxKs>(
+            MmaCore::template run<MmaCore::kNumQuantBlocksB>(
                 tiled_mma, cta_mma,
                 &smem->latent_down.w_latent_down[w_slot][0][0][0], tCrB, tCt,
-                tmem_addr(tmem_base, 0u, acc_slot * kAccColumns));
+                tmem_addr(tmem_base, 0u, acc_slot * kAccColumns),
+                /*accumulate=*/kUseBfloat16 && k_iter_id != 0u);
 
-            cutlass::arch::umma_arrive(
-                smem->barriers.latent_down.weight_empty.raw(k_iter_id));
-            cutlass::arch::umma_arrive(
-                smem->barriers.latent_down.accumulator_ready.raw(acc_slot));
+            cutlass::arch::umma_arrive(barriers.weight_empty.raw(k_iter_id));
+            if constexpr (kUseBfloat16) {
+                cutlass::arch::umma_arrive(barriers.input_empty.raw(k_iter_id));
+            } else {
+                // Each FP8 tile needs its own scales before accumulation.
+                cutlass::arch::umma_arrive(
+                    barriers.accumulator_ready.raw(acc_slot));
+            }
+        }
+        if constexpr (kUseBfloat16) {
+            cutlass::arch::umma_arrive(barriers.accumulator_ready.raw(0u));
         }
     }
 
@@ -725,23 +843,18 @@ struct LatentDownProjection<KernelTraits, false>
         SharedStorage* __restrict__ smem,
         const typename LatentDownGemm::ElementScale* __restrict__ w_scale,
         std::uint32_t batch_size, std::uint32_t num_k_tiles,
-        float (&acc)[Base::kTokenWindows][4], Base::SplitView const& view,
-        MoERuntime const& runtime) {
+        float (&acc)[Base::kTokenWindows][4], Base::SplitView const& view) {
         constexpr std::uint32_t kStageAhead = 1u;
-        quantize_input_tile(smem, batch_size, 0u, view);
-        // Each split owns an equal slice of the K blocks.
-        const std::uint32_t blocks_per_split =
-            num_k_tiles * (LatentDownGemm::kTileShapeK / 128u);
-        const std::uint32_t scale_base =
-            view.scale_block * blocks_per_split * runtime.num_latent_splits +
-            view.split * blocks_per_split;
+        Base::quantize_input_tile(smem, batch_size, 0u);
+        const auto scale_base =
+            view.scale_tile_base * MmaCore::kNumQuantBlocksB;
 
 #pragma unroll 1
         for (std::uint32_t k_iter_id = 0; k_iter_id < num_k_tiles;
              ++k_iter_id) {
             if (k_iter_id + kStageAhead < num_k_tiles) {
-                quantize_input_tile(smem, batch_size, k_iter_id + kStageAhead,
-                                    view);
+                Base::quantize_input_tile(smem, batch_size,
+                                          k_iter_id + kStageAhead);
             }
             dequant(smem, w_scale, acc, k_iter_id, scale_base);
         }
@@ -758,6 +871,7 @@ struct LatentDownProjection<KernelTraits, false>
         constexpr std::uint32_t kReaderWarps = Base::kTileShapeM / 16u;
         const std::uint32_t t0 = lane_idx & 3u;
         smem->barriers.latent_down.accumulator_ready.wait(k_iter_id);
+        tcgen05_fence_after_thread_sync();
 #pragma unroll
         for (std::uint32_t sub = 0; sub < MmaCore::kNumSwizzleBoxKs; ++sub) {
             const std::uint32_t ws_block =

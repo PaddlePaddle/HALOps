@@ -103,7 +103,8 @@ struct OneShotAllReduce {
                       uint32_t width) {
         return (static_cast<int>(reduction) * 2 + parity) *
                    p.tail_runtime.mailbox_slot_stride_bytes +
-               static_cast<int64_t>(token) * width * 2;
+               static_cast<int64_t>(token) * width *
+                   sizeof(DataType::ElementOut);
     }
 
   public:

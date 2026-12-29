@@ -75,6 +75,11 @@ struct QuantSpec<QuantMethod::kNone, BlockSize> {
     static constexpr std::uint32_t kBlockSize = 0u;
     using ElementType = __nv_bfloat16;
     using ScaleType = void;
+
+    template <std::uint32_t M, std::uint32_t N>
+    __host__ __device__ static constexpr auto ScaleShape() {
+        return cute::make_shape(cute::_1{}, cute::_1{});
+    }
 };
 
 template <std::uint32_t BlockSize>
@@ -133,9 +138,6 @@ struct QuantConfig {
     static constexpr QuantMethod kExpertsActQuant =
         ExpertsQuant == QuantMethod::kMXFP4 ? QuantMethod::kMXFP8
                                             : ExpertsQuant;
-    static constexpr QuantMethod kTailQuant =
-        LatentQuant == QuantMethod::kBlockwiseFP8 ? QuantMethod::kBlockwiseFP8
-                                                  : QuantMethod::kMXFP8;
     static constexpr std::uint32_t kBlockSize = 128;
 };
 
@@ -162,18 +164,24 @@ struct MoEDims_E512_N512_K2048 {
         static constexpr std::uint32_t kNumCtasForLatentDown = 32;
         // SharedExpert configs.
         static constexpr std::uint32_t kNumCtasForShared = 32;
-        // Tail configs. TP=1 groups all tokens into one 8-column MMA tile and
-        // uses 32-K superblocks to reduce the per-CTA K work.
+        // Tail configs.
         static constexpr int kTpSize = TpSize;
+        static constexpr bool kLatentUseBfloat16 =
+            Config.kLatentQuant == QuantMethod::kNone;
         static constexpr int kTailCtas = 128;
-        static constexpr int kTailTokensPerGroup = TpSize == 1 ? 8 : 4;
+        static constexpr int kTailTokensPerGroup =
+            TpSize == 1 ? (kLatentUseBfloat16 && NumTokens >= 16 ? 16 : 8)
+                        : (kLatentUseBfloat16 && NumTokens == 8 ? 2 : 4);
         static constexpr int kTailCtasPerGroup =
             kTailCtas * kTailTokensPerGroup / NumTokens;
         static constexpr int kTailStage = 1;
         static constexpr int kTailHiddenTileRows = TpSize == 1 ? 16 : 32;
-        static constexpr int kTailSuperBlocksPerKChunk = 4;
-        static constexpr int kTailWStagePad = TpSize == 1 ? 32 : 64;
-        static constexpr int kTailXPad = TpSize == 1 ? 32 : 8;
+        static constexpr int kTailSuperBlocksPerKChunk =
+            TpSize == 1 && kLatentUseBfloat16 && NumTokens >= 16 ? 2 : 4;
+        static constexpr int kTailWStagePad =
+            TpSize == 1 ? (kLatentUseBfloat16 ? 8 : 32) : 64;
+        static constexpr int kTailXPad =
+            TpSize == 1 && !kLatentUseBfloat16 ? 32 : 8;
         static constexpr int kTailMaxStageSmemBytes = 160 * 1024;
         static constexpr std::uint32_t kTailPrefetchChunk = 16384;
     };

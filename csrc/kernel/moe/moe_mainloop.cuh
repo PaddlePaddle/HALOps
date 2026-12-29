@@ -689,6 +689,16 @@ struct CollectiveMainloopMoE {
                 smem->barriers.init_shared_ring();
             }
             cutlass::arch::fence_barrier_init();
+            if constexpr (Latent::kNumFirstWeightTiles > 0u) {
+                if (params.problem_size.use_latent &&
+                    params.runtime.is_latent_cta()) {
+                    Latent::prefetch_first_weight_tiles(
+                        params.tma_latent_down_weight_desc, smem,
+                        params.problem_size, params.runtime,
+                        params.latent_down_weight_scale,
+                        params.layouts.latent_down_scale);
+                }
+            }
         } else if (warp_idx == 2 && lane_idx == 0) {
             prefetch_tma_descriptors(params);
             // Every block runs the expert phases.
@@ -810,7 +820,7 @@ struct CollectiveMainloopMoE {
             float2 sum{};
 #pragma unroll
             for (std::uint32_t slot = 0; slot < Dims::kMaxTopk; ++slot) {
-                const auto value = cast<float2>(slots[slot][pair]);
+                const float2 value = cast<float2>(slots[slot][pair]);
                 sum.x += value.x;
                 sum.y += value.y;
             }
