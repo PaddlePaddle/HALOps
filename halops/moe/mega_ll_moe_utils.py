@@ -23,9 +23,7 @@ _SF_ATOM_ROWS = 128
 _SF_ATOM_COLS = 4
 _SF_ATOM_BYTES = 512
 
-# Token capacity of the narrow schedule; larger token counts run the wide one.
-_NARROW_TOKENS = 8
-_MAX_TOKENS = 16
+_MAX_TOKENS = 32
 
 # Alignment of the tail mailbox inside the workspace's symmetric region.
 _TAIL_ALIGN = 4096
@@ -99,14 +97,17 @@ def _interleave_gate_up_scale(
     return out.reshape(scale.shape)
 
 
-def _check_workspace(workspace, num_tokens: int) -> None:
-    """Check that ``workspace`` is the one bound to the schedule that ``num_tokens`` runs."""
+def _token_capacity(num_tokens: int) -> int:
     if not 1 <= num_tokens <= _MAX_TOKENS:
         raise ValueError(f"num_tokens must be in [1, {_MAX_TOKENS}], got {num_tokens}")
-    wide = num_tokens > _NARROW_TOKENS
-    if workspace.wide != wide:
+    return 8 if num_tokens <= 8 else (16 if num_tokens <= 16 else 32)
+
+
+def _check_workspace(workspace, num_tokens: int) -> None:
+    """Check that scratchpad and tail layouts match the selected kernel."""
+    capacity = _token_capacity(num_tokens)
+    if workspace.token_capacity != capacity:
         raise ValueError(
-            f"the workspace is bound to the {'wide' if workspace.wide else 'narrow'} "
-            f"schedule but T={num_tokens} runs the {'wide' if wide else 'narrow'} one: "
-            f"allocate it with max_tokens {'>' if wide else '<='} {_NARROW_TOKENS}."
+            f"the workspace is bound to BS{workspace.token_capacity} but "
+            f"T={num_tokens} runs BS{capacity}. Allocate it with max_tokens={capacity}."
         )

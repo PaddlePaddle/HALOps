@@ -311,9 +311,16 @@ void MegaLLMoE(const torch::Tensor& input, const torch::Tensor& router_weight,
                bool use_pdl, bool routed_use_swizzle, bool shared_use_swizzle,
                bool latent_use_swizzle);
 
-int64_t MoETailRegionBytes(bool wide, int64_t tp_size);
+int64_t MoETailRegionBytes(std::uint32_t capacity, int64_t tp_size,
+                           std::uint32_t hidden_size,
+                           std::uint32_t latent_size);
 
-int64_t GetWorkspaceSize(int64_t max_tokens);
+int64_t GetWorkspaceSize(std::uint32_t max_tokens, std::uint32_t hidden_size,
+                         std::uint32_t intermediate_size,
+                         std::uint32_t latent_size, std::uint32_t num_experts,
+                         std::uint32_t num_router_gates);
+
+void PrintMoEKernelInfo(const std::string& quant_mode);
 
 std::vector<torch::Tensor> SigmoidGateMulGroupQuant(const torch::Tensor& o,
                                                     const torch::Tensor& gate,
@@ -350,6 +357,7 @@ std::vector<torch::Tensor> FusedHcHead(const torch::Tensor& x,
 }  // namespace halops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#if 0
     m.def("write_cache_kv_encoder", &halops::WriteCacheKVEncoder);
     m.def("write_cache_kv_decoder", &halops::WriteCacheKVDecoder);
     m.def("get_qk_token", &halops::GetQKToken);
@@ -470,10 +478,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("use_swizzle") = false, py::arg("token_tiles") = 4);
 
     m.def("mega_ll_moe", &halops::MegaLLMoE);
-    m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes, py::arg("wide"),
-          py::arg("tp_size") = 1);
+    m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes,
+          py::arg("capacity"), py::arg("tp_size") = 1,
+          py::arg("hidden_size") = 4096, py::arg("latent_size") = 2048);
     m.def("moe_get_workspace_size", &halops::GetWorkspaceSize,
-          py::arg("max_tokens") = 0);
+          py::arg("max_tokens") = 0, py::arg("hidden_size") = 4096,
+          py::arg("intermediate_size") = 512, py::arg("latent_size") = 2048,
+          py::arg("num_experts") = 512, py::arg("num_router_gates") = 2);
+    m.def("print_moe_kernel_info", &halops::PrintMoEKernelInfo,
+          py::arg("quant_mode") = "");
 
     m.def("sigmoid_gate_mul_group_quant", &halops::SigmoidGateMulGroupQuant);
     m.def("fused_all_reduce_mhc", &halops::FusedAllReduceMhc);
@@ -483,4 +496,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hc_scale"), py::arg("hc_base"), py::arg("norm_eps") = 1e-6,
           py::arg("hc_eps") = 1e-6, py::arg("return_mean") = false,
           py::arg("use_pdl") = true);
+#endif
+
+    py::enum_<halops::EpilogueOp>(m, "EpilogueOp")
+        .value("Identity", halops::EpilogueOp::Identity)
+        .value("Quant", halops::EpilogueOp::Quant)
+        .value("GateMulQuant", halops::EpilogueOp::GateMulQuant)
+        .value("Sigmoid", halops::EpilogueOp::Sigmoid)
+        .value("SituQuant", halops::EpilogueOp::SituQuant)
+        .value("SigmoidGateMulQuant", halops::EpilogueOp::SigmoidGateMulQuant);
+    m.def("group_wise_quant", &halops::GroupWiseQuant, py::arg("input"),
+          py::arg("mode"), py::arg("use_swizzle") = true,
+          py::arg("use_pdl") = true, py::arg("output_quant") = py::none(),
+          py::arg("output_sf") = py::none());
+    m.def("mega_ll_moe", &halops::MegaLLMoE);
+    m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes, py::arg("wide"),
+          py::arg("tp_size") = 1, py::arg("hidden_size") = 4096,
+          py::arg("latent_size") = 2048);
+    m.def("moe_get_workspace_size", &halops::GetWorkspaceSize,
+          py::arg("max_tokens") = 0, py::arg("hidden_size") = 4096,
+          py::arg("intermediate_size") = 512, py::arg("latent_size") = 2048,
+          py::arg("num_experts") = 512, py::arg("num_router_gates") = 2);
+    m.def("print_moe_kernel_info", &halops::PrintMoEKernelInfo,
+          py::arg("quant_mode") = "");
 }

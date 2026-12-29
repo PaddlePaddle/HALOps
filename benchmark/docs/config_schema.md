@@ -134,12 +134,13 @@
 
 ### `mega_ll_moe`
 
-- `batch_sizes`（默认 `[1]`）：token 数，取值为 `1..16`。
+- `batch_sizes`（默认 `[1]`）支持 `1..32` 个 token。
 - `top_k_list`（默认 `[8]`）：选择专家数，取值为 `1..10`。
 - `tp_size` 可选 `1`（默认）或 `4`。TP4 使用 `--gpu` 指定的前四张 GPU，要求支持 NVLS multicast。`timeout` 对整个四卡配置生效。
 - `calls_per_graph` 默认为 `1`。使用 `event` 且 `use_cuda_graph=true` 时，每张图捕获这么多次调用，重放时间按调用数均摊。
 - `quant_modes` 可一次指定多个量化模式，与 `batch_sizes` 和 `top_k_list` 组合遍历。省略时读取 `quant_mode`。
 - `quant_mode`：`w8a8-blockwise`（默认）、`w8a8-mxfp8` 或 `w4a8-mxfp4`。
+- `refcheck_reference` 默认使用 `golden`，以反量化权重和 BF16 激活计算参考值。TP1 和 TP4 的 `w8a8-mxfp8`、`w4a8-mxfp4` 可用 `--refcheck-reference quantized` 模拟内核的分组 MXFP8 激活量化，逐元素校验容差保持不变。CSV 和报告会标明所选参考。
 - `activation`：`silu`（默认）或 `situ`。SiTU 可配置 `situ_beta`（默认 `4.0`）和 `situ_linear_beta`（默认 `25.0`）。
 - `scoring_func`：`sigmoid`（默认）或 `softmax`；`renormalize` 默认 `true`。
 - `eps`：RMSNorm epsilon，默认 `1e-5`。
@@ -147,7 +148,7 @@
 - `grid_cap`：kernel CTA 上限，默认 `0`。
 - `backends`：`halops`。
 
-TP4 默认使用 `event`，每次采样取四卡耗时的最大值，再计算 `median_us` 和 `std_us`。开启 `refcheck` 时，Graph 重放结果先与相同输入的普通调用逐元素核对。随后将各卡的 routed 和 shared 分片分别求和，用 BF16 golden 检查所有 rank 的输出。
+TP4 默认使用 `event`，每次采样取四卡耗时的最大值，再计算 `median_us` 和 `std_us`。开启 `refcheck` 时，Graph 重放结果先与相同输入的普通调用逐元素核对。随后将各卡的 routed 和 shared 分片分别求和，用所选参考检查所有 rank 的输出。
 
 固定形状为 `hidden_size=4096`、`intermediate_size=512`、`latent_size=2048`、`num_experts=512`，配置其他形状会报错。
 

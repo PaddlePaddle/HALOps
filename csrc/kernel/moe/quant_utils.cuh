@@ -193,16 +193,13 @@ struct SmemTileQuantizer {
     using QuantizedTile = ElementQA (*)[TileShapeK / 16u][TileShapeN + 1u][16u];
 
     std::uint32_t slot;
-    std::uint32_t k_tile;
     std::uint32_t row_start;
     std::uint32_t actual_num_rows;
 
     __host__ __device__ SmemTileQuantizer(std::uint32_t slot_in,
-                                          std::uint32_t k_tile_in,
                                           std::uint32_t row_start_in,
                                           std::uint32_t actual_num_rows_in)
         : slot(slot_in),
-          k_tile(k_tile_in),
           row_start(row_start_in),
           actual_num_rows(actual_num_rows_in) {}
 
@@ -272,9 +269,9 @@ struct SmemTileQuantizer {
             scale = quantized_scale + slot * kSfAtomBytes +
                     sf_atom_offset(row, k / Quant::kBlockSize);
         } else {
-            // Blockwise dequantization indexes scales by global K.
-            const auto group = (k_tile * TileShapeK + k) / Quant::kBlockSize;
-            scale = quantized_scale + group * TileShapeN + global_row;
+            // Blockwise scales share the activation tile's ring slot.
+            const auto group = (slot * TileShapeK + k) / Quant::kBlockSize;
+            scale = quantized_scale + group * TileShapeN + row;
         }
         if (global_row >= actual_num_rows) {
             // Zero padded rows before UMMA reads them.

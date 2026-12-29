@@ -55,12 +55,25 @@ __device__ static __forceinline__ void tma_prefetch_l2_3d(
 }
 
 // Issue an mbarrier-tracked contiguous bulk copy.
+template <bool EvictFirst = false>
 __device__ static __forceinline__ void tma_load_1d(const void* src_gmem,
                                                    std::uint32_t bytes,
                                                    void* dst_smem,
                                                    std::uint64_t* bar_smem) {
-    cute::SM90_BULK_COPY_G2S::copy(src_gmem, bar_smem, dst_smem,
-                                   static_cast<std::int32_t>(bytes));
+    if constexpr (EvictFirst) {
+        // The CuTe bulk copy has no cache-policy operand.
+        asm volatile(
+            "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
+            ".L2::cache_hint [%0], [%1], %2, [%3], %4;"
+            :
+            : "r"(cute::cast_smem_ptr_to_uint(dst_smem)), "l"(src_gmem),
+              "r"(bytes), "r"(cute::cast_smem_ptr_to_uint(bar_smem)),
+              "l"(get_tma_cache_hint(true))
+            : "memory");
+    } else {
+        cute::SM90_BULK_COPY_G2S::copy(src_gmem, bar_smem, dst_smem,
+                                       static_cast<std::int32_t>(bytes));
+    }
 }
 
 // Issue one 2D TMA bulk-tensor load, tracked by an mbarrier.

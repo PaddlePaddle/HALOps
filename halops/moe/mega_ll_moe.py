@@ -21,11 +21,12 @@ import torch
 
 import halops.halops_kernel as halops_kernel
 from halops.moe.mega_ll_moe_utils import (
-    _NARROW_TOKENS,
+    _MAX_TOKENS,
     _TAIL_ALIGN,
     _check_workspace,
     _interleave_gate_up_weight,
     _interleave_gate_up_scale,
+    _token_capacity,
 )
 
 __all__ = [
@@ -41,9 +42,9 @@ __all__ = [
 class MoEWorkspace:
     """Scratchpad and tail communication state of ``mega_ll_moe``.
 
-    The kernel has a narrow (1 <= T <= 8) and a wide (9 <= T <= 16)
-    schedule; each has its own scratchpad and tail layout, so a workspace is
-    bound to one of them.  ``buffer`` is the scratchpad head of the workspace
+    A workspace is bound to one schedule (1-8, 9-16 or 17-32 tokens).
+    Each schedule has its own scratchpad and tail layout.
+    ``buffer`` is the scratchpad head of the workspace
     region whose tail part is the fused tail's mailbox.
     """
 
@@ -52,27 +53,37 @@ class MoEWorkspace:
     epochs: torch.Tensor
     tp_rank: int
     tp_size: int
-    wide: bool
+    token_capacity: int
     mc_base: int
     _keepalive: tuple
 
 
-def _workspace_layout(max_tokens: Optional[int], tp_size: int = 1):
+def _workspace_layout(
+    capacity: int,
+    tp_size: int,
+    hidden_size: int,
+    intermediate_size: int,
+    latent_size: int,
+    num_experts: int,
+    num_router_gates: int,
+):
     """Return (scratchpad bytes, tail offset, total bytes) of the workspace."""
     if tp_size not in (1, 4):
         raise ValueError(f"tp_size must be 1 or 4, got {tp_size}")
     scratch = int(
-        halops_kernel.moe_get_workspace_size(0 if max_tokens is None else max_tokens)
+        halops_kernel.moe_get_workspace_size(
+            capacity,
+            hidden_size,
+            intermediate_size,
+            latent_size,
+            num_experts,
+            num_router_gates,
+        )
     )
     offset = -(-scratch // _TAIL_ALIGN) * _TAIL_ALIGN
-    if max_tokens is None:
-        tail = max(
-            int(halops_kernel.moe_tail_region_bytes(w, tp_size)) for w in (False, True)
-        )
-    else:
-        tail = int(
-            halops_kernel.moe_tail_region_bytes(max_tokens > _NARROW_TOKENS, tp_size)
-        )
+    tail = int(
+        halops_kernel.moe_tail_region_bytes(capacity, tp_size, hidden_size, latent_size)
+    )
     return scratch, offset, offset + tail
 
 
@@ -81,6 +92,11 @@ def get_workspace_for_moe(
     group_name: str,
     tp_rank: int,
     tp_size: int,
+    hidden_size: int = 4096,
+    intermediate_size: int = 512,
+    latent_size: int = 2048,
+    num_experts: int = 512,
+    num_router_gates: int = 2,
 ) -> MoEWorkspace:
     """Allocate the workspace of ``mega_ll_moe`` for up to ``max_tokens`` tokens.
 
@@ -90,20 +106,33 @@ def get_workspace_for_moe(
     launched with the same grid.
 
     Args:
-        max_tokens: Token count the workspace must cover, and should be <= 16.
+        max_tokens: Selects the schedule for 1-8, 9-16 or 17-32 tokens.
         group_name: Name of the torch process group of the tensor-parallel
             ranks. It is unused for a single-rank launch.
         tp_rank: Rank in that group.
         tp_size: Size of that group. Supported values are 1 and 4.
+        hidden_size: Input feature width.
+        intermediate_size: Per-expert intermediate width on this rank.
+        latent_size: Latent projection width, or zero for sizing without it.
+        num_experts: Number of routed experts.
+        num_router_gates: Number of router gates.
 
     Returns:
         The workspace to pass to ``mega_ll_moe``.
     """
-    wide = max_tokens > _NARROW_TOKENS
+    capacity = _token_capacity(max_tokens)
     device = torch.device("cuda", torch.cuda.current_device())
     if tp_size not in (1, 4):
         raise ValueError(f"tp_size must be 1 or 4, got {tp_size}")
-    scratch, offset, nbytes = _workspace_layout(max_tokens, tp_size)
+    scratch, offset, nbytes = _workspace_layout(
+        capacity,
+        tp_size,
+        hidden_size,
+        intermediate_size,
+        latent_size,
+        num_experts,
+        num_router_gates,
+    )
 
     if tp_size == 1:
         region = torch.zeros(nbytes, dtype=torch.uint8, device=device)
@@ -114,7 +143,7 @@ def get_workspace_for_moe(
             buffer=region[:scratch],
             tp_rank=0,
             tp_size=1,
-            wide=wide,
+            token_capacity=capacity,
             mc_base=pointer,
             uc_bases=uc_bases,
             epochs=epochs,
@@ -142,7 +171,7 @@ def get_workspace_for_moe(
         buffer=region[:scratch],
         tp_rank=tp_rank,
         tp_size=tp_size,
-        wide=wide,
+        token_capacity=capacity,
         mc_base=int(handle.multicast_ptr) + offset,
         uc_bases=uc_bases,
         epochs=epochs,
@@ -268,7 +297,7 @@ def mega_ll_moe(
     """MoE forward pass on SM100, support latent.
 
     Runs the router, the latent down-projection, the routed experts' fused
-    up/down projections and the shared expert for 1..16 tokens. The shipped
+    up/down projections and the shared expert for 1..32 tokens. The shipped
     schedule is fixed to E=512 experts, hidden size 4096, intermediate size 512
     and latent size 2048 now.
 
@@ -295,7 +324,7 @@ def mega_ll_moe(
 
     Args:
         input (Tensor): Activations, shape [T, 4096], dtype bfloat16, with
-            1 <= T <= 16.
+            1 <= T <= 32.
         router_weight (Tensor): Router weight, dtype bfloat16, shape
             [G * E, H] = [1024, 4096], contiguous; the gates are stacked, so
             gate ``g`` owns rows [g * E, (g + 1) * E).
@@ -355,12 +384,12 @@ def mega_ll_moe(
             no scaling.
         out (Tensor): [T, 4096] bfloat16 output, identical across ranks.
         workspace (MoEWorkspace): Scratchpad and tail communication state
-            from ``get_workspace_for_moe``, allocated for at least this call's
-            token count (same narrow/wide schedule). It also fixes the
+            from ``get_workspace_for_moe``, allocated for this call's
+            schedule (1-8, 9-16 or 17-32 tokens). It also fixes the
             tensor-parallel size and rank of the launch.
         top_k (int): Experts selected per token, in [1, 10].
         num_router_gates (int, optional): Gates stacked in
-            ``router_weight``'s rows; this build requires 2. Default: 2.
+            ``router_weight``'s rows. Supports 1 or 2. Default: 2.
         scoring_func (str, optional): Router scoring, either "sigmoid" or
             "softmax". Default: "sigmoid".
         renormalize (bool, optional): Renormalize the top-k weights to sum to
@@ -440,18 +469,37 @@ def mega_ll_moe(
 
 
 def get_workspace_size_for_moe(
-    max_tokens: Optional[int] = None, tp_size: int = 1
+    max_tokens: Optional[int] = None,
+    tp_size: int = 1,
+    hidden_size: int = 4096,
+    intermediate_size: int = 512,
+    latent_size: int = 2048,
+    num_experts: int = 512,
+    num_router_gates: int = 2,
 ) -> int:
     """Return the workspace region size in bytes for a token bound.
 
     Args:
         max_tokens (int, optional): Token count the workspace must cover.
-            Without it, the larger of the supported schedules is returned.
+            Without it, the largest of the supported schedules is returned.
             Default: None.
         tp_size (int, optional): Tensor-parallel size, either 1 or 4.
-            Default: 1.
+        hidden_size: Input feature width.
+        intermediate_size: Per-expert intermediate width on this rank.
+        latent_size: Latent projection width, or zero for sizing without it.
+        num_experts: Number of routed experts.
+        num_router_gates: Number of router gates.
+            Default: 2.
 
     Returns:
         Size in bytes of the scratchpad plus the tail mailbox.
     """
-    return _workspace_layout(max_tokens, tp_size)[2]
+    return _workspace_layout(
+        _MAX_TOKENS if max_tokens is None else _token_capacity(max_tokens),
+        tp_size,
+        hidden_size,
+        intermediate_size,
+        latent_size,
+        num_experts,
+        num_router_gates,
+    )[2]

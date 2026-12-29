@@ -6,9 +6,14 @@ refcheck 在性能测试前比较各 backend 的输出，相关实现位于 `cor
 
 - `refcheck`：是否执行校验。除 `prefill_chunked_gqa` 默认关闭外，其他现有场景默认启用；设为 `false` 可关闭。
 - `refcheck_reference`：首选参考 backend。取值优先级为 `--refcheck-reference`（CLI）> YAML `refcheck_reference` > 默认 `golden`。参考 backend 即使不在 `backends` 列表里，也会自动补入参与比对。
-- `refcheck_atol`、`refcheck_rtol`：绝对误差和相对误差容限，默认均为 `1e-2`。
+- `refcheck_atol`、`refcheck_rtol`：绝对误差和相对误差容限。通用默认值均为 `1e-2`，MegaLLMoE 默认均为 `0.15`。
 
 至少要有两个可比对象才会校验，否则跳过（例如只测一个 backend 且它就是参考）。
+
+## MegaLLMoE 参考值
+
+默认的 `golden` 使用反量化权重和 BF16 激活，可观察激活量化带来的整体输出误差。
+对 `w4a8-mxfp4` 和 `w8a8-mxfp8`，TP1 和 TP4 均可使用 `--refcheck-reference quantized`，在参考计算中模拟每 32 个元素一组的 MXFP8 激活舍入。这个选项用于检查内核与量化计算的一致性。两种参考使用相同容差，所选参考计算失败时本次校验失败。
 
 ## 校验流程
 

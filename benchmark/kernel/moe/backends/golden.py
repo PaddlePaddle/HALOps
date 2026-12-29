@@ -122,29 +122,42 @@ def _activate(up: torch.Tensor, inp: dict) -> torch.Tensor:
     return capped_gate * torch.sigmoid(gate) * capped_value
 
 
+def _mxfp8_activation(x: torch.Tensor) -> torch.Tensor:
+    """Round each 32-element group to E4M3 with a power-of-two scale."""
+    groups = x.float().unflatten(-1, (-1, 32))
+    amax = groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
+    scale = torch.exp2(torch.ceil(torch.log2(amax * (1.0 / 448.0))))
+    quant = (groups / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (quant.float() * scale).flatten(-2)
+
+
 @torch.no_grad()
-def routed_and_shared(inp: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def routed_and_shared(
+    inp: dict, *, quantized: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """This rank's routed latent and shared-expert partial, both bf16."""
-    x = inp["input_bf16"]
     weights, ids = _route(inp)
     tokens, top_k = ids.shape
-    latent = x @ inp["latent_down_weight"].T
-    selected_up = inp["expert_up_weights"][ids.flatten()]
-    repeated = latent.repeat_interleave(top_k, dim=0).unsqueeze(1)
-    up = torch.bmm(
-        repeated,
-        selected_up.transpose(1, 2),
-    ).squeeze(1)
-    routed_act = (_activate(up, inp) * weights.reshape(-1, 1)).bfloat16()
-    selected_down = inp["expert_down_weights"][ids.flatten()]
-    routed_each = torch.bmm(
-        routed_act.unsqueeze(1),
-        selected_down.transpose(1, 2),
-    ).squeeze(1)
+    # The quantized reference keeps gate/up accumulators in FP32 until activation.
+    activation = _mxfp8_activation if quantized else torch.Tensor.bfloat16
+    x = activation(inp["input_bf16"])
+    latent_x = inp["input_bf16"] if inp.get("latent_dtype") == "bf16" else x
+    latent = (latent_x @ inp["latent_down_weight"].to(latent_x.dtype).T).bfloat16()
+    latent = activation(latent)
+
+    def expert_gemm(acts: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        # Cast only the selected experts and release each set after its GEMM.
+        selected = weight[ids.flatten()].to(acts.dtype)
+        return torch.bmm(acts.unsqueeze(1), selected.transpose(1, 2)).squeeze(1)
+
+    up = expert_gemm(latent.repeat_interleave(top_k, dim=0), inp["expert_up_weights"])
+    routed_act = activation(_activate(up, inp) * weights.reshape(-1, 1))
+    routed_each = expert_gemm(routed_act, inp["expert_down_weights"]).bfloat16()
     routed = routed_each.reshape(tokens, top_k, -1).float().sum(dim=1).bfloat16()
-    shared_up = x @ inp["shared_up_weight"].T
-    shared = _activate(shared_up, inp).bfloat16() @ inp["shared_down_weight"].T
-    return routed, shared
+    shared_up = x @ inp["shared_up_weight"].to(x.dtype).T
+    shared_act = activation(_activate(shared_up, inp))
+    shared = shared_act @ inp["shared_down_weight"].to(x.dtype).T
+    return routed, shared.bfloat16()
 
 
 @torch.no_grad()
@@ -158,9 +171,9 @@ def tail(inp: dict, routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def run_mega_ll_moe_golden(inp: dict) -> torch.Tensor:
-    """Return the complete golden output on every rank."""
-    routed, shared = routed_and_shared(inp)
+def run_mega_ll_moe_golden(inp: dict, *, quantized: bool = False) -> torch.Tensor:
+    """Compute the BF16 reference, optionally emulating MXFP8 activations."""
+    routed, shared = routed_and_shared(inp, quantized=quantized)
     if inp.get("tp_size", 1) > 1:
         routed, shared = routed.float(), shared.float()
         dist.all_reduce(routed, op=dist.ReduceOp.SUM)

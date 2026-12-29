@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from itertools import product
 
 import torch
@@ -52,6 +53,10 @@ from kernel.moe.backends.halops import run_mega_ll_moe
 
 
 MOE_MODES = ("w8a8-blockwise", "w8a8-mxfp8", "w4a8-mxfp4")
+MOE_REFERENCES = {
+    "golden": run_mega_ll_moe_golden,
+    "quantized": partial(run_mega_ll_moe_golden, quantized=True),
+}
 MOE_SHAPE = dict(
     hidden_size=4096, intermediate_size=512, latent_size=2048, num_experts=512
 )
@@ -95,6 +100,7 @@ def _validate_config(cfg: dict) -> dict:
         "grid_cap": 0,
         "seed": 0,
         "routing": "bias+perexpert",
+        "refcheck_reference": "golden",
         **cfg,
     }
     for name, value in MOE_SHAPE.items():
@@ -109,13 +115,20 @@ def _validate_config(cfg: dict) -> dict:
         raise ValueError("MegaLLMoE requires tp_size=1 or 4")
     if (
         not isinstance(options["batch_size"], int)
-        or not 1 <= options["batch_size"] <= 16
+        or not 1 <= options["batch_size"] <= 32
     ):
-        raise ValueError("batch_size (tokens) must be an integer in [1, 16]")
+        raise ValueError("batch_size (tokens) must be an integer in [1, 32]")
     if not isinstance(options["top_k"], int) or not 1 <= options["top_k"] <= 10:
         raise ValueError("top_k must be an integer in [1, 10]")
     if options["quant_mode"] not in MOE_MODES:
         raise ValueError(f"quant_mode must be one of {MOE_MODES}")
+    if options["refcheck_reference"] not in MOE_REFERENCES:
+        raise ValueError("MoE refcheck_reference must be golden or quantized")
+    if (
+        options["refcheck_reference"] == "quantized"
+        and options["quant_mode"] == "w8a8-blockwise"
+    ):
+        raise ValueError("quantized reference requires w8a8-mxfp8 or w4a8-mxfp4")
     latent_dtype = options["latent_dtype"]
     if latent_dtype == "fp8":
         options["latent_dtype"] = "fp8"
@@ -285,7 +298,14 @@ def adapt_halops(raw: MoeInput) -> dict:
         "out": torch.empty_like(raw.input),
         "num_router_gates": 2,
         "workspace": get_workspace_for_moe(
-            raw.input.size(0), group_name, rank, tp_size
+            raw.input.size(0),
+            group_name,
+            rank,
+            tp_size,
+            hidden_size=raw.options["hidden_size"],
+            intermediate_size=raw.options["intermediate_size"],
+            latent_size=raw.options["latent_size"],
+            num_experts=raw.options["num_experts"],
         ),
     }
 
@@ -360,19 +380,25 @@ def _refcheck_entry(
     cfg, ordered_names, refcheck_reference, refcheck_atol=1e-2, refcheck_rtol=1e-2
 ):
     """Subprocess entry for the refcheck: every backend against the reference."""
-    options = _validate_config(cfg)
+    options = _validate_config({**cfg, "refcheck_reference": refcheck_reference})
     ordered = [refcheck_reference] + [
         name for name in ordered_names if name != refcheck_reference
     ]
-    backends = _get_backends(ordered)
+    backends = _get_backends(ordered[1:])
+    backends[refcheck_reference] = (adapt_golden, MOE_REFERENCES[refcheck_reference])
     raw = _build_inputs({**cfg, **options})
-    return run_refcheck(
-        [name for name in ordered if name in backends],
+    results = run_refcheck(
+        ordered,
         {name: run for name, (_, run) in backends.items()},
         {name: adapt(raw) for name, (adapt, _) in backends.items()},
         atol=refcheck_atol,
         rtol=refcheck_rtol,
     )
+    # The generic runner can promote the next backend if the reference failed.
+    # A HALOps self-comparison cannot validate the selected MoE reference.
+    if not results[refcheck_reference].passed:
+        return {name: results[refcheck_reference] for name in ordered}
+    return results
 
 
 def _bytes_io(inputs: dict, num_experts: int, name: str, unique_experts: int) -> int:
@@ -416,11 +442,12 @@ def _bench_entry(
     )
     check = None
     if tp:
+        reference = options["refcheck_reference"]
         check = check_replicated_output(
             name,
-            "golden",
+            reference,
             inputs["out"],
-            reference_fn=lambda: run_mega_ll_moe_golden(adapt_golden(raw)),
+            reference_fn=lambda: MOE_REFERENCES[reference](adapt_golden(raw)),
             refcheck=options.get("refcheck", True),
             eager_fn=(lambda: run_fn(inputs)) if use_cuda_graph else None,
             atol=options.get("refcheck_atol", 0.15),
@@ -447,12 +474,10 @@ def run_scenario(cfg: dict) -> None:
     if not backend_names:
         raise ValueError("backends must not be empty")
     backend_names.sort(key=lambda name: name != "halops")
-    if cfg.get("refcheck_reference", "golden") != "golden":
-        raise ValueError("MoE refcheck_reference must be golden (BF16)")
     tp4 = cfg.get("tp_size", 1) == 4
     method = cfg.get("timing_method", "event" if tp4 else "profiler")
     if tp4 and backend_names != ["halops"]:
-        raise ValueError("TP4 benchmarks the halops backend with golden as reference")
+        raise ValueError("TP4 benchmarks only the halops backend")
     if cfg.get("dry_run_iters", 10) < 1 or cfg.get("repeat_iters", 50) < 1:
         raise ValueError("dry_run_iters and repeat_iters must be positive")
     cases = [
@@ -476,7 +501,7 @@ def run_scenario(cfg: dict) -> None:
                 _refcheck_entry,
                 local,
                 backend_names,
-                "golden",
+                local["refcheck_reference"],
                 refcheck_atol=local.get("refcheck_atol", 0.15),
                 refcheck_rtol=local.get("refcheck_rtol", 0.15),
                 use_subprocess=local.get("use_subprocess", True),
@@ -540,6 +565,7 @@ def run_scenario(cfg: dict) -> None:
                 mismatch_pct=check.mismatch_pct if check else None,
                 max_atol=check.max_atol if check else None,
                 avg_atol=check.avg_atol if check else None,
+                refcheck_reference=local["refcheck_reference"],
                 refcheck_atol=local.get("refcheck_atol", 0.15),
                 refcheck_rtol=local.get("refcheck_rtol", 0.15),
             )

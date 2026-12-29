@@ -124,17 +124,17 @@ python benchmark.py --help
 python benchmark.py --config moe/mega_ll_moe_w8a8_blockwise_tp4.yaml --gpu=0,1,2,3
 ```
 
-入口自动启动四个 rank，需要四张支持 NVLS multicast 的 GPU。三种量化模式各有一份 `_tp4.yaml`，与对应的 TP1 配置只有 `tp_size` 不同。两者都测 BS1、5、8、9、16，`top_k=10`，默认关闭 CUDA Graph，每次采样前清空 L2。加上 `--cuda-graph` 可开启重放，默认每张图捕获一次完整融合内核调用。
+入口自动启动四个 rank，需要四张支持 NVLS multicast 的 GPU。三种量化模式各有一份 `_tp4.yaml`，与对应的 TP1 配置只有 `tp_size` 不同。两者都测 BS1、5、8、9、16、32，`top_k=10`，默认关闭 CUDA Graph，每次采样前清空 L2。加上 `--cuda-graph` 可开启重放，默认每张图捕获一次完整融合内核调用。
 
 TP4 默认用 CUDA Event 计时，四卡同步后预热 10 次，正式测量 50 次。Event 计时在同一条 CUDA 流上连续提交所有样本，最后同步一次，减少各卡等待 CPU 提交下一次调用的时间。冷 L2 时，每次清缓存都排在该次起始 Event 之前。内核内通信计入耗时。
 
-计时结束后，四卡通过 `reduce(MAX)` 将每次采样的最大耗时汇总到 rank 0，父进程据此计算中位数和标准差。各卡在本地检查输出是否有限，并在开启 Graph 和精度校验时对照普通调用。开启精度校验后，每个 rank 执行自己的 golden 并与本地输出比较，rank 0 汇总校验结果。TP 场景使用 `check_replicated_output()` 额外确认各卡的完整输出一致；EP 场景使用 `check_distributed_output()`，允许各卡输出不同。
+计时结束后，四卡通过 `reduce(MAX)` 将每次采样的最大耗时汇总到 rank 0，父进程据此计算中位数和标准差。各卡在本地检查输出是否有限，并在开启 Graph 和精度校验时对照普通调用。开启精度校验后，每个 rank 计算所选参考值并与本地输出比较，rank 0 汇总校验结果。TP 场景使用 `check_replicated_output()` 额外确认各卡的完整输出一致；EP 场景使用 `check_distributed_output()`，允许各卡输出不同。
 
 ### 正确性与数据口径
 
-- 场景默认按 YAML 的 `refcheck` 和 `refcheck_reference` 执行跨 backend 比对；不可用的首选 reference 会退回到第一个可运行候选。
-- `refcheck_atol`、`refcheck_rtol` 可在 YAML 中配置，默认均为 `1e-2`。
-- 报告的 backend summary 只纳入 `status=OK` 且 mismatch 不超过 10% 的样本；`[!]` 表示正确性校验未通过。原始 CSV 仍保留失败或 mismatch 的行。
+- 场景默认按 YAML 的 `refcheck` 和 `refcheck_reference` 执行跨 backend 比对。通用流程在首选参考不可用时会尝试下一个候选。MegaLLMoE 在指定参考计算失败时报告校验失败。
+- `refcheck_atol`、`refcheck_rtol` 可在 YAML 中配置。MegaLLMoE 两项默认为 `0.15`，通用默认值为 `1e-2`。
+- 报告的 backend summary 只纳入 `status=OK` 的样本。开启校验时，MegaLLMoE 要求全部元素通过，其他场景要求 mismatch 不超过 10%。原始 CSV 仍保留失败或 mismatch 的行。
 - 加速比为 `other_backend_median_us / halops_median_us`，大于 `1.00x` 表示 HALOps 更快。
 - `cold_l2_cache=true` 时每个样本前写入 256 MiB 缓冲区。使用 Graph 时每次重放前清一次，同一张图内的调用之间不清缓存。
 - Benchmark kernel latency 不包括输入构造、量化、backend plan/JIT 和 Python 端到端开销，除非对应场景把这些操作显式放进被测函数。

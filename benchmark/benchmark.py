@@ -36,6 +36,7 @@ from core.runtime_info import (  # noqa: E402
 from kernel.attention.scenarios import SCENARIOS as _attn_scenarios  # noqa: E402
 from kernel.gemm.scenarios import SCENARIOS as _gemm_scenarios  # noqa: E402
 from kernel.moe.scenarios import SCENARIOS as _moe_scenarios  # noqa: E402
+from halops.halops_kernel import print_moe_kernel_info  # noqa: E402
 
 OP_REGISTRY: dict[str, dict] = {
     "attention": _attn_scenarios,
@@ -208,6 +209,9 @@ def main(args):
             if tp_size > 1:
                 print(f"TP{tp_size:<9}: GPUs {args.gpu}, max across ranks per sample")
             print_backend_versions(cfg.get("backends", []))
+            if op == "moe":
+                sys.stdout.flush()
+                print_moe_kernel_info(cfg.get("quant_mode", ""))
             print("=" * 60)
 
             try:

@@ -21,15 +21,16 @@
 
 namespace halops::moe {
 
-// Global handoff state, double-buffered by launch parity to separate
-// consecutive launches.
+// Keep at least four bits per token, so top_k=10 cannot carry into a neighbor.
 template <typename Dims>
 struct PackedTokenCounts {
     using Word = std::uint64_t;
     static constexpr std::uint32_t kWordBits = 64u;
-    static constexpr std::uint32_t kNumFields = Dims::kNumTokens;
-    static_assert(kWordBits % kNumFields == 0u,
-                  "the word must hold one whole field per token");
+    static constexpr std::uint32_t kNumFields =
+        Dims::kNumTokens < 16u ? Dims::kNumTokens : 16u;
+    static constexpr std::uint32_t kWords = Dims::kNumTokens / kNumFields;
+    static_assert(Dims::kNumTokens % kNumFields == 0u &&
+                  kWordBits % kNumFields == 0u);
     static constexpr std::uint32_t kBits = kWordBits / kNumFields;
     static constexpr Word kMask = (Word(1) << kBits) - 1u;
     static_assert(Dims::kMaxTopk <= kMask,
@@ -46,30 +47,33 @@ struct PackedTokenCounts {
     }
 };
 
-template <std::uint32_t kSpecMaxGrid, std::uint32_t kMaxRoutedRows,
-          std::uint32_t kUpOutScaleCols, std::uint32_t kCtasPerExpert>
+// Global handoff state, double-buffered by launch parity.
+template <typename Dims>
 struct MoECtaComm {
+    using Counts = PackedTokenCounts<Dims>;
+    static constexpr auto kMaxGridSize = Dims::KernelConfig::kMaxGridSize;
+    static constexpr auto kMaxRoutedRows = Dims::kNumTokens * Dims::kMaxTopk;
+    static constexpr auto kMaxCtasPerExpert =
+        Dims::KernelConfig::kMaxCtasPerExpert;
     // Per-block launch counter; its parity selects the double-buffer half.
-    std::uint32_t launch_flip[kSpecMaxGrid];
+    std::uint32_t launch_flip[kMaxGridSize];
 
-    // Per-row readiness bits, double-buffered by launch parity. Each up block
-    // release-sets its bit after storing data and scales.
-    static constexpr std::uint32_t kUpOutReadyFull =
-        (kUpOutScaleCols >= 32u) ? 0xFFFFFFFFu : ((1u << kUpOutScaleCols) - 1u);
+    // Each expert uses its first slab row as a readiness word. Each up CTA
+    // release-sets its bit after storing values and scales for the whole slab.
     std::uint32_t up_out_ready[2][kMaxRoutedRows];
 
     // Parity-buffered down-task cursor and packed per-token completion counts.
     // Each token completes after top_k tasks.
     std::uint32_t down_task_next[2];
-    std::uint64_t down_tasks_done[2][kCtasPerExpert];
+    std::uint64_t down_tasks_done[2][kMaxCtasPerExpert][Counts::kWords];
 
-    // Published router-task count, double-buffered by launch parity.
+    // Published task counts, double-buffered by launch parity.
     std::uint32_t router_tasks_done[2];
-    // Published latent-task count, double-buffered by launch parity.
     std::uint32_t latent_tasks_done[2];
-    // Shared expert blocks that have published their activation slice.
-    std::uint32_t shared_up_out_done[2];
-    std::uint32_t shared_down_done[2];
+    // Shared expert blocks that have published their activation slices.
+    std::uint32_t shared_up_tasks_done[2];
+    // Shared expert blocks that have finished their down projection.
+    std::uint32_t shared_down_tasks_done[2];
 
     // Routing tables are published in 32 lane-strided word slices.
     static constexpr std::uint32_t kRouterTableSlices = 32u;
@@ -90,8 +94,9 @@ struct MoECtaComm {
         if (rank < kMaxRoutedRows) {
             up_out_ready[inactive][rank] = 0u;
         }
-        if (rank < kCtasPerExpert) {
-            down_tasks_done[inactive][rank] = 0;
+        if (rank < kMaxCtasPerExpert) {
+#pragma unroll
+            for (auto& word : down_tasks_done[inactive][rank]) word = 0;
         }
         if (rank < kRouterTableSlices) {
             router_tables_ready[inactive][rank] = 0u;
@@ -100,8 +105,8 @@ struct MoECtaComm {
             down_task_next[inactive] = 0u;
             router_tasks_done[inactive] = 0u;
             latent_tasks_done[inactive] = 0u;
-            shared_up_out_done[inactive] = 0u;
-            shared_down_done[inactive] = 0u;
+            shared_up_tasks_done[inactive] = 0u;
+            shared_down_tasks_done[inactive] = 0u;
         }
     }
 
@@ -117,28 +122,18 @@ struct MoECtaComm {
         }
     }
 
-    // Release-set one (row, up_block) bit of `up_out_ready`.
     __device__ __forceinline__ void publish_up_out(std::uint32_t parity,
-                                                   std::uint32_t row,
-                                                   std::uint32_t up_block,
-                                                   unsigned lane) {
-        __syncwarp();
-        if (lane == 0u) {
-            global_red_or_release_u32(&up_out_ready[parity][row],
-                                      1u << up_block);
-        }
+                                                   std::uint32_t expert_start,
+                                                   std::uint32_t up_block) {
+        global_red_or_release_u32(&up_out_ready[parity][expert_start],
+                                  1u << up_block);
     }
 
-    // Acquire the requested up-block bits for every routed row of this expert.
     __device__ __forceinline__ void wait_up_out(std::uint32_t parity,
                                                 std::uint32_t expert_start,
-                                                std::uint32_t routed_count,
                                                 std::uint32_t need_mask) const {
-        for (std::uint32_t r = 0u; r < routed_count; ++r) {
-            const std::uint32_t* word = &up_out_ready[parity][expert_start + r];
-            const std::uint64_t t0 = clock64();
-            while ((global_load_acquire_u32(word) & need_mask) != need_mask) {
-            }
+        const auto* word = &up_out_ready[parity][expert_start];
+        while ((global_load_acquire_u32(word) & need_mask) != need_mask) {
         }
     }
 
@@ -155,26 +150,27 @@ struct MoECtaComm {
     }
 
     // One shared expert block published its activation slice.
-    __device__ __forceinline__ void publish_shared_up_out(
+    __device__ __forceinline__ void publish_shared_up_tasks(
         std::uint32_t parity, std::uint32_t num_tasks) {
-        global_red_add_release_u32(&shared_up_out_done[parity], num_tasks);
+        global_red_add_release_u32(&shared_up_tasks_done[parity], num_tasks);
     }
 
-    __device__ __forceinline__ void wait_shared_up_out(
+    __device__ __forceinline__ void wait_shared_up_tasks(
         std::uint32_t parity, std::uint32_t num_tasks) const {
-        while (global_load_acquire_u32(&shared_up_out_done[parity]) <
+        while (global_load_acquire_u32(&shared_up_tasks_done[parity]) <
                num_tasks) {
         }
     }
 
-    __device__ __forceinline__ void publish_shared_down_done(
+    __device__ __forceinline__ void publish_shared_down_tasks(
         std::uint32_t parity, std::uint32_t num_tasks) {
-        global_red_add_release_u32(&shared_down_done[parity], num_tasks);
+        global_red_add_release_u32(&shared_down_tasks_done[parity], num_tasks);
     }
 
-    __device__ __forceinline__ void wait_shared_down_done(
+    __device__ __forceinline__ void wait_shared_down_tasks(
         std::uint32_t parity, std::uint32_t num_tasks) const {
-        while (global_load_acquire_u32(&shared_down_done[parity]) < num_tasks) {
+        while (global_load_acquire_u32(&shared_down_tasks_done[parity]) <
+               num_tasks) {
         }
     }
 
@@ -202,20 +198,28 @@ struct MoECtaComm {
     }
 
     // Publish a completed task after its output writers have joined.
-    __device__ __forceinline__ void publish_down_task(std::uint32_t parity,
-                                                      std::uint32_t m_block,
-                                                      std::uint64_t count) {
-        __threadfence();
-        global_red_add_u64(&down_tasks_done[parity][m_block], count);
+    __device__ __forceinline__ void publish_down_task(
+        std::uint32_t parity, std::uint32_t m_block, std::uint32_t token_mask) {
+#pragma unroll
+        for (std::uint32_t i = 0; i < Counts::kWords; ++i) {
+            const auto inc =
+                Counts::increment(token_mask >> (i * Counts::kNumFields));
+            if (Counts::kWords == 1u || inc != 0u) {
+                global_red_add_release_u64(&down_tasks_done[parity][m_block][i],
+                                           inc);
+            }
+        }
     }
 
-    // Wait until the packed count at shift reaches need.
+    // Acquire only the word containing this token's count.
     __device__ __forceinline__ void wait_down_out_field(
-        std::uint32_t parity, std::uint32_t m_block, std::uint32_t shift,
-        std::uint64_t mask, std::uint64_t need) const {
-        while (((global_load_acquire_u64(&down_tasks_done[parity][m_block]) >>
-                 shift) &
-                mask) < need) {
+        std::uint32_t parity, std::uint32_t m_block, std::uint32_t token,
+        std::uint32_t need) const {
+        const auto* word =
+            &down_tasks_done[parity][m_block][token / Counts::kNumFields];
+        const auto shift = (token % Counts::kNumFields) * Counts::kBits;
+        while (((global_load_acquire_u64(word) >> shift) & Counts::kMask) <
+               need) {
         }
     }
 };

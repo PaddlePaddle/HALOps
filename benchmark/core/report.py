@@ -499,10 +499,24 @@ def generate_report(
         group_keys = ["m", "n", "k"]
         sorted_keys = group_keys
     elif _is_moe_scenario(scenario):
+        # Older MoE CSVs always compared against the BF16 golden output.
+        if "refcheck_reference" not in df:
+            df = df.assign(refcheck_reference="golden")
+        else:
+            df = df.fillna({"refcheck_reference": "golden"})
+        # Legacy CSVs recorded the backend dtype. Both backends used FP8
+        # latent weights for those runs, so keep their rows together.
+        if "dtype" not in df:
+            df = df.assign(dtype="fp8")
+        else:
+            df = df.assign(
+                dtype=df["dtype"].where(df["dtype"].isin(("fp8", "bf16")), "fp8")
+            )
         group_keys = [
             "tokens",
             "top_k",
             "quant_mode",
+            "refcheck_reference",
             "dtype",
             "activation",
             "scoring_func",
@@ -535,8 +549,9 @@ def generate_report(
         lines.append("")
         if _is_moe_scenario(scenario):
             lines += [
-                f"Accuracy criterion: elementwise atol={first_row.get('refcheck_atol')}, "
-                + f"rtol={first_row.get('refcheck_rtol')}.",
+                f"Elementwise comparison with `{first_row['refcheck_reference']}` "
+                f"uses atol={first_row.get('refcheck_atol')}, "
+                f"rtol={first_row.get('refcheck_rtol')}.",
                 "",
                 "| backend | max abs error | mean abs error | refcheck |",
                 "|---|---:|---:|---|",
