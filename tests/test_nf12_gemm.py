@@ -19,14 +19,14 @@ from dataclasses import replace
 import pytest
 import torch
 
-from halops import dense_gemm, nf12_gemm, nf12_pack, nf12_unpack
+from halops import nf12_gemm, nf12_pack, nf12_unpack
 
 # ErnieLite BF16 dense projections, including N smaller than a cluster, an
-# incomplete N tile, a full multi-CTA grid and the M=256 dispatch boundary.
+# incomplete N tile, a full multi-CTA grid and a larger M.
 DECODE = (64, 128, 4096)
 N_TAIL = (128, 1600, 4096)
 WIDE = (64, 8192, 1024)
-FALLBACK = (256, 128, 4096)
+LARGE_M = (256, 128, 4096)
 
 
 def _weight(shape, device):
@@ -70,33 +70,25 @@ def test_nf12_invalid_parameters():
         nf12_pack(w, scale=200)
     packed = nf12_pack(w)
     out = torch.empty((m, n), device="cpu", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="only once"):
-        nf12_gemm(x, packed, packed)
-    with pytest.raises(ValueError, match="requires a packed weight"):
+    with pytest.raises(TypeError, match="requires a packed weight"):
         nf12_gemm(x, w)
-    with pytest.raises(ValueError, match="plain BF16"):
-        dense_gemm(x, packed, None, None, out, mode="bf16", bias=w[:, 0])
     with pytest.raises(ValueError, match="matching K"):
-        nf12_gemm(x[:, : k // 2], w, packed)
+        nf12_gemm(x[:, : k // 2], packed)
     with pytest.raises(ValueError, match="output"):
-        nf12_gemm(x, w, packed, out.float())
-    with pytest.raises(ValueError, match="plain BF16"):
-        dense_gemm(x, w, None, None, out, nf12_weight=packed)
-    with pytest.raises(ValueError, match="plain BF16"):
-        dense_gemm(x, w, None, None, out, bias=w[:, 0], mode="bf16", nf12_weight=packed)
+        nf12_gemm(x, packed, out.float())
 
 
-@pytest.mark.parametrize("m", [255, 256, 512])
-def test_nf12_boundary(m):
-    _, _, k = FALLBACK
-    w = _weight(FALLBACK, "cuda")
+@pytest.mark.parametrize("m", [255, 257, 512])
+def test_nf12_multi_tile_and_tail(m):
+    _, _, k = LARGE_M
+    w = _weight(LARGE_M, "cuda")
     packed = nf12_pack(w)
     x = torch.eye(m, k, device="cuda", dtype=torch.bfloat16)
-    out = nf12_gemm(x, w, packed)
+    out = nf12_gemm(x, packed)
     assert torch.equal(out, w[:, :m].T)
 
 
-@pytest.mark.parametrize("shape", [DECODE, N_TAIL, WIDE, FALLBACK])
+@pytest.mark.parametrize("shape", [DECODE, N_TAIL, WIDE, LARGE_M])
 @pytest.mark.parametrize("use_pdl", [False, True])
 def test_nf12_dense(shape, use_pdl):
     m, n, k = shape
@@ -106,23 +98,120 @@ def test_nf12_dense(shape, use_pdl):
     x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
     buf = torch.full((m + 2, n), -1.0, device="cuda", dtype=torch.bfloat16)
     out = buf[1:-1]
-    dense_gemm(x, w, None, None, out, mode="bf16", nf12_weight=packed, use_pdl=use_pdl)
+    nf12_gemm(x, packed, out, use_pdl=use_pdl)
     assert (buf[0] == -1).all() and (buf[-1] == -1).all()
-    # The source kernel's FP64 oracle allows one BF16 ULP and the FP32
-    # accumulation error, including when large terms cancel.
-    xd, wd = x.double(), w.double()
-    ref = xd @ wd.T
-    _, exp = torch.frexp(ref)
-    tol = (
-        torch.ldexp(torch.ones_like(ref), exp - 8) + (xd.abs() @ wd.abs().T) * 2.0**-16
-    )
-    assert ((out.double() - ref).abs() <= tol).all()
+    _check_gemm(out, x, w)
+
+
+def _check_gemm(out, x, w):
+    # Bound the FP64 reference workspace for the 50304-row LM head.
+    xd = x.double()
+    for start in range(0, w.shape[0], 4096):
+        wd = w[start : start + 4096].double()
+        ref = xd @ wd.T
+        _, exp = torch.frexp(ref)
+        tol = (
+            torch.ldexp(torch.ones_like(ref), exp - 8)
+            + (xd.abs() @ wd.abs().T) * 2.0**-16
+        )
+        actual = out[:, start : start + len(wd)].double()
+        assert ((actual - ref).abs() <= tol).all()
+
+
+def _check_decode(w, packed, block_m=0):
+    k = w.shape[1]
+    # One-hot inputs isolate the decoded weights without accumulation error.
+    for start in range(0, k, 128):
+        x = w.new_zeros((min(128, k - start), k))
+        x[:, start:].diagonal().fill_(1)
+        out = nf12_gemm(x, packed, block_m=block_m)
+        assert torch.equal(out, w[:, start : start + 128].T)
+
+
+@pytest.fixture(scope="module")
+def lm_head():
+    gen = torch.Generator(device="cuda").manual_seed(2026)
+    w = (torch.randn(50304, 4096, device="cuda", generator=gen) * 0.02).bfloat16()
+    packed = nf12_pack(w)
+    assert packed.bits_per_weight < 12.2 and packed.escape_rate < 0.01
+    _check_decode(w, packed)
+    return w, packed
+
+
+@pytest.mark.parametrize("m", [1, 8, 16, 32, 64, 100, 128, 255])
+def test_nf12_lm_head(lm_head, m):
+    w, packed = lm_head
+    x = torch.randn(m, w.shape[1], device="cuda", dtype=torch.bfloat16)
+    _check_gemm(nf12_gemm(x, packed), x, w)
+
+
+def _outlier_weight(n, k, fraction):
+    # BF16 exponents 118..121 with outliers shifted by +/-12.
+    bits = torch.randint(118 << 7, 122 << 7, (n, k), device="cuda", dtype=torch.int32)
+    bits |= torch.randint_like(bits, 2) << 15
+    w = bits.to(torch.int16).view(torch.bfloat16)
+    mask = torch.rand(n, k, device="cuda") < fraction
+    factor = torch.where(torch.rand(n, k, device="cuda") < 0.5, 2.0**12, 2.0**-12)
+    return torch.where(mask, (w.float() * factor).bfloat16(), w)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,fraction",
+    [
+        (1, 128, 64, 0.0),
+        (5, 200, 72, 0.01),
+        (17, 1000, 4096, 0.002),
+        (129, 384, 192, 0.0),
+        (40, 256, 1024, 0.5),
+    ],
+)
+def test_nf12_ragged_and_overflow(m, n, k, fraction):
+    w = _outlier_weight(n, k, fraction)
+    packed = nf12_pack(w)
+    _check_decode(w, packed)
+    if fraction == 0.5:
+        assert packed.escapes.shape[0] > 1000
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    _check_gemm(nf12_gemm(x, packed), x, w)
+
+
+@pytest.mark.parametrize("block_m", [16, 32, 64, 128, 256])
+def test_nf12_block_m(block_m):
+    w = _outlier_weight(1152, 4096, 0.002)
+    x = torch.randn(200, 4096, device="cuda", dtype=torch.bfloat16)
+    packed = nf12_pack(w)
+    _check_decode(w, packed, block_m)
+    _check_gemm(nf12_gemm(x, packed, block_m=block_m), x, w)
+
+
+@pytest.mark.parametrize("sm_count", [1, 7])
+def test_nf12_sm_count(sm_count):
+    w = _outlier_weight(2048, 1024, 0.01)
+    x = torch.randn(48, 1024, device="cuda", dtype=torch.bfloat16)
+    _check_gemm(nf12_gemm(x, nf12_pack(w), sm_count=sm_count), x, w)
+
+
+def test_nf12_pdl_chain():
+    w = _outlier_weight(4096, 4096, 0.002)
+    packed = nf12_pack(w)
+    x = torch.randn(64, 4096, device="cuda", dtype=torch.bfloat16)
+    ref = nf12_gemm(x, packed, use_pdl=False)
+    out = torch.full_like(ref, float("nan"))
+    for _ in range(3):
+        assert nf12_gemm(x, packed, out, use_pdl=True) is out
+    assert torch.equal(out, ref)
+    _check_gemm(out, x, w)
+
+
+def test_nf12_zero_tokens():
+    w = _weight((0, 256, 128), "cuda")
+    assert nf12_gemm(w.new_empty((0, 128)), nf12_pack(w)).shape == (0, 256)
 
 
 @pytest.mark.parametrize("block_m", [16, 32, 64, 128, 256])
 def test_nf12_exact_decode(block_m):
-    m, n, k = FALLBACK
-    w = _weight(FALLBACK, "cuda")
+    m, n, k = LARGE_M
+    w = _weight(LARGE_M, "cuda")
     w[:, ::16] = 0
     packed = nf12_pack(w, scale=3)
     assert packed.escapes.shape[0] > 1
@@ -131,11 +220,11 @@ def test_nf12_exact_decode(block_m):
     for col in range(0, k, m):
         x.zero_()
         x[:, col : col + m].diagonal().fill_(1)
-        assert nf12_gemm(x, w, packed, out, block_m=block_m) is out
+        assert nf12_gemm(x, packed, out, block_m=block_m) is out
         assert torch.equal(out, w[:, col : col + m].T)
 
 
-@pytest.mark.parametrize("shape", [DECODE, FALLBACK])
+@pytest.mark.parametrize("shape", [DECODE, LARGE_M])
 def test_nf12_packed_only(shape):
     m, n, k = shape
     w = _weight(shape, "cuda")
@@ -147,7 +236,7 @@ def test_nf12_packed_only(shape):
 
     x = torch.eye(m, k, device="cuda", dtype=torch.bfloat16)
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    assert dense_gemm(x, packed, None, None, out, mode="bf16") is None
+    assert nf12_gemm(x, packed, out) is out
     assert torch.equal(out, expected)
     assert torch.equal(nf12_gemm(x, packed), expected)
 
@@ -161,10 +250,10 @@ def test_nf12_cuda_graph():
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        nf12_gemm(x, w, packed, out)
+        nf12_gemm(x, packed, out)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            nf12_gemm(x, w, packed, out)
+            nf12_gemm(x, packed, out)
         x.zero_()
         x[:, 0] = 1
         graph.replay()
@@ -178,10 +267,10 @@ def test_nf12_invalid_buffers():
     packed = nf12_pack(w)
     x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="block_m"):
-        nf12_gemm(x, w, packed, block_m=48)
+        nf12_gemm(x, packed, block_m=48)
     with pytest.raises(RuntimeError, match="packed tiles"):
-        nf12_gemm(x, w, replace(packed, tiles=packed.tiles[:-1]))
+        nf12_gemm(x, replace(packed, tiles=packed.tiles[:-1]))
     with pytest.raises(RuntimeError, match="escape buffer"):
-        nf12_gemm(x, w, replace(packed, escapes=packed.escapes[:0]))
+        nf12_gemm(x, replace(packed, escapes=packed.escapes[:0]))
     with pytest.raises(RuntimeError, match="contiguous"):
-        nf12_gemm(x.T.contiguous().T, w, packed)
+        nf12_gemm(x.T.contiguous().T, packed)

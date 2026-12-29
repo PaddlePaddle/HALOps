@@ -111,15 +111,15 @@ print(output.shape, output.dtype)
 For NF12, pack the BF16 weight once before CUDA graph capture. N and K must be positive multiples of 8. Repack after any weight change.
 
 ```python
-from halops import nf12_pack
+from halops import nf12_gemm, nf12_pack
 
 packed = nf12_pack(b)
-dense_gemm(a, packed, None, None, output, mode="bf16")
+nf12_gemm(a, packed, output=output)
 ```
 
 Passing `packed` as the weight uses NF12 for all M. You can release `b` after packing. The kernel restores exceptional groups from the packed tiles and overflow buffer, accumulates in FP32 and writes BF16. Use `packed.bits_per_weight` to check storage including padding and exceptions, or `halops.nf12_unpack(packed)` to recover the original BF16 weight.
 
-With both weights, `dense_gemm(a, b, None, None, output, mode="bf16", nf12_weight=packed)` uses NF12 for M < 256 and native HALOps BF16 for M ≥ 256. Only the native path reads `b`. Unsupported native shapes raise an error.
+The caller selects the operator. For native BF16, keep the original weight and call `dense_gemm(a, b, None, None, output, mode="bf16")`.
 
 ## Roadmap
 
