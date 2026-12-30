@@ -33,7 +33,7 @@
 
 namespace halops::mhc {
 
-template <int Hidden, int Hc = 4, int Ring = 4, int FinCols = 16>
+template <int Hidden, int Hc = 4, int Ring = 2, int FinCols = 16>
 struct MhcKernelTraits {
     static constexpr int kHidden = Hidden;
     static constexpr int kHc = Hc;
@@ -47,6 +47,13 @@ struct MhcKernelTraits {
     static constexpr int kScaleGroups = 3;
     static constexpr int kSqSlot = kMixDim;
     static constexpr int kSfCols = kHidden / mxfp8::kGroup;
+    static constexpr int kSfWords = kSfCols / mxfp8::kAtomCols;
+    static constexpr uint32_t kSharedSfPad = 0x7F7F7F7Fu;
+    static constexpr int64_t kStaticPartMaxTokens = 1024;
+    static constexpr size_t kMaxCachedPartStreams = 16;
+    static constexpr size_t kMoeAlignBytes = 32;
+    static constexpr size_t kVecAlignBytes = 16;
+    static constexpr size_t kFnAlignBytes = 8;
 
     static constexpr int kMTile = 16;
     static constexpr int kNTile = 8;
@@ -57,8 +64,8 @@ struct MhcKernelTraits {
     static constexpr int kWarpCols = 16;
     static constexpr int kChunks = kHidden / kCtaCols;
     static constexpr int kPartComputeWarps = kCtaCols / kWarpCols;
-    static constexpr int kPartLoadWarpId = kPartComputeWarps;
-    static constexpr int kPartNumWarp = kPartLoadWarpId + 1;
+    static constexpr int kPartLoadWarpId = 0;
+    static constexpr int kPartNumWarp = kPartComputeWarps + 1;
     static constexpr int kPartComputeThreads = 32 * kPartComputeWarps;
     static constexpr int kPartThreads = 32 * kPartNumWarp;
     static constexpr int kPartW = 32;
@@ -66,22 +73,31 @@ struct MhcKernelTraits {
 
     static constexpr int kQBytes = kMTile * kSwizzleRowBytes;
     static constexpr int kRedStride = 28;
-    static constexpr int kCombOff = kMTile * kHc;
-    static constexpr int kPcBytes = kMTile * kPC * sizeof(float);
-    static constexpr int kRedBytes =
-        kPartComputeWarps * kMTile * kRedStride * sizeof(float);
-    static constexpr int kBarBytes = (2 * kRing + 2) * sizeof(uint64_t);
+    static constexpr int kInFullArrivals = 1 + kMTile;
+
+    template <bool kHasShared>
+    struct alignas(kSwizzleAtomBytes) PartSmem {
+        static constexpr int kSharedStages = kHasShared ? kRing : 1;
+        static constexpr int kSharedElems =
+            kHasShared ? (kMTile * kCtaCols) : 1;
+        alignas(kSwizzleAtomBytes) __nv_bfloat16 x_in[kRing][kMTile * kCtaCols];
+        alignas(kSwizzleAtomBytes)
+            __nv_bfloat16 res_in[kRing][kHc][kMTile * kCtaCols];
+        alignas(kSwizzleAtomBytes)
+            __nv_bfloat16 res_out[kRing][kHc][kMTile * kCtaCols];
+        __nv_bfloat16 shared_in[kSharedStages][kSharedElems];
+        alignas(16) float post_s[kRing][kMTile][kHc];
+        alignas(16) float comb_s[kRing][kMTile][kHc][kHc];
+        alignas(16) float red[kRing][kPartComputeWarps][kMTile][kRedStride];
+        alignas(8) uint64_t in_full[kRing];
+        alignas(8) uint64_t in_empty[kRing];
+        alignas(8) uint64_t out_full[kRing];
+        alignas(8) uint64_t out_empty[kRing];
+    };
 
     template <bool kHasShared>
     struct PartLayout {
-        static constexpr int kInSlots = kHasShared ? 2 : 1;
-        static constexpr int kPcOff = (kInSlots + kHc) * kQBytes;
-        static constexpr int kStageBytes =
-            (kPcOff + kPcBytes + kSwizzleAtomBytes - 1) / kSwizzleAtomBytes *
-            kSwizzleAtomBytes;
-        static constexpr size_t kPartSmem =
-            static_cast<size_t>(kRing) * kStageBytes + 2 * kRedBytes +
-            kBarBytes + kSwizzleAtomBytes;
+        static constexpr size_t kPartSmem = sizeof(PartSmem<kHasShared>);
     };
 
     static constexpr int kFinComputeWarps = kHidden / kFinCols / 32;
@@ -103,6 +119,8 @@ struct MhcKernelTraits {
     static constexpr int kGroupThreads = mxfp8::kGroup / kFinCols;
 
     static_assert(kRing >= 2);
+    static_assert(kMTile < 32);
+    static_assert((kMTile * kMixDim / 4) % 32 == 0);
     static_assert(kHc * sizeof(float) % sizeof(uint4) == 0);
     static_assert(kMixDim % kNTile == 0);
     static_assert(kPartW >= kMixDim + 1 && 32 % kPartVecs == 0);
@@ -114,6 +132,18 @@ struct MhcKernelTraits {
     static_assert(kFinThreads <= 1024);
     static_assert(kFinMinBlocks >= 1);
     static_assert((kChunks * kPartVecs) % kFinComputeThreads == 0);
+    static_assert(offsetof(PartSmem<true>, shared_in) % kSwizzleAtomBytes == 0);
+    static_assert(PartLayout<true>::kPartSmem <= 64 * 1024);
+};
+
+struct PartialParams {
+    const float* __restrict__ post;
+    const float* __restrict__ comb;
+    const float* __restrict__ fn;
+    float* __restrict__ part;
+    int num_tokens;
+    int num_m_tiles;
+    int subs;
 };
 
 struct Params {
@@ -132,6 +162,10 @@ struct Params {
     float* __restrict__ comb_out;
     uint8_t* __restrict__ q_out;
     uint8_t* __restrict__ sf_out;
+    uint32_t* __restrict__ shared_sf;
+    __nv_bfloat16* __restrict__ moe_out;
+    const int32_t* __restrict__ valid_count;
+    int64_t shared_sf_pitch;
     int num_tokens;
     int sf_swizzle;
     int sinkhorn_repeat;
@@ -155,40 +189,33 @@ CUTE_DEVICE float mix_rms(float sqrsum, float eps) {
         return rsqrtf(sqrsum / kN + eps);
 }
 
-template <typename Traits>
-CUTE_DEVICE cute::uint128_t& frag(uint8_t* slot, int lane) {
-    const int c = 2 * static_cast<int>(threadIdx.x / 32) + (lane >> 4);
-    return *reinterpret_cast<cute::uint128_t*>(
-        slot + (lane & 15) * Traits::kSwizzleRowBytes +
-        ((c ^ (lane & 7)) << 4));
+CUTE_DEVICE cute::uint128_t& frag_at(void* slot, uint32_t byte_off) {
+    return *reinterpret_cast<cute::uint128_t*>(static_cast<uint8_t*>(slot) +
+                                               byte_off);
 }
 
 template <typename Traits, bool kHasShared>
 CUTE_DEVICE void mix_tile(
-    uint8_t* stage, const float* pcs,
-    const uint32_t (&wb)[Traits::kNTiles][Traits::kHc][2][2], int lane,
-    float* red) {
+    typename Traits::template PartSmem<kHasShared>& smem, int slot, int cw,
+    uint32_t mat_off, const uint32_t (&wb)[Traits::kNTiles][Traits::kHc][2][2],
+    int lane, bool wait_out_empty, int out_empty_phase) {
     using Ldsm = cute::SM75_U32x4_LDSM_N;
-    using Layout = typename Traits::template PartLayout<kHasShared>;
+    using Mma = cute::SM80_16x8x16_F32BF16BF16F32_TN;
     constexpr int kHc = Traits::kHc, kNTiles = Traits::kNTiles;
-    constexpr int kRedStride = Traits::kRedStride;
     const int g = lane >> 2, t = lane & 3;
     uint32_t xa[4], sa[4], ra[kHc][4];
-    copy_to_regs<Ldsm>(frag<Traits>(stage, lane), xa);
+    copy_to_regs<Ldsm>(frag_at(smem.x_in[slot], mat_off), xa);
     if constexpr (kHasShared)
-        copy_to_regs<Ldsm>(frag<Traits>(stage + Traits::kQBytes, lane), sa);
+        copy_to_regs<Ldsm>(frag_at(smem.shared_in[slot], mat_off), sa);
 #pragma unroll
     for (int j = 0; j < kHc; ++j)
-        copy_to_regs<Ldsm>(
-            frag<Traits>(stage + (Layout::kInSlots + j) * Traits::kQBytes,
-                         lane),
-            ra[j]);
+        copy_to_regs<Ldsm>(frag_at(smem.res_in[slot][j], mat_off), ra[j]);
     uint32_t a[kHc][4];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float* pp = pcs + (g + 8 * (k & 1)) * kHc;
-        const float* cp =
-            pcs + Traits::kCombOff + (g + 8 * (k & 1)) * kHc * kHc - kHc;
+        const int ridx = g + 8 * (k & 1);
+        const float* pp = smem.post_s[slot][ridx];
+        const float* cp = smem.comb_s[slot][ridx][0];
         float2 hin = bf16x2_to_float2(xa[k]);
         if constexpr (kHasShared)
             hin = __fadd2_rn(hin, bf16x2_to_float2(sa[k]));
@@ -197,214 +224,227 @@ CUTE_DEVICE void mix_tile(
         for (int i = 0; i < kHc; ++i) r[i] = bf16x2_to_float2(ra[i][k]);
 #pragma unroll
         for (int j = 0; j < kHc; ++j) {
-            float2 acc = __ffma2_rn(splat(pp[j]), hin,
-                                    __fmul2_rn(splat(cp[kHc + j]), r[0]));
+            float2 acc =
+                __ffma2_rn(splat(pp[j]), hin, __fmul2_rn(splat(cp[j]), r[0]));
 #pragma unroll
             for (int i = 1; i < kHc; ++i)
-                acc = __ffma2_rn(splat(cp[kHc + i * kHc + j]), r[i], acc);
+                acc = __ffma2_rn(splat(cp[i * kHc + j]), r[i], acc);
             a[j][k] = pack_bf16_rn(acc.x, acc.y);
         }
     }
     __syncwarp();
+    if (lane == 0) cutlass::arch::ClusterBarrier::arrive(&smem.in_empty[slot]);
+    if (wait_out_empty) {
+        cutlass::arch::ClusterBarrier::wait(&smem.out_empty[slot],
+                                            out_empty_phase);
+    }
 #pragma unroll
     for (int j = 0; j < kHc; ++j)
-        cute::SM90_U32x4_STSM_N::copy(
-            a[j][0], a[j][1], a[j][2], a[j][3],
-            frag<Traits>(stage + (Layout::kInSlots + j) * Traits::kQBytes,
-                         lane));
-    float cc[kNTiles][2][4];
+        cute::SM90_U32x4_STSM_N::copy(a[j][0], a[j][1], a[j][2], a[j][3],
+                                      frag_at(smem.res_out[slot][j], mat_off));
+    float cc0[kNTiles][4], cc1[kNTiles][4];
 #pragma unroll
-    for (int nt = 0; nt < kNTiles; ++nt)
+    for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h)
-            cc[nt][h][0] = cc[nt][h][1] = cc[nt][h][2] = cc[nt][h][3] = 0.0f;
-#pragma unroll
-    for (int s = 1; s >= 0; --s)
-#pragma unroll
-        for (int j = 0; j < kHc; ++j)
-#pragma unroll
-            for (int nt = 0; nt < kNTiles; ++nt) {
-                float(&d)[4] = cc[nt][j & 1];
-                cute::SM80_16x8x16_F32BF16BF16F32_TN::fma(
-                    d[0], d[1], d[2], d[3], a[j][0], a[j][1], a[j][2], a[j][3],
-                    wb[nt][j][s][0], wb[nt][j][s][1], d[0], d[1], d[2], d[3]);
+        for (int j = 0; j < kHc; ++j) {
+            float(&d)[4] = (j & 1) ? cc1[nt] : cc0[nt];
+            if (j < 2) {
+                Mma::fma(d[0], d[1], d[2], d[3], a[j][0], a[j][1], a[j][2],
+                         a[j][3], wb[nt][j][1][0], wb[nt][j][1][1], 0.0f, 0.0f,
+                         0.0f, 0.0f);
+            } else {
+                Mma::fma(d[0], d[1], d[2], d[3], a[j][0], a[j][1], a[j][2],
+                         a[j][3], wb[nt][j][1][0], wb[nt][j][1][1], d[0], d[1],
+                         d[2], d[3]);
             }
-    float c[kNTiles][4];
+        }
+    }
 #pragma unroll
-    for (int nt = 0; nt < kNTiles; ++nt)
+    for (int nt = 0; nt < kNTiles; ++nt) {
 #pragma unroll
-        for (int e = 0; e < 4; ++e) c[nt][e] = cc[nt][0][e] + cc[nt][1][e];
-    __syncwarp();
+        for (int j = 0; j < kHc; ++j) {
+            float(&d)[4] = (j & 1) ? cc1[nt] : cc0[nt];
+            Mma::fma(d[0], d[1], d[2], d[3], a[j][0], a[j][1], a[j][2], a[j][3],
+                     wb[nt][j][0][0], wb[nt][j][0][1], d[0], d[1], d[2], d[3]);
+        }
+    }
 #pragma unroll
     for (int nt = 0; nt < kNTiles; ++nt) {
         *reinterpret_cast<float2*>(
-            &red[g * kRedStride + Traits::kNTile * nt + 2 * t]) =
-            make_float2(c[nt][0], c[nt][1]);
+            &smem.red[slot][cw][g][Traits::kNTile * nt + 2 * t]) =
+            make_float2(cc0[nt][0] + cc1[nt][0], cc0[nt][1] + cc1[nt][1]);
         *reinterpret_cast<float2*>(
-            &red[(g + 8) * kRedStride + Traits::kNTile * nt + 2 * t]) =
-            make_float2(c[nt][2], c[nt][3]);
+            &smem.red[slot][cw][g + 8][Traits::kNTile * nt + 2 * t]) =
+            make_float2(cc0[nt][2] + cc1[nt][2], cc0[nt][3] + cc1[nt][3]);
     }
 }
 
 template <typename Traits>
-CUTE_DEVICE void store_part(const float* red, float* part, int64_t tok0, int n,
-                            int chunk, int lane) {
-    constexpr int kMixDim = Traits::kMixDim, kRedStride = Traits::kRedStride;
-    for (int i = lane; i < Traits::kMTile * kMixDim / 4; i += 32) {
-        const int tk = i / (kMixDim / 4), q4 = i % (kMixDim / 4);
-        if (tk >= n) continue;
-        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+CUTE_DEVICE void store_part(
+    const float (
+        &red)[Traits::kPartComputeWarps][Traits::kMTile][Traits::kRedStride],
+    float* part, int m0, int num_tokens, int chunk, int lane) {
+    constexpr int kVecsPerRow = Traits::kMixDim / 4;
+    constexpr int kPasses = (Traits::kMTile * kVecsPerRow) / 32;
 #pragma unroll
-        for (int w = 0; w < Traits::kPartComputeWarps; ++w) {
-            const float4 v = *reinterpret_cast<const float4*>(
-                &red[(w * Traits::kMTile + tk) * kRedStride + 4 * q4]);
-            s.x += v.x;
-            s.y += v.y;
-            s.z += v.z;
-            s.w += v.w;
+    for (int c = 0; c < kPasses; ++c) {
+        const int idx = c * 32 + lane;
+        const int tk = idx / kVecsPerRow;
+        const int q4 = idx - tk * kVecsPerRow;
+        const int tok = m0 + tk;
+        if (tok < num_tokens) {
+            float4 s = *reinterpret_cast<const float4*>(&red[0][tk][4 * q4]);
+#pragma unroll
+            for (int w = 1; w < Traits::kPartComputeWarps; ++w) {
+                const float4 v =
+                    *reinterpret_cast<const float4*>(&red[w][tk][4 * q4]);
+                s.x += v.x;
+                s.y += v.y;
+                s.z += v.z;
+                s.w += v.w;
+            }
+            *reinterpret_cast<float4*>(
+                &part[(static_cast<int64_t>(tok) * Traits::kChunks + chunk) *
+                          Traits::kPartW +
+                      4 * q4]) = s;
         }
-        *reinterpret_cast<float4*>(
-            &part[((tok0 + tk) * Traits::kChunks + chunk) * Traits::kPartW +
-                  4 * q4]) = s;
     }
 }
 
 template <typename Traits, bool kHasShared>
-CUTE_DEVICE void issue_stage(const Params& p, const TmaMaps& tm, uint8_t* stage,
-                             uint64_t* bar, int col0, int tok0, int n) {
-    using Layout = typename Traits::template PartLayout<kHasShared>;
+CUTE_DEVICE void issue_stage(
+    const PartialParams& p, const TmaMaps& tm,
+    typename Traits::template PartSmem<kHasShared>& smem, int slot, int m_tile,
+    int col0, int lane) {
     constexpr int kHc = Traits::kHc;
-    constexpr int kStreams = Layout::kInSlots + kHc;
+    constexpr int kTxBytes = (kHc + 1 + (kHasShared ? 1 : 0)) * Traits::kQBytes;
     constexpr auto kHint =
         static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_FIRST);
-    cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
-        bar, kStreams * Traits::kQBytes + n * Traits::kPC * sizeof(float));
-    cute::SM90_TMA_LOAD_2D::copy(&tm.x, bar, kHint, stage, col0, tok0);
-    if constexpr (kHasShared)
-        cute::SM90_TMA_LOAD_2D::copy(&tm.shared, bar, kHint,
-                                     stage + Traits::kQBytes, col0, tok0);
+    const int m0 = m_tile * Traits::kMTile;
+    uint64_t* const bar = &smem.in_full[slot];
+    if (lane == 0) {
+        cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
+            bar, kTxBytes);
+        cute::SM90_TMA_LOAD_2D::copy(&tm.x, bar, kHint, smem.x_in[slot], col0,
+                                     m0);
+        if constexpr (kHasShared)
+            cute::SM90_TMA_LOAD_2D::copy(&tm.shared, bar, kHint,
+                                         smem.shared_in[slot], col0, m0);
 #pragma unroll
-    for (int j = 0; j < kHc; ++j)
-        cute::SM90_TMA_LOAD_3D::copy(
-            &tm.res, bar, kHint,
-            stage + (Layout::kInSlots + j) * Traits::kQBytes, col0, j, tok0);
-    cute::SM90_BULK_COPY_G2S::copy(p.post + static_cast<int64_t>(tok0) * kHc,
-                                   bar, stage + Layout::kPcOff,
-                                   n * kHc * sizeof(float));
-    cute::SM90_BULK_COPY_G2S::copy(
-        p.comb + static_cast<int64_t>(tok0) * kHc * kHc, bar,
-        stage + Layout::kPcOff + Traits::kCombOff * sizeof(float),
-        n * kHc * kHc * sizeof(float));
+        for (int j = 0; j < kHc; ++j)
+            cute::SM90_TMA_LOAD_3D::copy(&tm.res, bar, kHint,
+                                         smem.res_in[slot][j], col0, j, m0);
+    } else if (lane <= Traits::kMTile) {
+        const int r = lane - 1;
+        const int row = m0 + r;
+        if (row < p.num_tokens) {
+            *reinterpret_cast<float4*>(smem.post_s[slot][r]) =
+                __ldg(reinterpret_cast<const float4*>(
+                    p.post + static_cast<int64_t>(row) * kHc));
+#pragma unroll
+            for (int i = 0; i < kHc; ++i)
+                *reinterpret_cast<float4*>(smem.comb_s[slot][r][i]) =
+                    __ldg(reinterpret_cast<const float4*>(
+                        p.comb + (static_cast<int64_t>(row) * kHc + i) * kHc));
+        } else {
+            *reinterpret_cast<float4*>(smem.post_s[slot][r]) =
+                make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int i = 0; i < kHc; ++i)
+                *reinterpret_cast<float4*>(smem.comb_s[slot][r][i]) =
+                    make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        cutlass::arch::ClusterBarrier::arrive(bar);
+    }
 }
 
 template <typename Traits, bool kHasShared>
-CUTE_DEVICE void store_residual(const TmaMaps& tm, uint8_t* stage, int col0,
-                                int tok0) {
-    using Layout = typename Traits::template PartLayout<kHasShared>;
+CUTE_DEVICE void store_residual(
+    const TmaMaps& tm, typename Traits::template PartSmem<kHasShared>& smem,
+    int slot, int col0, int m0) {
 #pragma unroll
     for (int j = 0; j < Traits::kHc; ++j)
-        cute::SM90_TMA_STORE_3D::copy(
-            &tm.out, stage + (Layout::kInSlots + j) * Traits::kQBytes, col0, j,
-            tok0);
+        cute::SM90_TMA_STORE_3D::copy(&tm.out, smem.res_out[slot][j], col0, j,
+                                      m0);
     cute::tma_store_arrive();
 }
 
 template <typename Traits, bool kHasShared>
 __global__ void __launch_bounds__(Traits::kPartThreads, Traits::kPartMinBlocks)
-    megallmhc_partial_kernel(const __grid_constant__ Params p,
-                             float* __restrict__ part, int total_m_tiles,
+    megallmhc_partial_kernel(const __grid_constant__ PartialParams p,
                              const __grid_constant__ TmaMaps tm) {
     using Barrier = cutlass::arch::ClusterBarrier;
-    using Layout = typename Traits::template PartLayout<kHasShared>;
+    using Smem = typename Traits::template PartSmem<kHasShared>;
     constexpr int kHc = Traits::kHc, kRing = Traits::kRing;
-    constexpr int kPrefetch = kRing - 1;
-    constexpr int kStageBytes = Layout::kStageBytes,
-                  kRedBytes = Traits::kRedBytes;
-    extern __shared__ __align__(Traits::kSwizzleRowBytes) uint8_t smem_raw[];
-    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    const int g = lane >> 2, t = lane & 3;
-    const int bid = static_cast<int>(blockIdx.x);
-    const int chunk = bid % Traits::kChunks;
-    int tok0, n;
-    {
-        const int total_blocks = static_cast<int>(gridDim.x);
-        const int sub = bid / Traits::kChunks;
-        const int num_subs = total_blocks / Traits::kChunks +
-                             (chunk < (total_blocks % Traits::kChunks) ? 1 : 0);
-        const int mt_begin = (total_m_tiles * sub) / num_subs;
-        const int mt_end = (total_m_tiles * (sub + 1)) / num_subs;
-        tok0 = mt_begin * Traits::kMTile;
-        n = max(0, min(p.num_tokens, mt_end * Traits::kMTile) - tok0);
+    extern __shared__ __align__(Traits::kSwizzleAtomBytes) uint8_t smem_raw[];
+    auto& smem = *reinterpret_cast<Smem*>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tile_slot = static_cast<int>(blockIdx.x);
+    const int chunk = static_cast<int>(blockIdx.y);
+    const int col0 = chunk * Traits::kCtaCols;
+    const int nmt = tile_slot < p.num_m_tiles
+                        ? ((p.num_m_tiles - tile_slot - 1) / p.subs + 1)
+                        : 0;
+    if (nmt == 0) {
+        pdl_wait();
+        pdl_trigger();
+        return;
     }
-    const int nmt = (n + Traits::kMTile - 1) / Traits::kMTile;
-    constexpr uint32_t kAlignMask = Traits::kSwizzleAtomBytes - 1;
-    uint8_t* const smem =
-        smem_raw + ((Traits::kSwizzleAtomBytes -
-                     (cute::cast_smem_ptr_to_uint(smem_raw) & kAlignMask)) &
-                    kAlignMask);
-    constexpr int kRedOff = kRing * kStageBytes;
-    constexpr int kBarOff = kRedOff + 2 * kRedBytes;
-    constexpr int kRedFloats = kRedBytes / sizeof(float);
-    const auto full_bar = [&](int s) -> uint64_t* {
-        return reinterpret_cast<uint64_t*>(smem + kBarOff) + s;
-    };
-    const auto cdone_bar = [&](int s) -> uint64_t* {
-        return reinterpret_cast<uint64_t*>(smem + kBarOff) + kRing + s;
-    };
-    const auto redfree_bar = [&](int s) -> uint64_t* {
-        return reinterpret_cast<uint64_t*>(smem + kBarOff) + 2 * kRing + s;
-    };
     if (tid == 0) {
+#pragma unroll
         for (int s = 0; s < kRing; ++s) {
-            Barrier::init(full_bar(s), 1);
-            Barrier::init(cdone_bar(s), Traits::kPartComputeThreads);
+            Barrier::init(&smem.in_full[s], Traits::kInFullArrivals);
+            Barrier::init(&smem.in_empty[s], Traits::kPartComputeWarps);
+            Barrier::init(&smem.out_full[s], Traits::kPartComputeWarps);
+            Barrier::init(&smem.out_empty[s], 1);
         }
-        Barrier::init(redfree_bar(0), 1);
-        Barrier::init(redfree_bar(1), 1);
         cutlass::arch::fence_barrier_init();
     }
     __syncthreads();
     if (warp == Traits::kPartLoadWarpId) {
-        const int col0 = chunk * Traits::kCtaCols;
         pdl_wait();
-        if (lane == 0)
-            for (int s = 0; s < kPrefetch && s < nmt; ++s)
+        issue_stage<Traits, kHasShared>(p, tm, smem, 0, tile_slot, col0, lane);
+        if constexpr (kRing == 2) {
+            if (nmt > 1)
+                issue_stage<Traits, kHasShared>(p, tm, smem, 1,
+                                                tile_slot + p.subs, col0, lane);
+        } else {
+            for (int s = 1; s < kRing && s < nmt; ++s)
                 issue_stage<Traits, kHasShared>(
-                    p, tm, smem + s * kStageBytes, full_bar(s), col0,
-                    tok0 + s * Traits::kMTile,
-                    min(Traits::kMTile, n - s * Traits::kMTile));
+                    p, tm, smem, s, tile_slot + s * p.subs, col0, lane);
+        }
         for (int mt = 0; mt < nmt; ++mt) {
             const int slot = mt % kRing;
-            uint8_t* const st = smem + slot * kStageBytes;
-            const int tm0 = tok0 + mt * Traits::kMTile;
-            Barrier::wait(cdone_bar(slot), (mt / kRing) & 1);
+            const int phase = (mt / kRing) & 1;
+            const int m0 = (tile_slot + mt * p.subs) * Traits::kMTile;
+            const int nx = mt + kRing;
+            if (nx < nmt) {
+                Barrier::wait(&smem.in_empty[slot], phase);
+                issue_stage<Traits, kHasShared>(
+                    p, tm, smem, slot, tile_slot + nx * p.subs, col0, lane);
+            }
+            Barrier::wait(&smem.out_full[slot], phase);
             if (mt == nmt - 1) pdl_trigger();
-            const int nx = mt + kPrefetch;
             if (lane == 0) {
-                store_residual<Traits, kHasShared>(tm, st, col0, tm0);
-                if (nx < nmt) {
-                    const int load_slot = nx % kRing;
-                    if (mt > 0) cute::tma_store_wait<1>();
-                    issue_stage<Traits, kHasShared>(
-                        p, tm, smem + load_slot * kStageBytes,
-                        full_bar(load_slot), col0, tok0 + nx * Traits::kMTile,
-                        min(Traits::kMTile, n - nx * Traits::kMTile));
+                store_residual<Traits, kHasShared>(tm, smem, slot, col0, m0);
+                if (mt >= kRing - 1 && mt + 1 < nmt) {
+                    cute::tma_store_wait<kRing - 1>();
+                    Barrier::arrive(
+                        &smem.out_empty[(mt - (kRing - 1)) % kRing]);
                 }
             }
-            store_part<Traits>(reinterpret_cast<float*>(smem + kRedOff) +
-                                   (mt & 1) * kRedFloats,
-                               part, tm0,
-                               min(Traits::kMTile, n - mt * Traits::kMTile),
-                               chunk, lane);
+            store_part<Traits>(smem.red[slot], p.part, m0, p.num_tokens, chunk,
+                               lane);
             __syncwarp();
-            if (lane == 0) Barrier::arrive(redfree_bar(mt & 1));
         }
-        bulk_store_wait_all();
+        if (lane == 0) bulk_store_wait_all();
         return;
     }
+    const int cw = warp - 1;
+    const int g = lane >> 2, t = lane & 3;
     uint32_t wb[Traits::kNTiles][kHc][2][2];
     {
-        const int colw = chunk * Traits::kCtaCols + warp * Traits::kWarpCols;
+        const int colw = col0 + cw * Traits::kWarpCols;
 #pragma unroll
         for (int nt = 0; nt < Traits::kNTiles; ++nt)
 #pragma unroll
@@ -424,18 +464,19 @@ __global__ void __launch_bounds__(Traits::kPartThreads, Traits::kPartMinBlocks)
                 }
             }
     }
-    const int warp_red = warp * Traits::kMTile * Traits::kRedStride;
+    const uint32_t mat_row = static_cast<uint32_t>(lane & 15);
+    const uint32_t mat_c =
+        static_cast<uint32_t>(2 * cw + (lane >> 4)) ^ (mat_row & 7u);
+    const uint32_t mat_off = mat_row * Traits::kSwizzleRowBytes + (mat_c << 4);
     for (int mt = 0; mt < nmt; ++mt) {
         const int slot = mt % kRing;
-        Barrier::wait(full_bar(slot), (mt / kRing) & 1);
-        if (mt >= 2) Barrier::wait(redfree_bar(mt & 1), ((mt >> 1) & 1) ^ 1);
-        uint8_t* const st = smem + slot * kStageBytes;
-        mix_tile<Traits, kHasShared>(
-            st, reinterpret_cast<const float*>(st + Layout::kPcOff), wb, lane,
-            reinterpret_cast<float*>(smem + kRedOff) + (mt & 1) * kRedFloats +
-                warp_red);
+        const int phase = (mt / kRing) & 1;
+        Barrier::wait(&smem.in_full[slot], phase);
+        mix_tile<Traits, kHasShared>(smem, slot, cw, mat_off, wb, lane,
+                                     mt >= kRing, ((mt - kRing) / kRing) & 1);
         cutlass::arch::fence_view_async_shared();
-        Barrier::arrive(cdone_bar(slot));
+        __syncwarp();
+        if (lane == 0) Barrier::arrive(&smem.out_full[slot]);
     }
     pdl_trigger();
 }
@@ -479,8 +520,8 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
         hcs = __ldg(p.hc_scale + (e < kHc ? 0 : e < 2 * kHc ? 1 : 2));
         hcb = __ldg(p.hc_base + e);
     }
-    pdl_wait();
     pdl_trigger();
+    pdl_wait();
     uint4 rv[kHc][kFinVecs];
     if (compute) {
 #pragma unroll
@@ -501,11 +542,12 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
         if ((tid & (Traits::kPartVecs - 1)) < kMixDim / 4) {
             const float4* src = reinterpret_cast<const float4*>(
                 part + tok * kChunks * Traits::kPartW);
-            s = __ldcs(src + tid);
+            s = ld_global_ef_f4(src + tid);
 #pragma unroll
             for (int u = 1;
                  u < kChunks * Traits::kPartVecs / kFinComputeThreads; ++u) {
-                const float4 v = __ldcs(src + tid + u * kFinComputeThreads);
+                const float4 v =
+                    ld_global_ef_f4(src + tid + u * kFinComputeThreads);
                 s.x += v.x;
                 s.y += v.y;
                 s.z += v.z;
@@ -553,57 +595,19 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
         const float rms = mix_rms<Traits, kAlignFleet>(sq, p.rms_eps);
         const float z = fmaf(t * rms, hcs, hcb);
         if (!compute) {
-            if constexpr (kHc == 4) {
-                const float val =
-                    __shfl_sync(0xffffffffu, z, 2 * kHc + (lane & 15));
-                if (lane < kHc * kHc) {
-                    constexpr unsigned kMask = 0xffffu;
-                    float m = val;
-                    m = fmaxf(m, __shfl_xor_sync(kMask, m, 1));
-                    m = fmaxf(m, __shfl_xor_sync(kMask, m, 2));
-                    constexpr float kLog2e = 1.4426950408889634f;
-                    float v;
-                    if constexpr (kAlignFleet)
-                        v = exp2f((val - m) * kLog2e);
-                    else
-                        v = expf(val - m);
-                    const float eps = p.hc_sinkhorn_eps;
-                    {
-                        float rs = __fadd_rn(v, __shfl_xor_sync(kMask, v, 2));
-                        rs = __fadd_rn(rs, __shfl_xor_sync(kMask, rs, 1));
-                        v = __fmaf_rn(v, rcp_approx(rs), eps);
-                    }
-                    {
-                        float cs = __fadd_rn(v, __shfl_xor_sync(kMask, v, 8));
-                        cs = __fadd_rn(cs, __shfl_xor_sync(kMask, cs, 4));
-                        v = __fmul_rn(v, rcp_approx(__fadd_rn(cs, eps)));
-                    }
-#pragma unroll 1
-                    for (int iter = 1; iter < p.sinkhorn_repeat; ++iter) {
-                        float rs = __fadd_rn(v, __shfl_xor_sync(kMask, v, 2));
-                        rs = __fadd_rn(rs, __shfl_xor_sync(kMask, rs, 1));
-                        v = __fmul_rn(v, rcp_approx(__fadd_rn(rs, eps)));
-                        float cs = __fadd_rn(v, __shfl_xor_sync(kMask, v, 8));
-                        cs = __fadd_rn(cs, __shfl_xor_sync(kMask, cs, 4));
-                        v = __fmul_rn(v, rcp_approx(__fadd_rn(cs, eps)));
-                    }
-                    p.comb_out[tok * kHc * kHc + lane] = v;
-                }
-            } else {
-                float c[kHc * kHc];
+            float c[kHc * kHc];
 #pragma unroll
-                for (int k = 0; k < kHc * kHc; ++k)
-                    c[k] = __shfl_sync(0xffffffffu, z, 2 * kHc + k);
-                if (lane == 0) {
-                    sinkhorn<kHc, kAlignFleet>(c, p.hc_sinkhorn_eps,
-                                               p.sinkhorn_repeat);
-                    float4* dst =
-                        reinterpret_cast<float4*>(p.comb_out + tok * kHc * kHc);
+            for (int k = 0; k < kHc * kHc; ++k)
+                c[k] = __shfl_sync(0xffffffffu, z, 2 * kHc + k);
+            if (lane == 0) {
+                sinkhorn<kHc, kAlignFleet>(c, p.hc_sinkhorn_eps,
+                                           p.sinkhorn_repeat);
+                float4* dst =
+                    reinterpret_cast<float4*>(p.comb_out + tok * kHc * kHc);
 #pragma unroll
-                    for (int k = 0; k < kHc * kHc / 4; ++k)
-                        dst[k] = make_float4(c[4 * k], c[4 * k + 1],
-                                             c[4 * k + 2], c[4 * k + 3]);
-                }
+                for (int k = 0; k < kHc * kHc / 4; ++k)
+                    dst[k] = make_float4(c[4 * k], c[4 * k + 1], c[4 * k + 2],
+                                         c[4 * k + 3]);
             }
             return;
         }
@@ -638,6 +642,10 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
             ysq = fmaf(v.y, v.y, ysq);
         }
     }
+    uint4 wv[kFinVecs];
+#pragma unroll
+    for (int k = 0; k < kFinVecs; ++k)
+        wv[k] = __ldg(reinterpret_cast<const uint4*>(p.norm_weight + h0) + k);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1)
         ysq += __shfl_xor_sync(0xffffffffu, ysq, o);
@@ -650,10 +658,6 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
     for (int w = 1; w < kFinComputeWarps; ++w) ytot += ysq_w[w];
     const float rn = rsqrtf(ytot / static_cast<float>(kHidden) + p.norm_eps);
     const float2 rn2 = splat(rn);
-    uint4 wv[kFinVecs];
-#pragma unroll
-    for (int k = 0; k < kFinVecs; ++k)
-        wv[k] = __ldg(reinterpret_cast<const uint4*>(p.norm_weight + h0) + k);
     uint4 ov[kFinVecs];
     auto* ov2 = reinterpret_cast<__nv_bfloat162*>(ov);
     const uint32_t* w32 = reinterpret_cast<const uint32_t*>(wv);
@@ -693,16 +697,65 @@ __global__ void __launch_bounds__(Traits::kFinThreads, Traits::kFinMinBlocks)
     uint4* qo = reinterpret_cast<uint4*>(p.q_out + tok * kHidden + h0);
 #pragma unroll
     for (int k = 0; k < Traits::kFinQVecs; ++k) qo[k] = qv[k];
-    if (p.sf_swizzle) {
-        uint32_t w = be;
-        w |= __shfl_down_sync(0xffffffffu, w, kGroupThreads) << 8;
-        w |= __shfl_down_sync(0xffffffffu, w, 2 * kGroupThreads) << 16;
-        if ((tid & (4 * kGroupThreads - 1)) == 0)
+    uint32_t w = be;
+    w |= __shfl_down_sync(0xffffffffu, w, kGroupThreads) << 8;
+    w |= __shfl_down_sync(0xffffffffu, w, 2 * kGroupThreads) << 16;
+    const bool is_quad = (tid & (4 * kGroupThreads - 1)) == 0;
+    const int word = h0 / (mxfp8::kGroup * mxfp8::kAtomCols);
+    if (is_quad) {
+        if (p.sf_swizzle) {
             store_sf_quad<Traits>(p.sf_out, tok, h0 / mxfp8::kGroup, w,
                                   p.num_tokens);
-    } else if ((tid & (kGroupThreads - 1)) == 0) {
-        p.sf_out[static_cast<int64_t>(tok) * Traits::kSfCols +
-                 h0 / mxfp8::kGroup] = be;
+        } else {
+            reinterpret_cast<uint32_t*>(
+                p.sf_out)[tok * Traits::kSfWords + word] = w;
+        }
+    }
+    if (p.shared_sf != nullptr) {
+        if (is_quad) {
+            const int64_t r = tok & (mxfp8::kAtomRows - 1);
+            const int64_t dst =
+                (tok - r) + (r & (mxfp8::kAtomColRows - 1)) * mxfp8::kAtomCols +
+                (r / mxfp8::kAtomColRows);
+            p.shared_sf[word * p.shared_sf_pitch + dst] = w;
+        }
+        const int rem = p.num_tokens & (mxfp8::kAtomRows - 1);
+        if (rem != 0) {
+            constexpr int64_t kTotalSlots =
+                int64_t{Traits::kSfWords} * mxfp8::kAtomRows;
+            const int64_t stride =
+                static_cast<int64_t>(p.num_tokens) * kFinComputeThreads;
+            const int64_t base_row = p.num_tokens - rem;
+            for (int64_t idx = tok * kFinComputeThreads + tid;
+                 idx < kTotalSlots; idx += stride) {
+                const int64_t sw = idx / mxfp8::kAtomRows;
+                const int d = static_cast<int>(idx & (mxfp8::kAtomRows - 1));
+                const int r =
+                    (d & (mxfp8::kAtomCols - 1)) * mxfp8::kAtomColRows +
+                    (d / mxfp8::kAtomCols);
+                if (r >= rem) {
+                    p.shared_sf[sw * p.shared_sf_pitch + base_row + d] =
+                        Traits::kSharedSfPad;
+                }
+            }
+        }
+    }
+    if (p.valid_count != nullptr) {
+        const int valid = max(0, *p.valid_count);
+        if (tok >= valid) {
+            if constexpr (kFinVecs == 2) {
+                cute::SM100_STORE_256bit_CACHE_NOALLOCATION::copy(
+                    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                    *reinterpret_cast<cute::uint256_t*>(p.moe_out +
+                                                        tok * kHidden + h0));
+            } else {
+                uint4* mo =
+                    reinterpret_cast<uint4*>(p.moe_out + tok * kHidden + h0);
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int k = 0; k < kFinVecs; ++k) mo[k] = z;
+            }
+        }
     }
 }
 
