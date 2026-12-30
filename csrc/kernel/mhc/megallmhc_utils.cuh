@@ -41,6 +41,18 @@ CUTE_DEVICE void split_bf16x2(float2 f, uint32_t (&b)[2]) {
 
 CUTE_DEVICE float sigmoid(float z) { return 1.0f / (1.0f + expf(0.0f - z)); }
 
+CUTE_DEVICE float4 ld_global_ef_f4(const float4* ptr) {
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    float4 v;
+    asm volatile(
+        "ld.global.L1::evict_first.L2::cache_hint.v4.f32 {%0, %1, %2, %3}, "
+        "[%4], %5;"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(ptr), "l"(policy));
+    return v;
+}
+
 template <int kN, bool kFirst>
 CUTE_DEVICE void sinkhorn_row_pass(float2 (&v)[kN * kN / 2], float eps) {
     constexpr int kH = kN / 2;
