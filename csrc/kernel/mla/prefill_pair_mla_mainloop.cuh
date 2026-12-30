@@ -190,13 +190,15 @@ CUTE_DEVICE void index_warp(const PairMlaParams& p, const PairMlaMaps& maps,
         cutlass::arch::ClusterBarrier::wait(&sm.kv_empty[s],
                                             ((i / C::kKvStages) & 1) ^ 1);
         if (lane == 0) {
+            const uint64_t l2_hint =
+                r.seg == 0 ? C::kC128L2Hint : C::kSwaL2Hint;
             cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
                 &sm.raw_full[s],
                 C::kWarp * C::kHalfDims * int(sizeof(__nv_bfloat16)));
             CUTLASS_PRAGMA_UNROLL
             for (int b = 0; b < C::kLocalBlocks; ++b) {
                 cute::SM90_TMA_LOAD_2D::copy(
-                    &maps.bf16, &sm.raw_full[s], C::kBf16L2Hint,
+                    &maps.bf16, &sm.raw_full[s], l2_hint,
                     sm.kv[s] + b * C::kBlockBytes + row_offset<C>(w * C::kWarp),
                     cta * C::kHalfDims + b * C::kBlockDims,
                     r.bf + w * C::kWarp);
@@ -485,13 +487,14 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
         CUTLASS_PRAGMA_UNROLL
         for (int c = 0; c < w; ++c) mx[c] = fmaxf(mx[c], mx[c + w]);
     }
-    float local = mx[0];
-    local *= scale_log2;
+    const float local = mx[0] * scale_log2;
     sm.red[t] = local;
     pair_sync<C>(t);
     const float cur = fmaxf(local, sm.red[t ^ C::kHeads]);
     float factor = 1.0f;
-    if (__any_sync(~0u, cur - m > C::kRescaleLog2)) {
+    if (k == 0) {
+        m = fmaxf(m, cur);
+    } else if (__any_sync(~0u, cur - m > C::kRescaleLog2)) {
         const float m_new = fmaxf(m, cur);
         factor = exp2f(m - m_new);
         m = m_new;
@@ -509,21 +512,8 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
         pk[c / 2] = reinterpret_cast<const uint32_t&>(b2);
     }
     l = l * factor + (sum.x + sum.y);
-    // O may be rescaled only after PV(i - 1).
-    if (k > 0 && __any_sync(~0u, factor != 1.0f)) {
-        wait_pv<C>(sm, i - 1);
-        tcgen05_after_thread_sync();
-        CUTLASS_PRAGMA_UNROLL
-        for (int c0 = 0; c0 < C::kHalfDims; c0 += C::kTmemLd) {
-            float o[C::kTmemLd];
-            tmem_ld_32dp32bNx_wait<C::kTmemLd>(lane_base + C::kTmemO + c0, o);
-            CUTLASS_PRAGMA_UNROLL
-            for (int c = 0; c < C::kTmemLd; ++c) o[c] *= factor;
-            tmem_st_32dp32bNx<C::kTmemLd>(lane_base + C::kTmemO + c0, o);
-        }
-        cutlass::arch::fence_view_async_tmem_store();
-    }
-    // P buffer i % 2 is free once PV(i - 2) is done.
+    // P buffer i % 2 is free once PV(i - 2) is done; stage P before O-rescale
+    // so SMEM writes overlap PV(i - 1) and pk[] registers die early.
     if (i > 1 && !pv_ok) wait_pv<C>(sm, i - 2);
     CUTLASS_PRAGMA_UNROLL
     for (int q = 0; q < C::kHalf / C::kElemsPerChunk; ++q) {
@@ -533,6 +523,23 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
             reinterpret_cast<const uint4*>(pk)[q];
     }
     cutlass::arch::fence_view_async_shared();
+    // O may be rescaled only after PV(i - 1).
+    if (k > 0 && __any_sync(~0u, factor != 1.0f)) {
+        wait_pv<C>(sm, i - 1);
+        tcgen05_after_thread_sync();
+        const float2 f2 = make_float2(factor, factor);
+        CUTLASS_PRAGMA_UNROLL
+        for (int c0 = 0; c0 < C::kHalfDims; c0 += C::kTmemLd) {
+            float o[C::kTmemLd];
+            tmem_ld_32dp32bNx_wait<C::kTmemLd>(lane_base + C::kTmemO + c0, o);
+            float2* const o2 = reinterpret_cast<float2*>(o);
+            CUTLASS_PRAGMA_UNROLL
+            for (int c = 0; c < C::kTmemLd / 2; ++c)
+                o2[c] = __fmul2_rn(o2[c], f2);
+            tmem_st_32dp32bNx<C::kTmemLd>(lane_base + C::kTmemO + c0, o);
+        }
+        cutlass::arch::fence_view_async_tmem_store();
+    }
     tcgen05_before_thread_sync();
     __syncwarp();
     if (t % C::kWarp == 0)

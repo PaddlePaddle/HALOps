@@ -404,9 +404,17 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
         key = __shfl_sync(~0u, key, 0);
         dst = reinterpret_cast<uint4*>(p.swa_bf + int64_t(sw) * C::kDim);
     }
+    const auto store_row32 = [&](void* ptr, const uint4& d0, const uint4& d1) {
+        const uint32_t w[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+        if (seg == 0) {
+            st_global_v8(ptr, w);
+        } else {
+            st_global_v8_na_ef(ptr, w);
+        }
+    };
     if (key < 0 || key >= p.pool_tokens[seg]) {
-        dst[lane] = uint4{0, 0, 0, 0};
-        dst[lane + C::kWarp] = uint4{0, 0, 0, 0};
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        store_row32(dst + 2 * lane, z, z);
         return;
     }
     const int64_t page = key >> p.page_shift[seg];
@@ -421,8 +429,8 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
         const uint8_t sb =
             __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                   row * C::kSfBytes + lane);
-        dst[2 * lane] = dequant_fp4_8(raw.x, sb);
-        dst[2 * lane + 1] = dequant_fp4_8(raw.y, sb);
+        store_row32(dst + 2 * lane, dequant_fp4_8(raw.x, sb),
+                    dequant_fp4_8(raw.y, sb));
     } else {
         constexpr int kFp8Lanes = C::kNope / C::kChunk;
         if (lane < kFp8Lanes) {
@@ -430,14 +438,14 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             const uint8_t e8 =
                 __ldg(base + (int64_t(1) << p.page_shift[seg]) * C::kRowBytes +
                       row * C::kSfBytes + lane * C::kChunk / C::kQuantTile);
-            dst[2 * lane] = dequant8<C>(raw.x, raw.y, e8);
-            dst[2 * lane + 1] = dequant8<C>(raw.z, raw.w, e8);
+            store_row32(dst + 2 * lane, dequant8<C>(raw.x, raw.y, e8),
+                        dequant8<C>(raw.z, raw.w, e8));
         } else {
             const uint4* const rope =
                 reinterpret_cast<const uint4*>(src + C::kNope);
             const int c = 2 * (lane - kFp8Lanes);
-            dst[2 * kFp8Lanes + c] = __ldg(rope + c);
-            dst[2 * kFp8Lanes + c + 1] = __ldg(rope + c + 1);
+            store_row32(dst + 2 * kFp8Lanes + c, __ldg(rope + c),
+                        __ldg(rope + c + 1));
         }
     }
 }

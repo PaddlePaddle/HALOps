@@ -25,21 +25,15 @@
 namespace halops::mla::prefill_pair {
 
 // Box col of Q row row: token * 64 (contiguous q), or the token (kQnr 3D map).
+// Q is streamed once per token: use evict-first L2 hint to avoid evicting c128.
 template <class C>
 CUTE_DEVICE void load_q_box(const PairMlaMaps& maps, uint64_t* bar, void* dst,
                             int col, int row) {
-    if constexpr (C::kPostmix) {
-        if constexpr (C::kQnr) {
-            cute::SM90_TMA_LOAD_3D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
-                                         0, row);
-        } else {
-            cute::SM90_TMA_LOAD_2D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
-                                         row);
-        }
-    } else if constexpr (C::kQnr) {
-        tma_load_3d_no_hint(&maps.q, bar, dst, col, 0, row);
+    if constexpr (C::kQnr) {
+        cute::SM90_TMA_LOAD_3D::copy(&maps.q, bar, C::kKvL2Hint, dst, col, 0,
+                                     row);
     } else {
-        tma_load_2d_no_hint(&maps.q, bar, dst, col, row);
+        cute::SM90_TMA_LOAD_2D::copy(&maps.q, bar, C::kKvL2Hint, dst, col, row);
     }
 }
 
@@ -568,17 +562,10 @@ CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
 template <class C>
 CUTE_DEVICE void store_q(typename C::Smem& sm, uint32_t lane_base, int t,
                          const uint4 (&v)[C::kQVecs]) {
-    if constexpr (C::kQst && C::kPostmix) {
-        static_assert(C::kQVecs % 8 == 0);
-        CUTLASS_PRAGMA_UNROLL
-        for (int q = 0; q < C::kQVecs; q += 8) {
-            tmem_st_32dp32bNx<32>(lane_base + C::kTmemQ + 4 * q, &v[q]);
-        }
-    } else {
-        CUTLASS_PRAGMA_UNROLL
-        for (int q = 0; q < C::kQVecs; ++q) {
-            tmem_st_32dp32bNx<4>(lane_base + C::kTmemQ + 4 * q, &v[q]);
-        }
+    static_assert(C::kQVecs % 8 == 0);
+    CUTLASS_PRAGMA_UNROLL
+    for (int q = 0; q < C::kQVecs; q += 8) {
+        tmem_st_32dp32bNx<32>(lane_base + C::kTmemQ + 4 * q, &v[q]);
     }
     cutlass::arch::fence_view_async_tmem_store();
     tcgen05_before_thread_sync();
@@ -678,20 +665,52 @@ CUTE_DEVICE void store_round(const PairMlaMaps& maps, typename C::Smem& sm,
 }
 
 // Reads half mh of this lane's O as scaled bf16 pairs and frees it.
+// Uses 2x32-col overlapped TMEM loads for kQst (low reg pressure) and 1x32-col
+// for streaming (avoiding spills with split-pair merge), both with f32x2 scale.
 template <class C>
 CUTE_DEVICE void read_o_bf16(typename C::Smem& sm, uint32_t lane_base, int t,
                              int mh, float scale,
                              uint32_t (&w)[C::kOHalf / 2]) {
-    CUTLASS_PRAGMA_UNROLL
-    for (int c = 0; c < C::kOHalf; c += C::kTmemLd) {
-        float o[C::kTmemLd];
-        tmem_ld_32dp32bNx_wait<C::kTmemLd>(
-            lane_base + C::kTmemO + mh * C::kOHalf + c, o);
+    const float2 s2 = make_float2(scale, scale);
+    if constexpr (C::kQst) {
         CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o[2 * e] * scale, o[2 * e + 1] * scale);
-            w[c / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+        for (int b = 0; b < 2; ++b) {
+            float o0[C::kTmemLd], o1[C::kTmemLd];
+            const uint32_t base =
+                lane_base + C::kTmemO + mh * C::kOHalf + b * C::kQBoxDims;
+            tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
+            tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
+            cutlass::arch::fence_view_async_tmem_load();
+            const float2* const p0 = reinterpret_cast<const float2*>(o0);
+            const float2* const p1 = reinterpret_cast<const float2*>(o1);
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[b * C::kRoundWords + e] =
+                    reinterpret_cast<const uint32_t&>(b2);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p1[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[b * C::kRoundWords + C::kTmemLd / 2 + e] =
+                    reinterpret_cast<const uint32_t&>(b2);
+            }
+        }
+    } else {
+        CUTLASS_PRAGMA_UNROLL
+        for (int c = 0; c < C::kOHalf; c += C::kTmemLd) {
+            float o[C::kTmemLd];
+            tmem_ld_32dp32bNx_wait<C::kTmemLd>(
+                lane_base + C::kTmemO + mh * C::kOHalf + c, o);
+            const float2* const p0 = reinterpret_cast<const float2*>(o);
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[c / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+            }
         }
     }
     tcgen05_before_thread_sync();
@@ -720,10 +739,12 @@ CUTE_DEVICE void load_mix_smem(const __nv_bfloat16* mix, uint8_t* dst, int t) {
 }
 
 // Reads half mh of this lane's O as scaled bf16 pairs without freeing TMEM.
-// Uses 2x32-col TMEM loads per 64-col block so o0 conversion overlaps o1 load.
+// Uses 2x32-col TMEM loads per 64-col block + f32x2 scaling so o0 conversion
+// overlaps o1 load.
 template <class C>
 CUTE_DEVICE void read_o_bf16_keep(uint32_t lane_base, int mh, float scale,
                                   uint32_t (&w)[C::kOHalf / 2]) {
+    const float2 s2 = make_float2(scale, scale);
     CUTLASS_PRAGMA_UNROLL
     for (int b = 0; b < 2; ++b) {
         float o0[C::kTmemLd], o1[C::kTmemLd];
@@ -732,16 +753,18 @@ CUTE_DEVICE void read_o_bf16_keep(uint32_t lane_base, int mh, float scale,
         tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
         tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
         cutlass::arch::fence_view_async_tmem_load();
+        const float2* const p0 = reinterpret_cast<const float2*>(o0);
+        const float2* const p1 = reinterpret_cast<const float2*>(o1);
         CUTLASS_PRAGMA_UNROLL
         for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o0[2 * e] * scale, o0[2 * e + 1] * scale);
+            const float2 v = __fmul2_rn(p0[e], s2);
+            const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
             w[b * C::kRoundWords + e] = reinterpret_cast<const uint32_t&>(b2);
         }
         CUTLASS_PRAGMA_UNROLL
         for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o1[2 * e] * scale, o1[2 * e + 1] * scale);
+            const float2 v = __fmul2_rn(p1[e], s2);
+            const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
             w[b * C::kRoundWords + C::kTmemLd / 2 + e] =
                 reinterpret_cast<const uint32_t&>(b2);
         }
@@ -789,25 +812,63 @@ CUTE_DEVICE void read_o0_to_smem(typename C::Smem& sm, uint32_t lane_base,
                                  : static_cast<void*>(sm.pm.stage2[1]);
     const uint32_t row0 = swizzled_row<C>(box0, head);
     const uint32_t row1 = swizzled_row<C>(box1, head);
+    const float2 s2 = make_float2(scale, scale);
     cute::for_each(cute::make_int_sequence<2>{}, [&](auto b_tag) {
         constexpr int B = decltype(b_tag)::value;
         const uint32_t row = B == 0 ? row0 : row1;
-        float o[C::kQBoxDims];
-        tmem_ld_32dp32bNx_wait<C::kQBoxDims>(
-            lane_base + C::kTmemO + B * C::kQBoxDims, o);
-        uint32_t w[C::kRoundWords];
-        CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < C::kRoundWords; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o[2 * e] * scale, o[2 * e + 1] * scale);
-            w[e] = reinterpret_cast<const uint32_t&>(b2);
-        }
-        cute::for_each(
-            cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q_tag) {
-                constexpr int Q = decltype(q_tag)::value;
-                sts_128b_xor<Q * C::kChunk>(row, w[4 * Q], w[4 * Q + 1],
-                                            w[4 * Q + 2], w[4 * Q + 3]);
+        if constexpr (C::kQst) {
+            float o0[C::kTmemLd], o1[C::kTmemLd];
+            const uint32_t base = lane_base + C::kTmemO + B * C::kQBoxDims;
+            tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
+            tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
+            cutlass::arch::fence_view_async_tmem_load();
+            const float2* const p0 = reinterpret_cast<const float2*>(o0);
+            const float2* const p1 = reinterpret_cast<const float2*>(o1);
+            uint32_t w[C::kRoundWords];
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[e] = reinterpret_cast<const uint32_t&>(b2);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p1[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[C::kTmemLd / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+            }
+            cute::for_each(
+                cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q_tag) {
+                    constexpr int Q = decltype(q_tag)::value;
+                    sts_128b_xor<Q * C::kChunk>(row, w[4 * Q], w[4 * Q + 1],
+                                                w[4 * Q + 2], w[4 * Q + 3]);
+                });
+        } else {
+            cute::for_each(cute::make_int_sequence<2>{}, [&](auto s_tag) {
+                constexpr int S = decltype(s_tag)::value;
+                float o[C::kTmemLd];
+                tmem_ld_32dp32bNx_wait<C::kTmemLd>(
+                    lane_base + C::kTmemO + B * C::kQBoxDims + S * C::kTmemLd,
+                    o);
+                const float2* const p0 = reinterpret_cast<const float2*>(o);
+                uint32_t w[C::kTmemLd / 2];
+                CUTLASS_PRAGMA_UNROLL
+                for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                    const float2 v = __fmul2_rn(p0[e], s2);
+                    const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                    w[e] = reinterpret_cast<const uint32_t&>(b2);
+                }
+                constexpr int kHalfChunks = C::kChunksPerBox / 2;
+                cute::for_each(cute::make_int_sequence<kHalfChunks>{},
+                               [&](auto q_tag) {
+                                   constexpr int Q =
+                                       S * kHalfChunks + decltype(q_tag)::value;
+                                   constexpr int W = decltype(q_tag)::value * 4;
+                                   sts_128b_xor<Q * C::kChunk>(
+                                       row, w[W], w[W + 1], w[W + 2], w[W + 3]);
+                               });
             });
+        }
     });
 }
 
@@ -1065,16 +1126,21 @@ CUTE_DEVICE void store_two_quarters_single_buf(
     const uint8_t* const a1 = sm.qo_stage[0] + row_base * C::kRowPitch + col1;
     const int q_byte = q0 * 128 + lane_c * 32;
 
+    uint8_t* dst0_base[2];
+    CUTLASS_PRAGMA_UNROLL
+    for (int it = 0; it < 2; ++it) {
+        const int head = it * 32 + row_base;
+        const int hg = head >> hpg_shift;
+        const int h_in_g = head & hpg_mask;
+        const int row0 =
+            p.group_major ? hg * p.tokens + tok_a : tok_a * p.groups + hg;
+        dst0_base[it] = p.out_q + int64_t(row0) * d + h_in_g * C::kDim + q_byte;
+    }
+
     const auto emit_quarter = [&](int byte_off) {
         CUTLASS_PRAGMA_UNROLL
         for (int it = 0; it < 2; ++it) {
-            const int head = it * 32 + row_base;
-            const int hg = head >> hpg_shift;
-            const int h_in_g = head & hpg_mask;
-            const int row0 =
-                p.group_major ? hg * p.tokens + tok_a : tok_a * p.groups + hg;
-            uint8_t* const dst0 = p.out_q + int64_t(row0) * d +
-                                  h_in_g * C::kDim + q_byte + byte_off;
+            uint8_t* const dst0 = dst0_base[it] + byte_off;
             const int off0 = it * 32 * C::kRowPitch;
             const uint4 lo0 = *reinterpret_cast<const uint4*>(a0 + off0);
             const uint4 hi0 = *reinterpret_cast<const uint4*>(a1 + off0);
@@ -1152,26 +1218,15 @@ CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
             }
         }
         uint32_t qbuf[C::kOHalf / 2];
-        if constexpr (C::kQst) {
-            if (cta == 0) {
-                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 0);
-                tcgen05_after_thread_sync();
-                drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
-                if (t >= C::kHeads) {
-                    cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
-                }
-            } else {
-                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
-                tcgen05_after_thread_sync();
-                drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
-            }
-        } else if (cta == 0) {
-            qo_wait<C>(&sm.pm_done[0], 0, t);
+        if (cta == 0) {
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 0);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
-            qo_wait<C>(&sm.pm_done[1], 0, t);
+            if (t >= C::kHeads) {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
+            }
         } else {
-            qo_wait<C>(&sm.pm_done[1], 0, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
         }

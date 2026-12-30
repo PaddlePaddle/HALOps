@@ -109,10 +109,9 @@ CUTE_DEVICE int range_lo(int c, int total, int clusters) {
 
 template <class C>
 CUTE_DEVICE int pair_cost(int n) {
-    if constexpr (C::kQst) {
-        constexpr int kFix = C::kPostmix ? PairSchedTraits::kPairFixPostmixQst
-                                         : PairSchedTraits::kPairFixQst;
-        return PairSchedTraits::kTileCost * n + kFix;
+    if constexpr (C::kQst && C::kPostmix) {
+        return PairSchedTraits::kTileCost * n +
+               PairSchedTraits::kPairFixPostmixQst;
     } else {
         return max(PairSchedTraits::kTileCost * n,
                    PairSchedTraits::kPairFix + n);

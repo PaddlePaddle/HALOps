@@ -1490,9 +1490,15 @@ def test_postmix_quant_qst_cp4_layouts_and_graph(qnr: bool):
 
 POSTMIX_QST_EMPTY_CLUSTER_CASES = [
     Case(
+        "mixed-32k-256",
+        [Req(2, 32768)] + [Req(2, 256)] * 65,
+        "kQst+kPostmix !combine with empty clusters (mixed 32k/short ctx)",
+        quick=True,
+    ),
+    Case(
         "mixed-64k-256",
         [Req(2, 65536)] + [Req(2, 256)] * 65,
-        "kQst+kPostmix !combine with empty clusters (mixed long/short ctx)",
+        "streaming kPostmix !combine with empty clusters (mixed long/short ctx)",
         quick=True,
     ),
     Case(
