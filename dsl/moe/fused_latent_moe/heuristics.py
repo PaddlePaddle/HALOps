@@ -49,8 +49,9 @@ def _f32(value):
     return _FLOAT32.unpack(_FLOAT32.pack(value))[0]
 
 
-ROUTED_LOAD_CV = 0.45
+ROUTED_LOAD_CV = 0.65
 BLOCK_COST_ROWS = 1000
+ROUTED_BLOCK_COST = {48: 1.0, 64: 1.013, 96: 1.032, 128: 1.071}
 BLOCK_COST_TIE = 0.01
 
 
@@ -70,12 +71,15 @@ def _expected_m_blocks(expected: float, block_m: int) -> float:
 
 
 def _select_routed_block_m(expected: float, block_m: int) -> int:
-    """Balance repeated weight loads against padded MMA rows for tiles up to 128 rows."""
+    """Balance repeated weight loads against per-tile cost for tiles up to 128 rows."""
     if block_m > 128:
         return block_m
     candidates = [m for m in ROUTED_BLOCK_M if m <= 128]
+    base_cost = BLOCK_COST_ROWS + ROUTED_BLOCK_M[0]
     cost = {
-        m: _expected_m_blocks(expected, m) * (BLOCK_COST_ROWS + m) for m in candidates
+        m: _expected_m_blocks(expected, m)
+        * ROUTED_BLOCK_COST.get(m, (BLOCK_COST_ROWS + m) / base_cost)
+        for m in candidates
     }
     best = min(cost.values())
     return max(m for m in candidates if cost[m] <= best * (1 + BLOCK_COST_TIE))
