@@ -291,7 +291,7 @@ void predequant_kv(PredqParams& p, PairMlaMaps& maps,
     cfg.numAttrs = use_pdl ? 1 : 0;
     cfg.blockDim = dim3(PredqTraits::kThreads);
     cfg.gridDim =
-        dim3((p.tokens + PredqTraits::kWarps - 1) / PredqTraits::kWarps +
+        dim3((p.tokens + PredqTraits::kThreads - 1) / PredqTraits::kThreads +
              (rows + swa_rows + PredqTraits::kWarps - 1) / PredqTraits::kWarps);
     HALOPS_CUDA_CHECK(cudaLaunchKernelEx(&cfg, predq_kernel<T>, p));
 }
@@ -629,12 +629,17 @@ std::vector<torch::Tensor> prefill_pair_mla_postmix_quant(
     p.out_q = reinterpret_cast<uint8_t*>(xq.data_ptr());
     p.out_sf = xsf.data_ptr<uint8_t>();
 
-    const int fused_smem = Cfg<false, false, true, Dims>::kSmemBytes;
-    constexpr Kernel kFusedKernels[2] = {
-        pair_mla_kernel<false, false, true, Dims>,
-        pair_mla_kernel<false, true, true, Dims>};
+    const bool qst_pm = (dq.ld[0] + dq.ld[1] + T::kTile - 1) / T::kTile <=
+                        PairSchedTraits::kQstPostmixMaxTiles;
+    const int fused_smem = qst_pm ? Cfg<true, false, true, Dims>::kSmemBytes
+                                  : Cfg<false, false, true, Dims>::kSmemBytes;
+    constexpr Kernel kFusedKernels[2][2] = {
+        {pair_mla_kernel<false, false, true, Dims>,
+         pair_mla_kernel<false, true, true, Dims>},
+        {pair_mla_kernel<true, false, true, Dims>,
+         pair_mla_kernel<true, true, true, Dims>}};
     launch_attention<T, Dims>(p, maps, ws, max_clusters, stream,
-                              kFusedKernels[qnr], fused_smem, use_pdl);
+                              kFusedKernels[qst_pm][qnr], fused_smem, use_pdl);
     return {xq, xsf};
 }
 

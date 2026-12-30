@@ -23,13 +23,14 @@
 
 namespace halops::mla::prefill_pair {
 
-// kQst: a unit's four Q rounds alternate between two buffers.
-template <class T, bool kQst>
+// kQst: Q staging buffers (2 rounds for bf16 out, 3 rounds for fused postmix
+// where round 3 lands in sm.pm.stage2 during FP8 output writes).
+template <class T, bool kQst, int kQStages = 2>
 struct QBufs {};
-template <class T>
-struct QBufs<T, true> {
+template <class T, int kQStages>
+struct QBufs<T, true, kQStages> {
     alignas(T::kAtomBytes)
-        uint8_t q_stage[2][2][T::kQBoxBytes];  // [round % 2][dims half]
+        uint8_t q_stage[kQStages][2][T::kQBoxBytes];  // [stage][dims half]
 };
 
 // kPostmix: [64, 64] VHA mix matrix + second 16 KB quarter buffer for 2-CTA
@@ -48,7 +49,7 @@ struct PairMlaSmemT {
     alignas(T::kAtomBytes) uint8_t p[2][T::kHeads * T::kRowPitch];
     alignas(T::kAtomBytes) uint8_t qo_stage[2][T::kQBoxBytes];  // [dims half]
     MixBuf<T, kPostmix> pm;
-    QBufs<T, kQst> qb;
+    QBufs<T, kQst, (kQst && kPostmix) ? 3 : 2> qb;
     alignas(T::kChunk) float xchg[T::kWarpGroup][T::kHalf];
     alignas(T::kChunk) float qfreq[2][T::kQRopeDims];  // kQnr/kPostmix: per
                                                        // unit parity RoPE
@@ -59,6 +60,7 @@ struct PairMlaSmemT {
     float red[T::kWarpGroup];
     float2 ml[2][T::kWarpGroup];  // per unit parity: row max, partial row sum
     int start[3];                 // first pair, its first tile, tile count
+    int end_pair;                 // exclusive end pair (kQst && kPostmix)
     // lengths of the range's pairs from start[0]
     int4 unit_lens[PairSchedTraits::kTableUnits];
     int wstart;  // stream position of the range's first pair's first tile
@@ -83,14 +85,14 @@ struct PairMlaSmemT {
 // kPostmix: fused inverse_rope + VHA postmix + MXFP8 quant.
 template <bool kQstV, bool kQnrV, bool kPostmixV = false,
           class Dims = ModelDims>
-struct Cfg : PairMlaTraits<Dims> {
-    using Traits = PairMlaTraits<Dims>;
+struct Cfg : PairMlaTraits<Dims, KvFmtFp8, (kQstV && kPostmixV) ? 3 : 4> {
+    using Traits = PairMlaTraits<Dims, KvFmtFp8, (kQstV && kPostmixV) ? 3 : 4>;
     static constexpr bool kQst = kQstV;
     static constexpr bool kQnr = kQnrV;
     static constexpr bool kPostmix = kPostmixV;
     using Smem = PairMlaSmemT<Traits, kQstV, kPostmixV>;
     static constexpr int kSmemBytes = sizeof(Smem) + Traits::kAtomBytes;
-    static_assert((kQstV && kPostmixV) || kSmemBytes <= Sm100::SmemPerCtaMax);
+    static_assert(kSmemBytes <= Sm100::SmemPerCtaMax);
 };
 
 struct PairMlaMaps {

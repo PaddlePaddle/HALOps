@@ -367,7 +367,7 @@ CUTE_DEVICE void pv_warp(const PairMlaParams& p, typename C::Smem& sm,
                 cutlass::arch::umma_arrive_multicast_2x1SM(&sm.o_full,
                                                            C::kBothCtas);
                 if constexpr (C::kPostmix) {
-                    if (!u.split) {
+                    if (C::kQst || !u.split) {
                         CUTLASS_PRAGMA_UNROLL
                         for (int batch = 0; batch < 2; ++batch) {
                             cutlass::arch::ClusterBarrier::wait(

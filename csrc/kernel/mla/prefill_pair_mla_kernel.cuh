@@ -274,13 +274,13 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
     pdl_wait();
     const int warp = threadIdx.x / C::kWarp, lane = threadIdx.x % C::kWarp;
     const int check_blocks =
-        (p.tokens + PredqTraits::kWarps - 1) / PredqTraits::kWarps;
+        (p.tokens + PredqTraits::kThreads - 1) / PredqTraits::kThreads;
     if (int(blockIdx.x) < check_blocks) {
-        bool warp_bad = false;
-        const auto check = [&]() {
-            const int t = blockIdx.x * PredqTraits::kWarps + warp;
-            if (t >= p.tokens) return;
-            const int r = request_of(p, t);
+        bool bad = false;
+        const int t =
+            int(blockIdx.x) * PredqTraits::kThreads + int(threadIdx.x);
+        if (t < p.tokens) {
+            const int r = p.n_req == 1 ? 0 : request_of(p, t);
             const int2 tok = request_tokens(p, r);
             const int ref = tok.y - 1;
             const int len = c128_len(p, t);
@@ -289,47 +289,43 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
             const int c_cap = cspan.y - cspan.x;
             const int raw0 = __ldg(p.len[0] + t), raw1 = __ldg(p.len[1] + t);
             const int sl = max(min(raw1, p.ld[1]), 0);
-            if (lane == 0) {
-                p.c128_base[t] = cspan.x;
-                p.c128_eff_len[t] = len;
-                p.swa_base[t] = p.c128_total_rows + t * p.swa_shift +
-                                r * (p.ld[1] - p.swa_shift) + p.ld[1] - sl;
-            }
+            p.c128_base[t] = cspan.x;
+            p.c128_eff_len[t] = len;
+            p.swa_base[t] = p.c128_total_rows + t * p.swa_shift +
+                            r * (p.ld[1] - p.swa_shift) + p.ld[1] - sl;
             // Raw lengths drive the c128 row reads: they must nest, fit the
             // index width, and fit the segment's tile-aligned workspace span.
             // Bad key ids need no check -- predq zeroes the row.
             const int ref_aligned =
                 (ref_len + C::kTile - 1) / C::kTile * C::kTile;
-            bool bad = len > ref_len || raw0 > p.ld[0] || raw1 > p.ld[1] ||
-                       cspan.x < 0 || cspan.y > p.c128_total_rows ||
-                       (cspan.x % C::kTile) != 0 || (c_cap % C::kTile) != 0 ||
-                       ref_aligned > c_cap;
+            bad = len > ref_len || raw0 > p.ld[0] || raw1 > p.ld[1] ||
+                  cspan.x < 0 || cspan.y > p.c128_total_rows ||
+                  (cspan.x % C::kTile) != 0 || (c_cap % C::kTile) != 0 ||
+                  ref_aligned > c_cap;
             if (t == 0 && p.c128_cu_rows &&
                 (__ldg(p.c128_cu_rows) != 0 ||
                  __ldg(p.c128_cu_rows + p.n_req) != p.c128_total_rows)) {
                 bad = true;
             }
             // Tail anchor: two loads catch a resized or shifted list.
-            if (!bad && len > 0 && t != ref && lane == 0) {
+            if (!bad && len > 0 && t != ref) {
                 const int mine =
                     __ldg(p.idx[0] + int64_t(t) * p.ld[0] + len - 1);
                 const int peer =
                     __ldg(p.idx[0] + int64_t(ref) * p.ld[0] + len - 1);
                 bad = mine >= 0 && peer >= 0 && mine != peer;
             }
-            warp_bad = __any_sync(~0u, bad);
-        };
-        check();
+        }
         // Not recoverable downstream: trap, and the error surfaces at sync.
-        if (__syncthreads_or(warp_bad)) {
+        if (__syncthreads_or(bad)) {
             if (threadIdx.x == 0) {
                 printf(
                     "prefill_pair_mla: invalid KV metadata for tokens [%d, "
                     "%d): "
                     "a request's c128 lists must share one prefix and lengths "
                     "must fit the index width\n",
-                    int(blockIdx.x) * PredqTraits::kWarps,
-                    min(int(blockIdx.x + 1) * PredqTraits::kWarps, p.tokens));
+                    int(blockIdx.x) * PredqTraits::kThreads,
+                    min(int(blockIdx.x + 1) * PredqTraits::kThreads, p.tokens));
             }
             __trap();
         }
@@ -369,37 +365,43 @@ static __global__ void __launch_bounds__(PredqTraits::kThreads)
         dst = reinterpret_cast<uint4*>(p.c128_bf + g * C::kDim);
     } else {
         const int sw = int(g - c_rows);
-        int lo = 0, hi = p.n_req;
-        while (hi - lo > 1) {
-            const int mid = (lo + hi) / 2;
-            if (__ldg(p.cu_seqlens + mid) * p.swa_shift +
-                    mid * (p.ld[1] - p.swa_shift) <=
-                sw)
-                lo = mid;
-            else
-                hi = mid;
-        }
-        const int2 tok = request_tokens(p, lo);
-        const int s = p.swa_shift;
-        const int j = sw - tok.x * s - lo * (p.ld[1] - s);
-        // A request needs n_query * s + W - s shared rows, not n_query * W.
-        // Recover a row from the earliest nonempty query containing it. This
-        // also handles short initial windows and an empty first query.
-        int t = tok.x + max((j - (p.ld[1] - 1) + s - 1) / s, 0);
-        int slot = (t - tok.x) * s + p.ld[1] - 1 - j;
-        for (; t < tok.y && slot < p.ld[1]; ++t, slot += s) {
-            const int len = max(min(__ldg(p.len[1] + t), p.ld[1]), 0);
-            if (slot < len) {
-                const int candidate =
-                    __ldg(p.idx[1] + int64_t(t) * p.ld[1] + slot);
-                // A hole in one query must not erase another query's valid
-                // use of the same chronological row.
-                if (candidate >= 0 && candidate < p.pool_tokens[1]) {
-                    key = candidate;
-                    break;
+        if (lane == 0) {
+            int lo = 0;
+            if (p.n_req > 1) {
+                int hi = p.n_req;
+                while (hi - lo > 1) {
+                    const int mid = (lo + hi) / 2;
+                    if (__ldg(p.cu_seqlens + mid) * p.swa_shift +
+                            mid * (p.ld[1] - p.swa_shift) <=
+                        sw)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+            }
+            const int2 tok = request_tokens(p, lo);
+            const int s = p.swa_shift;
+            const int j = sw - tok.x * s - lo * (p.ld[1] - s);
+            // A request needs n_query * s + W - s shared rows, not n_query * W.
+            // Recover a row from the earliest nonempty query containing it.
+            // This also handles short initial windows and an empty first query.
+            int t = tok.x + max((j - (p.ld[1] - 1) + s - 1) / s, 0);
+            int slot = (t - tok.x) * s + p.ld[1] - 1 - j;
+            for (; t < tok.y && slot < p.ld[1]; ++t, slot += s) {
+                const int len = max(min(__ldg(p.len[1] + t), p.ld[1]), 0);
+                if (slot < len) {
+                    const int candidate =
+                        __ldg(p.idx[1] + int64_t(t) * p.ld[1] + slot);
+                    // A hole in one query must not erase another query's valid
+                    // use of the same chronological row.
+                    if (candidate >= 0 && candidate < p.pool_tokens[1]) {
+                        key = candidate;
+                        break;
+                    }
                 }
             }
         }
+        key = __shfl_sync(~0u, key, 0);
         dst = reinterpret_cast<uint4*>(p.swa_bf + int64_t(sw) * C::kDim);
     }
     if (key < 0 || key >= p.pool_tokens[seg]) {
