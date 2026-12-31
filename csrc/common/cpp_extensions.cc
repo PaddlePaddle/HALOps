@@ -150,7 +150,11 @@ std::vector<torch::Tensor> MegaLlMhc(
     double rms_eps, double hc_pre_eps, double hc_sinkhorn_eps,
     double hc_post_mult_value, int64_t sinkhorn_repeat, double norm_eps,
     bool mhc_align_fleet, const std::optional<torch::Tensor>& shared,
-    bool use_pdl, bool use_swizzle, int64_t token_tiles);
+    bool use_pdl, bool use_swizzle, int64_t token_tiles,
+    const std::optional<torch::Tensor>& shared_sf,
+    const std::optional<int64_t>& shared_sf_pitch,
+    const std::optional<torch::Tensor>& moe_out,
+    const std::optional<torch::Tensor>& valid_count);
 torch::Tensor DecodePairMla(
     const torch::Tensor& q, const torch::Tensor& k_cache,
     const torch::Tensor& indices, const torch::Tensor& lengths,
@@ -475,7 +479,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hc_post_mult_value"), py::arg("sinkhorn_repeat"),
           py::arg("norm_eps"), py::arg("mhc_align_fleet") = false,
           py::arg("shared") = py::none(), py::arg("use_pdl") = true,
-          py::arg("use_swizzle") = false, py::arg("token_tiles") = 4);
+          py::arg("use_swizzle") = false, py::arg("token_tiles") = 4,
+          py::arg("shared_sf") = py::none(),
+          py::arg("shared_sf_pitch") = py::none(),
+          py::arg("moe_out") = py::none(), py::arg("valid_count") = py::none());
 
     m.def("mega_ll_moe", &halops::MegaLLMoE);
     m.def("moe_tail_region_bytes", &halops::MoETailRegionBytes, py::arg("wide"),

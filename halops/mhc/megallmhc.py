@@ -44,6 +44,10 @@ def megallmhc(
     use_pdl: bool = True,
     use_swizzle: bool = False,
     token_tiles: int = 4,
+    shared_sf: Optional[torch.Tensor] = None,
+    shared_sf_pitch: Optional[int] = None,
+    moe_out: Optional[torch.Tensor] = None,
+    valid_count: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """Fused mHC post + pre + RMSNorm + W8A8-MXFP8 quantization for decode.
 
@@ -77,6 +81,13 @@ def megallmhc(
             multiple of 128.
         token_tiles: Max token tiles of the first kernel's grid; does not
             change the result.
+        shared_sf: Optional int32 [32, pitch] storage or [pitch, 32] view
+            written in place with UTCCP 4x32 scales and 0x7F7F7F7F tail pad.
+        shared_sf_pitch: Optional pitch check matching ``shared_sf`` pitch.
+        moe_out: Optional 32-byte aligned [T, 4096] bfloat16 buffer whose rows
+            ``tok >= valid_count[0]`` are zeroed in place.
+        valid_count: Optional 1-element int32 CUDA tensor paired with
+            ``moe_out``.
 
     Returns:
         ``(residual_out, layer_out, post_out, comb_out, q, sf)``: bfloat16
@@ -105,5 +116,9 @@ def megallmhc(
             use_pdl,
             use_swizzle,
             token_tiles,
+            shared_sf,
+            shared_sf_pitch,
+            moe_out,
+            valid_count,
         )
     )
