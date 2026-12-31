@@ -108,6 +108,19 @@ dense_gemm(a, b, None, None, output, mode="bf16")
 print(output.shape, output.dtype)
 ```
 
+使用 NF12 时，在 CUDA Graph 捕获前将 BF16 权重打包一次。N 和 K 须为 8 的正整数倍。权重更新后需重新打包。
+
+```python
+from halops import nf12_gemm, nf12_pack
+
+packed = nf12_pack(b)
+nf12_gemm(a, packed, output=output)
+```
+
+直接将 `packed` 作为权重传入时，所有 M 都使用 NF12 内核，打包后即可释放 `b`。内核从压缩块和溢出缓冲区还原离群值，以 FP32 累加并输出 BF16。用 `packed.bits_per_weight` 查看计入填充和离群值的平均存储位数，用 `halops.nf12_unpack(packed)` 还原原始 BF16 权重。
+
+由调用方选择算子。如需使用原生 BF16，请保留原始权重并调用 `dense_gemm(a, b, None, None, output, mode="bf16")`。
+
 ## 路线图
 
 - **全面的 GEMM 支持矩阵**：覆盖 W4A8 等类型的 GEMM，打造全量化类型的 GEMM 支持矩阵，满足不同推理性能与效果需求下的选择。

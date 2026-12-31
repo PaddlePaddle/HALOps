@@ -81,6 +81,10 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                const double situ_beta,
                const std::optional<double> situ_linear_beta);
 
+void Nf12Gemm(const torch::Tensor& input, const torch::Tensor& tiles,
+              const torch::Tensor& escapes, torch::Tensor& output, float alpha,
+              int sm_count, bool use_pdl, int block_m);
+
 void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
                      const std::optional<torch::Tensor>& sfa,
                      const std::optional<torch::Tensor>& sfb,
@@ -370,6 +374,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("epilogue") = halops::EpilogueOp::Identity,
           py::arg("output_sf") = py::none(), py::arg("situ_beta"),
           py::arg("situ_linear_beta"));
+    m.def("nf12_gemm", &halops::Nf12Gemm, py::arg("input"), py::arg("tiles"),
+          py::arg("escapes"), py::arg("output"), py::arg("alpha"),
+          py::arg("sm_count") = -1, py::arg("use_pdl") = true,
+          py::arg("block_m") = 0);
     m.def("group_masked_gemm", &halops::GroupMaskedGemm);
     m.def("group_contiguous_gemm", &halops::GroupContiguousGemm);
     m.def("batch_gemm", &halops::BatchGemm, py::arg("input"), py::arg("weight"),

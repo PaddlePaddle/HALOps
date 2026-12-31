@@ -16,7 +16,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
-from halops import attention, gemm, indexer, mhc, mla, moe
+from halops import attention, gemm, indexer, mhc, mla, moe, ops
 
 try:
     __version__ = version("halops")
@@ -24,7 +24,7 @@ except PackageNotFoundError:
     __version__ = "0.0.0+unknown"
 del PackageNotFoundError, version
 
-_SUBPACKAGES = (attention, gemm, indexer, mhc, mla, moe)
+_SUBPACKAGES = (attention, gemm, indexer, mhc, mla, moe, ops)
 
 
 def __dir__():
