@@ -45,7 +45,7 @@ template <class KvFmt>
 inline constexpr int kPoolRowBytes = KvFmt::kRowBytes + KvFmt::kSfBytes;
 
 // Kernel constants for model dims Dims (only 64 heads x 512 dims).
-template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8>
+template <class Dims_ = ModelDims, class KvFmt_ = KvFmtFp8, int kKvStages_ = 4>
 struct PairMlaTraits {
     using Dims = Dims_;
     using KvFmt = KvFmt_;
@@ -84,9 +84,10 @@ struct PairMlaTraits {
     static constexpr int kPvMmas = kDim / kPvN;
     static constexpr int kPvBlocksPerMma = kLocalBlocks / kPvMmas;
 
-    static constexpr int kKvStages = 4;
+    static constexpr int kKvStages = kKvStages_;
     // Merge ring: KV-stage boxes a split pair's parts stream through.
-    static constexpr int kMergeBuf = 4;
+    static constexpr int kMergeBuf = kKvStages_;
+    static_assert(kKvStages >= 2, "KV ring needs at least two stages");
     static constexpr int kIdxStages = 8;
     static constexpr int kIndexDepth = 4;
 
@@ -97,7 +98,7 @@ struct PairMlaTraits {
     static constexpr int kThreads = 4 * kWarpGroup;
     static constexpr int kQkWarp = 12, kPvWarp = 13, kIndexWarp = 14,
                          kAllocWarp = 15;
-    static constexpr int kSoftmaxRegs = 152, kQoRegs = 200, kRelayRegs = 104,
+    static constexpr int kSoftmaxRegs = 152, kQoRegs = 240, kRelayRegs = 64,
                          kAuxRegs = 56;
 
     static constexpr int kTmemCols = Sm100::TmemColumns;
@@ -148,9 +149,12 @@ struct PairMlaTraits {
 
     static constexpr uint64_t kKvL2Hint =
         uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST);
-    // The bf16 c128 rows are read by every pair of a request: evict-normal.
-    static constexpr uint64_t kBf16L2Hint =
+    // The bf16 c128 rows are read by every pair of a request: evict-normal;
+    // SWA rows are short-lived per local window: evict-first to protect c128.
+    static constexpr uint64_t kC128L2Hint =
         uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+    static constexpr uint64_t kSwaL2Hint =
+        uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST);
 
     static_assert(kHeads == 64 && 2 * kHeads == kWarpGroup,
                   "a warp group's TMEM lanes hold 64 heads x 2 dims halves");
@@ -171,13 +175,18 @@ struct PairMlaTraits {
 // Persistent schedule: tile stream split over the clusters.
 struct PairSchedTraits {
     // Pair lengths of a range kept in shared memory.
-    static constexpr int kTableUnits = 32;
+    static constexpr int kTableUnits = 128;
     static constexpr int kMaxClusters = 128;  // scheduled clusters (SMs / 2)
     static constexpr int kDefaultTpc = 3;     // tiles per cluster when combine
-    // Pairs of at most this many tiles run the kQst kernels.
-    static constexpr int kQstMaxTiles = 5;
+    // Pairs of at most this many tiles run the kQst kernels (bf16 keeps 4 KV
+    // stages, so Q double-buffering pays off through 64k = 10 tiles).
+    static constexpr int kQstMaxTiles = 10;
+    // Fused postmix kQst+kPostmix uses 3 KV stages to fit Q staging buffers;
+    // pays off up to 32k (6 tiles), while >=64k prefers 4-stage streaming.
+    static constexpr int kQstPostmixMaxTiles = 6;
     // Schedule cost of an n-tile pair in quarter tiles: 4 n plus a fixed cost.
     static constexpr int kPairFixQst = 24;
+    static constexpr int kPairFixPostmixQst = 24;
     static constexpr int kPairFix = 24;
     static constexpr int kTileCost = 4;
 };

@@ -1185,3 +1185,492 @@ def test_empty_c128_cp_prefix_padding_and_cuda_graph():
             **pm_kw,
         )
         assert torch.equal(xq_c, xq_z) and torch.equal(xsf_c, xsf_z)
+
+
+def _dequant_mxfp8(xq: torch.Tensor, xsf: torch.Tensor, rows: int) -> torch.Tensor:
+    from tests.utils.gemm_utils import (
+        MXFP8_BLOCK_SIZE,
+        sfatom_offsets,
+        ue8m0_to_float32,
+    )
+
+    q2d = xq.view(rows, -1).float()
+    kb_dim = q2d.shape[1] // MXFP8_BLOCK_SIZE
+    off = sfatom_offsets(rows, kb_dim).to(xsf.device)
+    scale = ue8m0_to_float32(xsf.reshape(-1)[off])
+    return q2d * scale.repeat_interleave(MXFP8_BLOCK_SIZE, dim=-1)
+
+
+def _check_postmix_vs_unfused(
+    xq: torch.Tensor,
+    xsf: torch.Tensor,
+    ref_q: torch.Tensor,
+    ref_sf: torch.Tensor,
+    rows: int,
+    allow_split_diff: bool = False,
+) -> None:
+    from tests.utils.gemm_utils import MXFP8_BLOCK_SIZE, sfatom_offsets, ulp_diff
+
+    assert xq.shape == ref_q.shape and xsf.shape == ref_sf.shape
+    assert torch.isfinite(xq.float()).all()
+    q2d_x = xq.view(rows, -1)
+    q2d_r = ref_q.view(rows, -1)
+    kb_dim = q2d_x.shape[1] // MXFP8_BLOCK_SIZE
+    off = sfatom_offsets(rows, kb_dim).to(xsf.device)
+    sf_x = xsf.reshape(-1)[off]
+    sf_r = ref_sf.reshape(-1)[off]
+
+    # Verify all SfAtom padding bytes past logical `rows` are strictly 0.
+    pad_mask = torch.ones(xsf.numel(), dtype=torch.bool, device=xsf.device)
+    pad_mask[off.reshape(-1)] = False
+    assert torch.equal(
+        xsf.reshape(-1)[pad_mask],
+        torch.zeros(int(pad_mask.sum().item()), dtype=xsf.dtype, device=xsf.device),
+    )
+
+    sf_diff = (sf_x.int() - sf_r.int()).abs()
+    assert sf_diff.max() <= 1 and (sf_diff > 0).float().mean() <= 2e-3
+    if allow_split_diff:
+        # When ctx >= 64k (n_tiles >= 8), unfused streaming prefill_pair_mla
+        # splits boundary pairs across clusters while kQst+kPostmix keeps whole
+        # pairs; ~1e-3 bf16 merge diffs can move ~0.5% of values by 1 FP8 ULP
+        # (12.5% step -> ~4e-3 rel_rms), well within W8A8_MXFP8_TOL (2e-2).
+        dq_x = _dequant_mxfp8(xq, xsf, rows)
+        dq_r = _dequant_mxfp8(ref_q, ref_sf, rows)
+        diff = (dq_x - dq_r).abs()
+        rms = diff.square().mean().sqrt().item()
+        ref_rms = dq_r.square().mean().sqrt().item()
+        worst = diff.max().item()
+        idx = int(diff.argmax().item())
+        rel_rms = rms / max(ref_rms, 1e-6)
+        assert rel_rms <= 1e-2 and worst <= max(
+            MAX_TOL, 0.15 * dq_r.view(-1)[idx].abs().item()
+        ), (
+            f"rms={rms:.3e} ref_rms={ref_rms:.3e} rel_rms={rel_rms:.3e} "
+            f"worst={worst:.3e} at idx={idx} x={dq_x.view(-1)[idx].item():.4f} "
+            f"r={dq_r.view(-1)[idx].item():.4f} "
+            f"xq={xq.view(-1)[idx].item()} rq={ref_q.view(-1)[idx].item()}"
+        )
+        return
+    same_scale = (sf_diff == 0).repeat_interleave(MXFP8_BLOCK_SIZE, dim=-1)
+    code_diff = ulp_diff(q2d_x, q2d_r)
+    assert code_diff[same_scale].max() <= 1
+
+
+POSTMIX_QST_CASES = [
+    Case("short-prompt", [Req(256, 512)], "kQst+kPostmix short prompt", quick=True),
+    Case("8k", [Req(256, 8192)], "kQst+kPostmix 8k (3 tiles)"),
+    Case("32k", [Req(512, 32768)], "kQst+kPostmix 32k (6 tiles)", quick=True),
+    Case("64k", [Req(512, 65536)], "kQst+kPostmix 64k (10 tiles)"),
+    Case("128k-streaming", [Req(256, 131072)], "kPostmix streaming (>10 tiles)"),
+    Case(
+        "varlen-odd",
+        [Req(257, 32768), Req(1, 4096), Req(129, 8192), Req(3, 512)],
+        "kQst+kPostmix varlen with odd/lone tokens",
+        quick=True,
+    ),
+]
+
+
+@pytest.mark.parametrize("qnr", [True, False], ids=["qnr", "no-qnr"])
+@pytest.mark.parametrize("case", params(POSTMIX_QST_CASES))
+def test_postmix_quant_qst_paths(case: Case, qnr: bool):
+    """kQst+kPostmix (up to 10 tiles: short/8k/32k/64k/varlen) and streaming
+    fallback (>10 tiles) match unfused prefill_pair_mla + vha_postmix_quant."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+
+    if qnr:
+        batch, pos, freqs = qnr_inputs(case.reqs)
+    else:
+        batch = make_batch(case.reqs)
+        pos = positions(case.reqs)
+        freqs = rope_freqs(max(r.ctx for r in case.reqs))
+    kwargs = case_kwargs(case)
+    qnr_kw = dict(q_positions=pos, q_freqs=freqs, q_norm_eps=QNR_EPS) if qnr else {}
+    freqs_f32 = torch.view_as_real(freqs).flatten(-2).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda") + torch.randn(HEADS, HEADS, device="cuda") * 0.1
+    ).bfloat16()
+    groups = 8
+    rows = groups * batch.q.shape[0]
+
+    o_ref = run(batch, **kwargs, **qnr_kw).view(-1, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(o_ref, mix, freqs_f32, pos, groups, True)
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        batch.q,
+        batch.swa,
+        batch.swa_idx,
+        batch.swa_len,
+        batch.c128,
+        batch.c_idx,
+        batch.c_len,
+        batch.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        groups=groups,
+        group_major=True,
+        **kwargs,
+        **qnr_kw,
+    )
+    _check_postmix_vs_unfused(
+        xq,
+        xsf,
+        ref_q,
+        ref_sf,
+        rows,
+        allow_split_diff=max(r.ctx for r in case.reqs) >= 65536,
+    )
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("qnr", [True, False], ids=["qnr", "no-qnr"])
+def test_postmix_quant_qst_cp4_layouts_and_graph(qnr: bool):
+    """kQst+kPostmix under CP4 (swa_shift=4), varlen, distinct postmix RoPE,
+    token-major / groups=4 layouts, ragged c128, no-PDL, and CUDA Graph."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+
+    cp, rank = 4, 0
+    reqs = [Req(1024, 32768), Req(257, 8192), Req(3, 512)]
+    pad = -sum(r.tokens for r in reqs) % cp
+    if pad:
+        reqs.append(Req(pad, pad))
+    if qnr:
+        full_batch, full_pos, freqs = qnr_inputs(reqs)
+    else:
+        full_batch = make_batch(reqs)
+        full_pos = positions(reqs)
+        freqs = rope_freqs(max(r.ctx for r in reqs))
+    local, lens = cp_local(full_batch, cp, rank)
+    lpos = full_pos[rank::cp].contiguous()
+    kw = varlen_kwargs(lens, swa_shift=cp)
+    qnr_kw = dict(q_positions=lpos, q_freqs=freqs, q_norm_eps=QNR_EPS) if qnr else {}
+    freqs_f32 = torch.view_as_real(freqs).flatten(-2).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda") + torch.randn(HEADS, HEADS, device="cuda") * 0.1
+    ).bfloat16()
+
+    # 1. CP4 + group_major=True + shared RoPE vs unfused reference.
+    o_ref = run(local, **kw, **qnr_kw).view(-1, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(o_ref, mix, freqs_f32, lpos, 8, True)
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=lpos,
+        groups=8,
+        group_major=True,
+        **kw,
+        **qnr_kw,
+    )
+    _check_postmix_vs_unfused(xq, xsf, ref_q, ref_sf, 8 * local.q.shape[0])
+
+    # 2. use_pdl=False and ragged c128_cu_rows agree bit-exact.
+    xq_npdl, xsf_npdl = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=lpos,
+        groups=8,
+        group_major=True,
+        use_pdl=False,
+        **kw,
+        **qnr_kw,
+    )
+    assert torch.equal(xq_npdl, xq) and torch.equal(xsf_npdl, xsf)
+
+    cu_rows, tot_rows = _ragged_c128_kwargs(lens, local.c_len)
+    xq_rag, xsf_rag = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=lpos,
+        groups=8,
+        group_major=True,
+        c128_cu_rows=cu_rows,
+        c128_total_rows=tot_rows,
+        **kw,
+        **qnr_kw,
+    )
+    assert torch.equal(xq_rag, xq) and torch.equal(xsf_rag, xsf)
+
+    # 3. Distinct postmix RoPE (postmix_same_rope=False) + token-major + groups=4.
+    pm_pos = (lpos + 7).clamp(max=freqs.shape[0] - 1).int().contiguous()
+    pm_freqs = rope_freqs(freqs.shape[0], theta=50000.0)
+    pm_freqs_f32 = torch.view_as_real(pm_freqs).flatten(-2).contiguous()
+    ref_q2, ref_sf2 = vha_postmix_quant(o_ref, mix, pm_freqs_f32, pm_pos, 4, False)
+    xq2, xsf2 = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=pm_freqs,
+        postmix_positions=pm_pos,
+        groups=4,
+        group_major=False,
+        **kw,
+        **qnr_kw,
+    )
+    _check_postmix_vs_unfused(xq2, xsf2, ref_q2, ref_sf2, 4 * local.q.shape[0])
+
+    # 4. CUDA Graph replay matches eager bit-exact.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        xq_g, xsf_g = prefill_pair_mla_postmix_quant(
+            local.q,
+            local.swa,
+            local.swa_idx,
+            local.swa_len,
+            local.c128,
+            local.c_idx,
+            local.c_len,
+            local.sink,
+            SCALE,
+            mix=mix,
+            postmix_freqs=freqs,
+            postmix_positions=lpos,
+            groups=8,
+            group_major=True,
+            **kw,
+            **qnr_kw,
+        )
+    local.q.copy_(torch.randn_like(local.q))
+    graph.replay()
+    xq_e, xsf_e = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=lpos,
+        groups=8,
+        group_major=True,
+        **kw,
+        **qnr_kw,
+    )
+    assert torch.equal(xq_g, xq_e) and torch.equal(xsf_g, xsf_e)
+
+
+POSTMIX_QST_EMPTY_CLUSTER_CASES = [
+    Case(
+        "mixed-32k-256",
+        [Req(2, 32768)] + [Req(2, 256)] * 65,
+        "kQst+kPostmix !combine with empty clusters (mixed 32k/short ctx)",
+        quick=True,
+    ),
+    Case(
+        "mixed-64k-256",
+        [Req(2, 65536)] + [Req(2, 256)] * 65,
+        "streaming kPostmix !combine with empty clusters (mixed long/short ctx)",
+        quick=True,
+    ),
+    Case(
+        "even-short-45",
+        [Req(2, 512)] * 45,
+        "kQst+kPostmix !combine with empty clusters (num_pairs < clusters)",
+        quick=True,
+    ),
+]
+
+
+@pytest.mark.parametrize("qnr", [True, False], ids=["qnr", "no-qnr"])
+@pytest.mark.parametrize("case", params(POSTMIX_QST_EMPTY_CLUSTER_CASES))
+def test_postmix_quant_qst_empty_clusters(case: Case, qnr: bool):
+    """Empty clusters (lo == hi) under kQst+kPostmix (!combine && qst_pm) must
+    have zero SMEM WAW race in find_range and match the unfused reference."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+
+    if qnr:
+        batch, pos, freqs = qnr_inputs(case.reqs)
+    else:
+        batch = make_batch(case.reqs)
+        pos = positions(case.reqs)
+        freqs = rope_freqs(max(r.ctx for r in case.reqs))
+    kwargs = case_kwargs(case)
+    qnr_kw = dict(q_positions=pos, q_freqs=freqs, q_norm_eps=QNR_EPS) if qnr else {}
+    freqs_f32 = torch.view_as_real(freqs).flatten(-2).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda") + torch.randn(HEADS, HEADS, device="cuda") * 0.1
+    ).bfloat16()
+    groups = 8
+    rows = groups * batch.q.shape[0]
+
+    o_ref = run(batch, **kwargs, **qnr_kw).view(-1, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(o_ref, mix, freqs_f32, pos, groups, True)
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        batch.q,
+        batch.swa,
+        batch.swa_idx,
+        batch.swa_len,
+        batch.c128,
+        batch.c_idx,
+        batch.c_len,
+        batch.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        groups=groups,
+        group_major=True,
+        **kwargs,
+        **qnr_kw,
+    )
+    _check_postmix_vs_unfused(
+        xq,
+        xsf,
+        ref_q,
+        ref_sf,
+        rows,
+        allow_split_diff=max(r.ctx for r in case.reqs) >= 65536,
+    )
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("qnr", [True, False], ids=["qnr", "no-qnr"])
+@pytest.mark.parametrize("sink", [True, False], ids=["sink", "no-sink"])
+def test_postmix_quant_qst_zero_keys_and_no_sink(qnr: bool, sink: bool):
+    """kQst+kPostmix handles 0-key tokens (sum == 0 -> scale = 0 on CTA 0,
+    CTA 1, and full 0-key pairs) and attn_sink=None (sink_log2 = -inf)."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+
+    reqs = [Req(256, 2048), Req(3, 512), Req(1, 512)]
+    if qnr:
+        batch, pos, freqs = qnr_inputs(reqs)
+    else:
+        batch = make_batch(reqs)
+        pos = positions(reqs)
+        freqs = rope_freqs(max(r.ctx for r in reqs))
+
+    swa_len, c_len = batch.swa_len.clone(), batch.c_len.clone()
+    zero_mask = torch.zeros(batch.q.shape[0], dtype=torch.bool, device="cuda")
+    zero_mask[0:256:4] = True  # CTA 0 of even pairs (req 0; ref 255 stays non-zero)
+    zero_mask[5:256:8] = True  # CTA 1 of odd pairs (req 0)
+    zero_mask[8:10] = True  # full 0-key pair (req 0)
+    zero_mask[256] = True  # CTA 0 of odd 3-token request (req 1; ref 258 non-zero)
+    zero_mask[259] = True  # lone 0-key token (1-token req 2; len == ref_len == 0)
+    swa_len[zero_mask] = 0
+    c_len[zero_mask] = 0
+    batch = batch._replace(swa_len=swa_len, c_len=c_len)
+
+    kwargs = varlen_kwargs([r.tokens for r in reqs])
+    qnr_kw = dict(q_positions=pos, q_freqs=freqs, q_norm_eps=QNR_EPS) if qnr else {}
+    freqs_f32 = torch.view_as_real(freqs).flatten(-2).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda") + torch.randn(HEADS, HEADS, device="cuda") * 0.1
+    ).bfloat16()
+    groups = 8
+    rows = groups * batch.q.shape[0]
+
+    o_ref = run(batch, sink=sink, **kwargs, **qnr_kw).view(-1, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(o_ref, mix, freqs_f32, pos, groups, True)
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        batch.q,
+        batch.swa,
+        batch.swa_idx,
+        batch.swa_len,
+        batch.c128,
+        batch.c_idx,
+        batch.c_len,
+        batch.sink if sink else None,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=pos,
+        groups=groups,
+        group_major=True,
+        **kwargs,
+        **qnr_kw,
+    )
+    assert (
+        not xq[:, zero_mask].float().any()
+    ), "0-key token must produce all-zero output"
+    _check_postmix_vs_unfused(xq, xsf, ref_q, ref_sf, rows)
+
+
+@pytest.mark.quick
+@pytest.mark.parametrize("qnr", [True, False], ids=["qnr", "no-qnr"])
+@pytest.mark.parametrize("rank", [0, 3], ids=["rank0", "rank3"])
+def test_postmix_quant_tiny_cp4_combine_bit_exact(qnr: bool, rank: int):
+    """Tiny CP4 short-prompt batches (combine=True, 2*pairs <= clusters, e.g.
+    4 short prompts totaling 51 tokens -> 12-13 local tokens/GPU) stay bit-exact
+    against unfused prefill_pair_mla + vha_postmix_quant."""
+    from halops import prefill_pair_mla_postmix_quant, vha_postmix_quant
+
+    cp = 4
+    reqs = [Req(12, 12), Req(13, 13), Req(14, 14), Req(12, 12)]
+    if qnr:
+        full_batch, full_pos, freqs = qnr_inputs(reqs)
+    else:
+        full_batch = make_batch(reqs)
+        full_pos = positions(reqs)
+        freqs = rope_freqs(max(r.ctx for r in reqs))
+    local, lens = cp_local(full_batch, cp, rank)
+    lpos = full_pos[rank::cp].contiguous()
+    kw = varlen_kwargs(lens, swa_shift=cp)
+    qnr_kw = dict(q_positions=lpos, q_freqs=freqs, q_norm_eps=QNR_EPS) if qnr else {}
+    freqs_f32 = torch.view_as_real(freqs).flatten(-2).contiguous()
+    mix = (
+        torch.eye(HEADS, device="cuda") + torch.randn(HEADS, HEADS, device="cuda") * 0.1
+    ).bfloat16()
+    groups = 8
+    rows = groups * local.q.shape[0]
+
+    o_ref = run(local, **kw, **qnr_kw).view(-1, HEADS, DIM)
+    ref_q, ref_sf = vha_postmix_quant(o_ref, mix, freqs_f32, lpos, groups, True)
+    xq, xsf = prefill_pair_mla_postmix_quant(
+        local.q,
+        local.swa,
+        local.swa_idx,
+        local.swa_len,
+        local.c128,
+        local.c_idx,
+        local.c_len,
+        local.sink,
+        SCALE,
+        mix=mix,
+        postmix_freqs=freqs,
+        postmix_positions=lpos,
+        groups=groups,
+        group_major=True,
+        **kw,
+        **qnr_kw,
+    )
+    assert torch.equal(xq, ref_q) and torch.equal(xsf, ref_sf)
+    _check_postmix_vs_unfused(xq, xsf, ref_q, ref_sf, rows)

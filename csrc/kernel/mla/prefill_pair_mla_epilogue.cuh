@@ -25,21 +25,15 @@
 namespace halops::mla::prefill_pair {
 
 // Box col of Q row row: token * 64 (contiguous q), or the token (kQnr 3D map).
+// Q is streamed once per token: use evict-first L2 hint to avoid evicting c128.
 template <class C>
 CUTE_DEVICE void load_q_box(const PairMlaMaps& maps, uint64_t* bar, void* dst,
                             int col, int row) {
-    if constexpr (C::kPostmix) {
-        if constexpr (C::kQnr) {
-            cute::SM90_TMA_LOAD_3D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
-                                         0, row);
-        } else {
-            cute::SM90_TMA_LOAD_2D::copy(&maps.q, bar, C::kKvL2Hint, dst, col,
-                                         row);
-        }
-    } else if constexpr (C::kQnr) {
-        tma_load_3d_no_hint(&maps.q, bar, dst, col, 0, row);
+    if constexpr (C::kQnr) {
+        cute::SM90_TMA_LOAD_3D::copy(&maps.q, bar, C::kKvL2Hint, dst, col, 0,
+                                     row);
     } else {
-        tma_load_2d_no_hint(&maps.q, bar, dst, col, row);
+        cute::SM90_TMA_LOAD_2D::copy(&maps.q, bar, C::kKvL2Hint, dst, col, row);
     }
 }
 
@@ -120,6 +114,63 @@ CUTE_DEVICE void fetch_q2(const PairMlaMaps& maps, typename C::Smem& sm,
         qo_sync_after<C>(xor_words(v + r * C::kChunksPerBox, C::kChunksPerBox));
         if (r + 2 < C::kQoRounds && t == 0) issue_q<C>(maps, sm, row, r + 2);
     }
+}
+
+// kQst && kPostmix: pre-issue rounds 0..2 into sm.qb.q_stage[0..2] (qb_full[0])
+// and round 3 into sm.pm.stage2 (qb_full[1], once Batch 2 UMMA finishes).
+template <class C>
+CUTE_DEVICE void issue_q012(const PairMlaMaps& maps, typename C::Smem& sm,
+                            int row) {
+    uint64_t* const bar = &sm.qb_full[0];
+    cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
+        bar, 6 * C::kQBoxBytes);
+    CUTLASS_PRAGMA_UNROLL
+    for (int r = 0; r < 3; ++r) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int h = 0; h < 2; ++h) {
+            load_q_box<C>(maps, bar, sm.qb.q_stage[r][h],
+                          (h * C::kQoRounds + r) * C::kQBoxDims, row);
+        }
+    }
+}
+
+template <class C>
+CUTE_DEVICE void issue_q_r3(const PairMlaMaps& maps, typename C::Smem& sm,
+                            int row) {
+    uint64_t* const bar = &sm.qb_full[1];
+    cutlass::arch::ClusterTransactionBarrier::arrive_and_expect_tx(
+        bar, 2 * C::kQBoxBytes);
+    CUTLASS_PRAGMA_UNROLL
+    for (int h = 0; h < 2; ++h) {
+        load_q_box<C>(maps, bar, sm.pm.stage2[h],
+                      (h * C::kQoRounds + 3) * C::kQBoxDims, row);
+    }
+}
+
+// Reads all 4 pre-issued Q rounds (0..2 from sm.qb.q_stage, 3 from
+// sm.pm.stage2) with only 2 mbarrier waits and zero intra-fetch barriers.
+template <class C>
+CUTE_DEVICE void fetch_q4(typename C::Smem& sm, int unit, int t,
+                          uint4 (&v)[C::kQVecs]) {
+    const int phase = unit & 1;
+    cutlass::arch::ClusterBarrier::wait(&sm.qb_full[0], phase);
+    CUTLASS_PRAGMA_UNROLL
+    for (int r = 0; r < 3; ++r) {
+        const uint32_t srow =
+            swizzled_row<C>(sm.qb.q_stage[r][t / C::kHeads], t % C::kHeads);
+        cute::for_each(
+            cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q) {
+                v[r * C::kChunksPerBox + q] =
+                    lds_128b_xor<decltype(q)::value * C::kChunk>(srow);
+            });
+    }
+    cutlass::arch::ClusterBarrier::wait(&sm.qb_full[1], phase);
+    const uint32_t srow3 =
+        swizzled_row<C>(sm.pm.stage2[t / C::kHeads], t % C::kHeads);
+    cute::for_each(cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q) {
+        v[3 * C::kChunksPerBox + q] =
+            lds_128b_xor<decltype(q)::value * C::kChunk>(srow3);
+    });
 }
 
 // kPostmix: double-buffered Q load using sm.qo_stage (r%2==0) and
@@ -511,9 +562,10 @@ CUTE_DEVICE void qo_norm_rope(const PairMlaParams& p, typename C::Smem& sm,
 template <class C>
 CUTE_DEVICE void store_q(typename C::Smem& sm, uint32_t lane_base, int t,
                          const uint4 (&v)[C::kQVecs]) {
+    static_assert(C::kQVecs % 8 == 0);
     CUTLASS_PRAGMA_UNROLL
-    for (int q = 0; q < C::kQVecs; ++q) {
-        tmem_st_32dp32bNx<4>(lane_base + C::kTmemQ + 4 * q, &v[q]);
+    for (int q = 0; q < C::kQVecs; q += 8) {
+        tmem_st_32dp32bNx<32>(lane_base + C::kTmemQ + 4 * q, &v[q]);
     }
     cutlass::arch::fence_view_async_tmem_store();
     tcgen05_before_thread_sync();
@@ -613,20 +665,52 @@ CUTE_DEVICE void store_round(const PairMlaMaps& maps, typename C::Smem& sm,
 }
 
 // Reads half mh of this lane's O as scaled bf16 pairs and frees it.
+// Uses 2x32-col overlapped TMEM loads for kQst (low reg pressure) and 1x32-col
+// for streaming (avoiding spills with split-pair merge), both with f32x2 scale.
 template <class C>
 CUTE_DEVICE void read_o_bf16(typename C::Smem& sm, uint32_t lane_base, int t,
                              int mh, float scale,
                              uint32_t (&w)[C::kOHalf / 2]) {
-    CUTLASS_PRAGMA_UNROLL
-    for (int c = 0; c < C::kOHalf; c += C::kTmemLd) {
-        float o[C::kTmemLd];
-        tmem_ld_32dp32bNx_wait<C::kTmemLd>(
-            lane_base + C::kTmemO + mh * C::kOHalf + c, o);
+    const float2 s2 = make_float2(scale, scale);
+    if constexpr (C::kQst) {
         CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o[2 * e] * scale, o[2 * e + 1] * scale);
-            w[c / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+        for (int b = 0; b < 2; ++b) {
+            float o0[C::kTmemLd], o1[C::kTmemLd];
+            const uint32_t base =
+                lane_base + C::kTmemO + mh * C::kOHalf + b * C::kQBoxDims;
+            tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
+            tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
+            cutlass::arch::fence_view_async_tmem_load();
+            const float2* const p0 = reinterpret_cast<const float2*>(o0);
+            const float2* const p1 = reinterpret_cast<const float2*>(o1);
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[b * C::kRoundWords + e] =
+                    reinterpret_cast<const uint32_t&>(b2);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p1[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[b * C::kRoundWords + C::kTmemLd / 2 + e] =
+                    reinterpret_cast<const uint32_t&>(b2);
+            }
+        }
+    } else {
+        CUTLASS_PRAGMA_UNROLL
+        for (int c = 0; c < C::kOHalf; c += C::kTmemLd) {
+            float o[C::kTmemLd];
+            tmem_ld_32dp32bNx_wait<C::kTmemLd>(
+                lane_base + C::kTmemO + mh * C::kOHalf + c, o);
+            const float2* const p0 = reinterpret_cast<const float2*>(o);
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[c / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+            }
         }
     }
     tcgen05_before_thread_sync();
@@ -648,15 +732,19 @@ CUTE_DEVICE void load_mix_smem(const __nv_bfloat16* mix, uint8_t* dst, int t) {
             mix + head * C::kHeads + c * C::kElemsPerChunk));
         *reinterpret_cast<uint4*>(dst + sw128_offset<C>(head, c)) = v;
     }
-    cutlass::arch::fence_view_async_shared();
-    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+    if constexpr (!C::kQst) {
+        cutlass::arch::fence_view_async_shared();
+        cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+    }
 }
 
 // Reads half mh of this lane's O as scaled bf16 pairs without freeing TMEM.
-// Issues 2x32-col TMEM loads per fence (zero spills, 2 fences total).
+// Uses 2x32-col TMEM loads per 64-col block + f32x2 scaling so o0 conversion
+// overlaps o1 load.
 template <class C>
 CUTE_DEVICE void read_o_bf16_keep(uint32_t lane_base, int mh, float scale,
                                   uint32_t (&w)[C::kOHalf / 2]) {
+    const float2 s2 = make_float2(scale, scale);
     CUTLASS_PRAGMA_UNROLL
     for (int b = 0; b < 2; ++b) {
         float o0[C::kTmemLd], o1[C::kTmemLd];
@@ -665,16 +753,18 @@ CUTE_DEVICE void read_o_bf16_keep(uint32_t lane_base, int mh, float scale,
         tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
         tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
         cutlass::arch::fence_view_async_tmem_load();
+        const float2* const p0 = reinterpret_cast<const float2*>(o0);
+        const float2* const p1 = reinterpret_cast<const float2*>(o1);
         CUTLASS_PRAGMA_UNROLL
         for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o0[2 * e] * scale, o0[2 * e + 1] * scale);
+            const float2 v = __fmul2_rn(p0[e], s2);
+            const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
             w[b * C::kRoundWords + e] = reinterpret_cast<const uint32_t&>(b2);
         }
         CUTLASS_PRAGMA_UNROLL
         for (int e = 0; e < C::kTmemLd / 2; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o1[2 * e] * scale, o1[2 * e + 1] * scale);
+            const float2 v = __fmul2_rn(p1[e], s2);
+            const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
             w[b * C::kRoundWords + C::kTmemLd / 2 + e] =
                 reinterpret_cast<const uint32_t&>(b2);
         }
@@ -722,30 +812,69 @@ CUTE_DEVICE void read_o0_to_smem(typename C::Smem& sm, uint32_t lane_base,
                                  : static_cast<void*>(sm.pm.stage2[1]);
     const uint32_t row0 = swizzled_row<C>(box0, head);
     const uint32_t row1 = swizzled_row<C>(box1, head);
+    const float2 s2 = make_float2(scale, scale);
     cute::for_each(cute::make_int_sequence<2>{}, [&](auto b_tag) {
         constexpr int B = decltype(b_tag)::value;
         const uint32_t row = B == 0 ? row0 : row1;
-        float o[C::kQBoxDims];
-        tmem_ld_32dp32bNx_wait<C::kQBoxDims>(
-            lane_base + C::kTmemO + B * C::kQBoxDims, o);
-        uint32_t w[C::kRoundWords];
-        CUTLASS_PRAGMA_UNROLL
-        for (int e = 0; e < C::kRoundWords; ++e) {
-            const nv_bfloat162 b2 =
-                __floats2bfloat162_rn(o[2 * e] * scale, o[2 * e + 1] * scale);
-            w[e] = reinterpret_cast<const uint32_t&>(b2);
-        }
-        cute::for_each(
-            cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q_tag) {
-                constexpr int Q = decltype(q_tag)::value;
-                sts_128b_xor<Q * C::kChunk>(row, w[4 * Q], w[4 * Q + 1],
-                                            w[4 * Q + 2], w[4 * Q + 3]);
+        if constexpr (C::kQst) {
+            float o0[C::kTmemLd], o1[C::kTmemLd];
+            const uint32_t base = lane_base + C::kTmemO + B * C::kQBoxDims;
+            tmem_ld_32dp32bNx<C::kTmemLd>(base, o0);
+            tmem_ld_32dp32bNx<C::kTmemLd>(base + C::kTmemLd, o1);
+            cutlass::arch::fence_view_async_tmem_load();
+            const float2* const p0 = reinterpret_cast<const float2*>(o0);
+            const float2* const p1 = reinterpret_cast<const float2*>(o1);
+            uint32_t w[C::kRoundWords];
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p0[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[e] = reinterpret_cast<const uint32_t&>(b2);
+            }
+            CUTLASS_PRAGMA_UNROLL
+            for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                const float2 v = __fmul2_rn(p1[e], s2);
+                const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                w[C::kTmemLd / 2 + e] = reinterpret_cast<const uint32_t&>(b2);
+            }
+            cute::for_each(
+                cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q_tag) {
+                    constexpr int Q = decltype(q_tag)::value;
+                    sts_128b_xor<Q * C::kChunk>(row, w[4 * Q], w[4 * Q + 1],
+                                                w[4 * Q + 2], w[4 * Q + 3]);
+                });
+        } else {
+            cute::for_each(cute::make_int_sequence<2>{}, [&](auto s_tag) {
+                constexpr int S = decltype(s_tag)::value;
+                float o[C::kTmemLd];
+                tmem_ld_32dp32bNx_wait<C::kTmemLd>(
+                    lane_base + C::kTmemO + B * C::kQBoxDims + S * C::kTmemLd,
+                    o);
+                const float2* const p0 = reinterpret_cast<const float2*>(o);
+                uint32_t w[C::kTmemLd / 2];
+                CUTLASS_PRAGMA_UNROLL
+                for (int e = 0; e < C::kTmemLd / 2; ++e) {
+                    const float2 v = __fmul2_rn(p0[e], s2);
+                    const nv_bfloat162 b2 = __floats2bfloat162_rn(v.x, v.y);
+                    w[e] = reinterpret_cast<const uint32_t&>(b2);
+                }
+                constexpr int kHalfChunks = C::kChunksPerBox / 2;
+                cute::for_each(cute::make_int_sequence<kHalfChunks>{},
+                               [&](auto q_tag) {
+                                   constexpr int Q =
+                                       S * kHalfChunks + decltype(q_tag)::value;
+                                   constexpr int W = decltype(q_tag)::value * 4;
+                                   sts_128b_xor<Q * C::kChunk>(
+                                       row, w[W], w[W + 1], w[W + 2], w[W + 3]);
+                               });
             });
+        }
     });
 }
 
 // Drains 128 fp32 cols from TMEM O[dst_buf * 128 .. +128) into 64 packed bf16x2
-// registers using 2x32-col batched loads (zero spills, 2 TMEM fences total).
+// registers (2x32-col TMEM loads per 64-col block so x0 conversion overlaps
+// x1).
 template <class C>
 CUTE_DEVICE void drain_tmem_quarter_bf16(uint32_t lane_base, int dst_buf,
                                          uint32_t (&qbuf)[C::kOHalf / 2]) {
@@ -952,13 +1081,121 @@ CUTE_DEVICE void store_two_quarters_coalesced(
     cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
 }
 
+// Single-buffer coalesced FP8 quantize+store using only sm.qo_stage (16 KB) one
+// quarter at a time, leaving sm.pm.stage2 free for next unit's round-3 Q TMA.
+template <class C>
+CUTE_DEVICE void store_two_quarters_single_buf(
+    const PairMlaParams& p, typename C::Smem& sm,
+    const uint32_t (&fp8_q0)[C::kOHalf / 4], uint32_t sf_q0,
+    const uint32_t (&qbuf)[C::kOHalf / 2], int q0, int tok_a, bool has_b,
+    int t) {
+    const uint32_t srow_a = swizzled_row<C>(sm.qo_stage[0], t);
+    cute::for_each(cute::make_int_sequence<C::kChunksPerBox>{}, [&](auto q) {
+        constexpr int Q = decltype(q)::value;
+        sts_128b_xor<Q * C::kChunk>(srow_a, fp8_q0[4 * Q], fp8_q0[4 * Q + 1],
+                                    fp8_q0[4 * Q + 2], fp8_q0[4 * Q + 3]);
+    });
+
+    const int hpg_shift = p.hpg_shift;
+    const int hpg_mask = (1 << hpg_shift) - 1;
+    const int kb_dim = (C::kDim / mxfp8::kGroup) << hpg_shift;
+    const int tok_idx = t / C::kHeads;
+    const bool write_sf = tok_idx == 0 || has_b;
+    int64_t sf_off = 0;
+    if (write_sf) {
+        const int head = t % C::kHeads;
+        const int token = tok_a + tok_idx;
+        const int hg = head >> hpg_shift;
+        const int row =
+            p.group_major ? hg * p.tokens + token : token * p.groups + hg;
+        const int kb0 =
+            ((head & hpg_mask) * C::kDim + q0 * 128) / mxfp8::kGroup;
+        sf_off = mxfp8::sf_atom_offset(row, kb0, kb_dim);
+        st_global_u32_na_ef(p.out_sf + sf_off, sf_q0);
+    }
+
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+
+    const int lane_c = t & 3;
+    const int row_base = t >> 2;  // 0..31
+    const int d = C::kDim << hpg_shift;
+    const int64_t tok_stride = int64_t(p.group_major ? 1 : p.groups) * d;
+    const int col0 = ((row_base & 7) ^ (2 * lane_c)) * C::kChunk;
+    const int col1 = ((row_base & 7) ^ (2 * lane_c + 1)) * C::kChunk;
+    const uint8_t* const a0 = sm.qo_stage[0] + row_base * C::kRowPitch + col0;
+    const uint8_t* const a1 = sm.qo_stage[0] + row_base * C::kRowPitch + col1;
+    const int q_byte = q0 * 128 + lane_c * 32;
+
+    uint8_t* dst0_base[2];
+    CUTLASS_PRAGMA_UNROLL
+    for (int it = 0; it < 2; ++it) {
+        const int head = it * 32 + row_base;
+        const int hg = head >> hpg_shift;
+        const int h_in_g = head & hpg_mask;
+        const int row0 =
+            p.group_major ? hg * p.tokens + tok_a : tok_a * p.groups + hg;
+        dst0_base[it] = p.out_q + int64_t(row0) * d + h_in_g * C::kDim + q_byte;
+    }
+
+    const auto emit_quarter = [&](int byte_off) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int it = 0; it < 2; ++it) {
+            uint8_t* const dst0 = dst0_base[it] + byte_off;
+            const int off0 = it * 32 * C::kRowPitch;
+            const uint4 lo0 = *reinterpret_cast<const uint4*>(a0 + off0);
+            const uint4 hi0 = *reinterpret_cast<const uint4*>(a1 + off0);
+            const uint32_t w0[8] = {lo0.x, lo0.y, lo0.z, lo0.w,
+                                    hi0.x, hi0.y, hi0.z, hi0.w};
+            st_global_v8_na_ef(dst0, w0);
+            if (has_b) {
+                const int off1 = (C::kHeads + it * 32) * C::kRowPitch;
+                const uint4 lo1 = *reinterpret_cast<const uint4*>(a0 + off1);
+                const uint4 hi1 = *reinterpret_cast<const uint4*>(a1 + off1);
+                const uint32_t w1[8] = {lo1.x, lo1.y, lo1.z, lo1.w,
+                                        hi1.x, hi1.y, hi1.z, hi1.w};
+                st_global_v8_na_ef(dst0 + tok_stride, w1);
+            }
+        }
+    };
+
+    emit_quarter(0);
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+
+    uint32_t sf_q1 = 0;
+    cute::for_each(cute::make_int_sequence<4>{}, [&](auto g_tag) {
+        constexpr int G = decltype(g_tag)::value;
+        const auto* v = reinterpret_cast<const __nv_bfloat162*>(
+            qbuf + G * (mxfp8::kGroup / 2));
+        const __nv_bfloat162 m = mxfp8::abs_max<mxfp8::kGroup / 2>(v);
+        __nv_bfloat162 sc;
+        const uint32_t e = exact_ue8m0_scale_bf162(m, sc);
+        sf_q1 |= e << (8 * G);
+        uint32_t c[8];
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 8; ++i) {
+            c[i] = mxfp8::e4m3x4(v[2 * i], v[2 * i + 1], sc);
+        }
+        sts_128b_xor<(2 * G) * C::kChunk>(srow_a, c[0], c[1], c[2], c[3]);
+        sts_128b_xor<(2 * G + 1) * C::kChunk>(srow_a, c[4], c[5], c[6], c[7]);
+    });
+    if (write_sf) {
+        st_global_u32_na_ef(p.out_sf + sf_off + cute::cosize_v<mxfp8::SfAtom>,
+                            sf_q1);
+    }
+
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+    emit_quarter(128);
+    cutlass::arch::NamedBarrier::sync(C::kWarpGroup, C::kQoBar);
+}
+
 // bf16 (or fused MXFP8 via 2-CTA UMMA + 128B coalesced st_global_v8_na)
 // output of an unsplit unit.
 template <class C>
 CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
                                 typename C::Smem& sm, int tok_a, bool has_b,
                                 int cta, uint32_t lane_base, int t, int b,
-                                float scale, bool write) {
+                                float scale, bool write, bool has_next = false,
+                                int next_row = 0) {
     if constexpr (C::kPostmix) {
         // Stream O half 0 directly into sm.qo_stage (Q0) and sm.pm.stage2 (Q2),
         // then drain O half 1 into w1[64] so Batch 1 can reuse all of
@@ -982,52 +1219,86 @@ CUTE_DEVICE void store_out_rows(const PairMlaParams& p, const PairMlaMaps& maps,
         }
         uint32_t qbuf[C::kOHalf / 2];
         if (cta == 0) {
-            qo_wait<C>(&sm.pm_done[0], 0, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 0);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
-            qo_wait<C>(&sm.pm_done[1], 0, t);
+            if (t >= C::kHeads) {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
+            }
         } else {
-            qo_wait<C>(&sm.pm_done[1], 0, t);
+            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 0);
             tcgen05_after_thread_sync();
             drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
         }
 
-        // Batch 2: stage w1 (w1 dies here), pv_warp issues Q1+Q3 UMMAs,
-        // quantize Q0/Q2 to 32 FP8 regs, drain Q1/Q3 and release o_empty[0..1],
-        // then emit both FP8 quarters via 128B coalesced st_global_v8_na.
+        // Batch 2: stage w1 (w1 dies here), pv_warp issues Q1+Q3 UMMAs.
         stage_two_quarters<C>(sm, t, w1);
         uint32_t fp8_q0[C::kOHalf / 4];
         uint32_t sf_q0;
         quantize_bf16_to_regs<C>(qbuf, fp8_q0, sf_q0);
-        if (cta == 0) {
-            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
-            tcgen05_after_thread_sync();
-            drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
-            tcgen05_before_thread_sync();
-            __syncwarp();
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
-            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
-            tcgen05_before_thread_sync();
-            __syncwarp();
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+        if constexpr (C::kQst) {
+            if (cta == 0) {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
+                tcgen05_after_thread_sync();
+                drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+                if (has_next && t == 0) issue_q_r3<C>(maps, sm, next_row);
+            } else {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
+                if (has_next && t == 0) issue_q_r3<C>(maps, sm, next_row);
+                tcgen05_after_thread_sync();
+                drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+            }
+            store_two_quarters_single_buf<C>(p, sm, fp8_q0, sf_q0, qbuf,
+                                             cta * 2, tok_a, has_b, t);
         } else {
-            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
-            tcgen05_before_thread_sync();
-            __syncwarp();
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
-            cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
-            tcgen05_after_thread_sync();
-            drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
-            tcgen05_before_thread_sync();
-            __syncwarp();
-            if (t % C::kWarp == 0)
-                cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+            if (cta == 0) {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
+                tcgen05_after_thread_sync();
+                drain_tmem_quarter_bf16<C>(lane_base, 0, qbuf);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+            } else {
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[0], 1);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[0], 0, 1);
+                cutlass::arch::ClusterBarrier::wait(&sm.pm_done[1], 1);
+                tcgen05_after_thread_sync();
+                drain_tmem_quarter_bf16<C>(lane_base, 1, qbuf);
+                tcgen05_before_thread_sync();
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.o_empty[1], 0, 1);
+            }
+            store_two_quarters_coalesced<C>(p, sm, fp8_q0, sf_q0, qbuf, cta * 2,
+                                            tok_a, has_b, t);
         }
-        store_two_quarters_coalesced<C>(p, sm, fp8_q0, sf_q0, qbuf, cta * 2,
-                                        tok_a, has_b, t);
     } else {
         const int token = tok_a + cta;
         CUTLASS_PRAGMA_UNROLL
@@ -1497,123 +1768,208 @@ CUTE_DEVICE void qo_wg(const PairMlaParams& p, const PairMlaMaps& maps,
     if constexpr (C::kPostmix) {
         load_mix_smem<C>(p.mix, sm.pm.mix, t);
     }
-    UnitCursor cur = start_cursor<C>(p, sm);
-    Unit u, prev;
-    bool more = false;
-    int unit = 0;
-    constexpr bool kQst = C::kQst;
     const auto q_tok_map = [&](const PairMap& m) {
         return m.a + (cta == 1 && !m.has_b ? 0 : cta);
     };
-    const auto q_tok = [&](const Unit& v) {
-        return v.g.a + (cta == 1 && !v.g.has_b ? 0 : cta);
-    };
-    // The TMA row of a unit's Q (kQnr: the token, for the 3D map).
-    const auto q_row = [&](const Unit& v) {
-        return C::kQnr ? q_tok(v) : q_tok(v) * C::kHeads;
-    };
-    int qpos = 0;
-    const auto next_pos = [&](bool known, const Unit& v) {
-        if constexpr (C::kQnr || C::kPostmix) {
-            if (known && freq_lane<C>(t)) {
-                qpos = C::kQnr ? load_pos(p, q_tok(v))
-                               : load_postmix_pos(p, q_tok(v));
+    if constexpr (C::kQst && C::kPostmix) {
+        int pair = sm.start[0];
+        const int end_pair = sm.end_pair;
+        PairMap pm = {0, false}, prev_pm = {0, false};
+        int qpos = 0;
+        if (pair < end_pair) {
+            pm = pair_map<C>(p, pair);
+            const int tok = q_tok_map(pm);
+            if (freq_lane<C>(t)) {
+                qpos = C::kQnr ? load_pos(p, tok) : load_postmix_pos(p, tok);
+            }
+            if (t == 0) {
+                const int row = C::kQnr ? tok : tok * C::kHeads;
+                issue_q012<C>(maps, sm, row);
+                issue_q_r3<C>(maps, sm, row);
             }
         }
-    };
-    if constexpr (C::kPostmix) {
-        more = cur.left > 0;
-        if (more && freq_lane<C>(t)) {
-            const int tok = q_tok_map(pair_map<C>(p, cur.pair));
-            qpos = C::kQnr ? load_pos(p, tok) : load_postmix_pos(p, tok);
-        }
-    } else {
-        more = cur.next<C>(p, sm.unit_lens, u);
-        next_pos(more, u);
-    }
-    if constexpr (kQst) {
-        if (more && t == 0) {
-            const int row = q_row(u);
-            issue_q<C>(maps, sm, row, 0);
-            issue_q<C>(maps, sm, row, 1);
-        }
-    }
-    for (; more || unit > 0; ++unit) {
-        Unit nxt;
-        bool more_n = false;
-        const bool cur_more = more;
-        if (cur_more) {
-            // Unit u's Q loads while the previous unit runs.
-            uint4 qv[C::kQVecs];
-            if constexpr (C::kQnr) {
-                if (freq_lane<C>(t))
-                    load_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
-            } else if constexpr (C::kPostmix) {
-                if (freq_lane<C>(t))
-                    load_postmix_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
-            }
-            // A lone token's CTA 1 loads the valid token to balance Q barriers.
-            if constexpr (kQst) {
-                fetch_q2<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
-                more_n = cur.next<C>(p, sm.unit_lens, nxt);
-                if (more_n && t == 0) {
-                    const int nrow = q_row(nxt);
-                    issue_q<C>(maps, sm, nrow, 0);
-                    issue_q<C>(maps, sm, nrow, 1);
+        for (int unit = 0; pair < end_pair || unit > 0; ++unit) {
+            const bool cur_more = pair < end_pair;
+            PairMap nxt_pm = {0, false};
+            int next_row = 0;
+            bool has_next = false;
+            if (cur_more) {
+                uint4 qv[C::kQVecs];
+                if constexpr (C::kQnr) {
+                    if (freq_lane<C>(t))
+                        load_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
+                } else {
+                    if (freq_lane<C>(t))
+                        load_postmix_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
                 }
-                next_pos(more_n, nxt);
-            } else if constexpr (C::kPostmix) {
-                int pm_row = 0;
-                if (t == 0) {
-                    const int tok = q_tok_map(pair_map<C>(p, cur.pair));
-                    pm_row = C::kQnr ? tok : tok * C::kHeads;
-                    issue_q_pm<C>(maps, sm, pm_row, 0);
-                    issue_q_pm<C>(maps, sm, pm_row, 1);
+                fetch_q4<C>(sm, unit, t, qv);
+                if constexpr (C::kQnr) {
+                    qo_norm_rope<C>(p, sm, t, unit % 2, qv);
+                } else {
+                    if (freq_lane<C>(t))
+                        asm volatile("cp.async.wait_all;" ::: "memory");
+                    qo_sync_after<C>(xor_words(qv, C::kQVecs));
                 }
-                fetch_q_db_read<C>(maps, sm, pm_row, t, qv);
-            } else {
-                fetch_q<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
-            }
-            if constexpr (C::kQnr) {
-                qo_norm_rope<C>(p, sm, t, unit % 2, qv);
-            } else if constexpr (C::kPostmix) {
-                if (freq_lane<C>(t))
-                    asm volatile("cp.async.wait_all;" ::: "memory");
-                cutlass::arch::fence_view_async_shared();
-                qo_sync_after<C>(
-                    xor_words(qv + (C::kQoRounds - 1) * C::kChunksPerBox,
-                              C::kChunksPerBox));
+                if (unit > 0) {
+                    qo_wait<C>(&sm.q_empty, (unit - 1) & 1, t);
+                    tcgen05_after_thread_sync();
+                }
+                store_q<C>(sm, lane_base, t, qv);
+                ++pair;
+                has_next = pair < end_pair;
+                if (has_next) {
+                    nxt_pm = pair_map<C>(p, pair);
+                    const int ntok = q_tok_map(nxt_pm);
+                    if (t == 0) {
+                        next_row = C::kQnr ? ntok : ntok * C::kHeads;
+                        issue_q012<C>(maps, sm, next_row);
+                        if (unit == 0) issue_q_r3<C>(maps, sm, next_row);
+                    }
+                    if (freq_lane<C>(t)) {
+                        qpos = C::kQnr ? load_pos(p, ntok)
+                                       : load_postmix_pos(p, ntok);
+                    }
+                }
             }
             if (unit > 0) {
-                qo_wait<C>(&sm.q_empty, (unit - 1) & 1, t);
+                const int b = (unit - 1) % 2;
+                cutlass::arch::ClusterBarrier::wait(&sm.ml_full[b],
+                                                    ((unit - 1) / 2) & 1);
+                const float2 own = sm.ml[b][t], other = sm.ml[b][t ^ C::kHeads];
+                __syncwarp();
+                if (t % C::kWarp == 0)
+                    cutlass::arch::ClusterBarrier::arrive(&sm.ml_empty[b]);
+                const float m = own.x, sum = own.y + other.y;
+                const bool lone = cta == 1 && !prev_pm.has_b;
+                const float scale =
+                    sum > 0.0f ? 1.0f / (sum + exp2f(sink_log2 - m)) : 0.0f;
+                cutlass::arch::ClusterBarrier::wait(&sm.o_full, (unit - 1) & 1);
                 tcgen05_after_thread_sync();
+                store_out_rows<C>(p, maps, sm, prev_pm.a, prev_pm.has_b, cta,
+                                  lane_base, t, b, scale, !lone, has_next,
+                                  next_row);
             }
-            store_q<C>(sm, lane_base, t, qv);
-            if constexpr (C::kPostmix) {
-                // Resolve current unit & next qpos after store_q (qv dead,
-                // qk_warp running, before store_o STGs).
-                cur.next<C>(p, sm.unit_lens, u);
-                if (cur.left > 0 && freq_lane<C>(t)) {
-                    const int ntok = q_tok_map(pair_map<C>(p, cur.pair));
-                    qpos =
-                        C::kQnr ? load_pos(p, ntok) : load_postmix_pos(p, ntok);
+            if (!cur_more) break;
+            prev_pm = pm;
+            pm = nxt_pm;
+        }
+    } else {
+        UnitCursor cur = start_cursor<C>(p, sm);
+        Unit u, prev;
+        bool more = false;
+        int unit = 0;
+        constexpr bool kQst = C::kQst;
+        const auto q_tok = [&](const Unit& v) {
+            return v.g.a + (cta == 1 && !v.g.has_b ? 0 : cta);
+        };
+        // The TMA row of a unit's Q (kQnr: the token, for the 3D map).
+        const auto q_row = [&](const Unit& v) {
+            return C::kQnr ? q_tok(v) : q_tok(v) * C::kHeads;
+        };
+        int qpos = 0;
+        const auto next_pos = [&](bool known, const Unit& v) {
+            if constexpr (C::kQnr || C::kPostmix) {
+                if (known && freq_lane<C>(t)) {
+                    qpos = C::kQnr ? load_pos(p, q_tok(v))
+                                   : load_postmix_pos(p, q_tok(v));
                 }
             }
-        }
-        if (unit > 0) {
-            store_o<C>(p, maps, sm, prev, unit - 1, cta, cluster, lane_base, t,
-                       sink_log2);
-        }
-        if (!cur_more) break;
-        prev = u;
-        if constexpr (kQst) {
-            more = more_n;
-            if (more) u = nxt;
-        } else if constexpr (C::kPostmix) {
+        };
+        if constexpr (C::kPostmix) {
             more = cur.left > 0;
+            if (more && freq_lane<C>(t)) {
+                const int tok = q_tok_map(pair_map<C>(p, cur.pair));
+                qpos = C::kQnr ? load_pos(p, tok) : load_postmix_pos(p, tok);
+            }
         } else {
             more = cur.next<C>(p, sm.unit_lens, u);
             next_pos(more, u);
+        }
+        if constexpr (kQst) {
+            if (more && t == 0) {
+                const int row = q_row(u);
+                issue_q<C>(maps, sm, row, 0);
+                issue_q<C>(maps, sm, row, 1);
+            }
+        }
+        for (; more || unit > 0; ++unit) {
+            Unit nxt;
+            bool more_n = false;
+            const bool cur_more = more;
+            if (cur_more) {
+                // Unit u's Q loads while the previous unit runs.
+                uint4 qv[C::kQVecs];
+                if constexpr (C::kQnr) {
+                    if (freq_lane<C>(t))
+                        load_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
+                } else if constexpr (C::kPostmix) {
+                    if (freq_lane<C>(t))
+                        load_postmix_freqs<C>(p, sm.qfreq[unit % 2], qpos, t);
+                }
+                // A lone token's CTA 1 loads the valid token to balance Q
+                // barriers.
+                if constexpr (kQst) {
+                    fetch_q2<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
+                    more_n = cur.next<C>(p, sm.unit_lens, nxt);
+                    if (more_n && t == 0) {
+                        const int nrow = q_row(nxt);
+                        issue_q<C>(maps, sm, nrow, 0);
+                        issue_q<C>(maps, sm, nrow, 1);
+                    }
+                    next_pos(more_n, nxt);
+                } else if constexpr (C::kPostmix) {
+                    int pm_row = 0;
+                    if (t == 0) {
+                        const int tok = q_tok_map(pair_map<C>(p, cur.pair));
+                        pm_row = C::kQnr ? tok : tok * C::kHeads;
+                        issue_q_pm<C>(maps, sm, pm_row, 0);
+                        issue_q_pm<C>(maps, sm, pm_row, 1);
+                    }
+                    fetch_q_db_read<C>(maps, sm, pm_row, t, qv);
+                } else {
+                    fetch_q<C>(maps, sm, t == 0 ? q_row(u) : 0, t, qv);
+                }
+                if constexpr (C::kQnr) {
+                    qo_norm_rope<C>(p, sm, t, unit % 2, qv);
+                } else if constexpr (C::kPostmix) {
+                    if (freq_lane<C>(t))
+                        asm volatile("cp.async.wait_all;" ::: "memory");
+                    cutlass::arch::fence_view_async_shared();
+                    qo_sync_after<C>(
+                        xor_words(qv + (C::kQoRounds - 1) * C::kChunksPerBox,
+                                  C::kChunksPerBox));
+                }
+                if (unit > 0) {
+                    qo_wait<C>(&sm.q_empty, (unit - 1) & 1, t);
+                    tcgen05_after_thread_sync();
+                }
+                store_q<C>(sm, lane_base, t, qv);
+                if constexpr (C::kPostmix) {
+                    // Resolve current unit & next qpos after store_q (qv dead,
+                    // qk_warp running, before store_o STGs).
+                    cur.next<C>(p, sm.unit_lens, u);
+                    if (cur.left > 0 && freq_lane<C>(t)) {
+                        const int ntok = q_tok_map(pair_map<C>(p, cur.pair));
+                        qpos = C::kQnr ? load_pos(p, ntok)
+                                       : load_postmix_pos(p, ntok);
+                    }
+                }
+            }
+            if (unit > 0) {
+                store_o<C>(p, maps, sm, prev, unit - 1, cta, cluster, lane_base,
+                           t, sink_log2);
+            }
+            if (!cur_more) break;
+            prev = u;
+            if constexpr (kQst) {
+                more = more_n;
+                if (more) u = nxt;
+            } else if constexpr (C::kPostmix) {
+                more = cur.left > 0;
+            } else {
+                more = cur.next<C>(p, sm.unit_lens, u);
+                next_pos(more, u);
+            }
         }
     }
     if constexpr (C::kPostmix) {

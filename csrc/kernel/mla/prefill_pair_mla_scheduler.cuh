@@ -109,10 +109,13 @@ CUTE_DEVICE int range_lo(int c, int total, int clusters) {
 
 template <class C>
 CUTE_DEVICE int pair_cost(int n) {
-    return C::kQst
-               ? PairSchedTraits::kTileCost * n + PairSchedTraits::kPairFixQst
-               : max(PairSchedTraits::kTileCost * n,
-                     PairSchedTraits::kPairFix + n);
+    if constexpr (C::kQst && C::kPostmix) {
+        return PairSchedTraits::kTileCost * n +
+               PairSchedTraits::kPairFixPostmixQst;
+    } else {
+        return max(PairSchedTraits::kTileCost * n,
+                   PairSchedTraits::kPairFix + n);
+    }
 }
 
 // Clusters to schedule; the rest get an empty range and exit.
@@ -281,7 +284,8 @@ CUTE_DEVICE void find_range(const PairMlaParams& p, typename C::Smem& sm,
     const int hi = sm.bound[min(cluster + 1, sched)];
     const int empty = int(threadIdx.x) < sched &&
                       sm.bound[threadIdx.x + 1] <= sm.bound[threadIdx.x];
-    if (sum > 0 && pre <= lo && lo < pre + sum) {
+    const int pre0 = pre;
+    if (lo < hi && sum > 0 && pre <= lo && lo < pre + sum) {
         for (int q = first;; ++q) {
             const int w = pair_geom<C>(p, q, load_lens<C>(p, q)).n_tiles;
             if (lo < pre + w) {
@@ -294,9 +298,26 @@ CUTE_DEVICE void find_range(const PairMlaParams& p, typename C::Smem& sm,
             pre += w;
         }
     }
+    if constexpr (C::kQst && C::kPostmix) {
+        if (lo < hi) {
+            if (hi == total) {
+                if (threadIdx.x == 0) sm.end_pair = pairs;
+            } else if (sum > 0 && pre0 <= hi && hi < pre0 + sum) {
+                int pcur = pre0;
+                for (int q = first;; ++q) {
+                    if (hi <= pcur) {
+                        sm.end_pair = q;
+                        break;
+                    }
+                    pcur += pair_geom<C>(p, q, load_lens<C>(p, q)).n_tiles;
+                }
+            }
+        }
+    }
     if (threadIdx.x == 0 && lo == hi) {
         sm.start[0] = 0;
         sm.start[2] = 0;
+        if constexpr (C::kQst && C::kPostmix) sm.end_pair = 0;
     }
     const int any_empty = __syncthreads_or(empty);
     if (threadIdx.x == 0) sm.dense = !any_empty;
