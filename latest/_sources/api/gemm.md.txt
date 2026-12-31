@@ -14,6 +14,7 @@
    group_masked_gemm
    group_wise_quant
    low_latency_mma_gemm
+   nf12_gemm
    prefill_permute_to_masked_gemm
    rms_norm_quant
    sigmoid_gate_mul_group_quant
@@ -105,6 +106,17 @@
 .. currentmodule:: halops
 
 .. autofunction:: low_latency_mma_gemm
+```
+
+```{rst-class} api-entry
+```
+
+## nf12_gemm
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: nf12_gemm
 ```
 
 ```{rst-class} api-entry

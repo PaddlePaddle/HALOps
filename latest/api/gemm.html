@@ -213,6 +213,7 @@
 <li class="toctree-l1"><a class="reference internal" href="mhc.html">MHC</a></li>
 <li class="toctree-l1"><a class="reference internal" href="mla.html">MLA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="moe.html">MOE</a></li>
+<li class="toctree-l1"><a class="reference internal" href="ops.html">OPS</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Development</span></p>
 <ul>
@@ -287,13 +288,16 @@
 <tr class="row-even"><td><p><a class="reference internal" href="#halops.low_latency_mma_gemm" title="halops.low_latency_mma_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">low_latency_mma_gemm</span></code></a></p></td>
 <td><p>Low-latency W8A8-MXFP8 GEMM for decode-sized M (M &lt;= 16).</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.prefill_permute_to_masked_gemm" title="halops.prefill_permute_to_masked_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_permute_to_masked_gemm</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.nf12_gemm" title="halops.nf12_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">nf12_gemm</span></code></a></p></td>
+<td><p>Compute BF16 input [M, K] &#64; weight [N, K].T with a prepacked weight.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.prefill_permute_to_masked_gemm" title="halops.prefill_permute_to_masked_gemm"><code class="xref py py-obj docutils literal notranslate"><span class="pre">prefill_permute_to_masked_gemm</span></code></a></p></td>
 <td><p>Permute tokens into padded expert layout for masked GEMM.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#halops.rms_norm_quant" title="halops.rms_norm_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">rms_norm_quant</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#halops.rms_norm_quant" title="halops.rms_norm_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">rms_norm_quant</span></code></a></p></td>
 <td><p>RMSNorm fused with W8A8-MXFP8 quantization.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#halops.sigmoid_gate_mul_group_quant" title="halops.sigmoid_gate_mul_group_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">sigmoid_gate_mul_group_quant</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#halops.sigmoid_gate_mul_group_quant" title="halops.sigmoid_gate_mul_group_quant"><code class="xref py py-obj docutils literal notranslate"><span class="pre">sigmoid_gate_mul_group_quant</span></code></a></p></td>
 <td><p>Sigmoid gating fused with W8A8-MXFP8 quantization.</p></td>
 </tr>
 </tbody>
@@ -912,6 +916,32 @@ Not combinable with <code class="docutils literal notranslate"><span class="pre"
 </dd></dl>
 
 </section>
+<section class="api-entry" id="nf12-gemm">
+<h2>nf12_gemm<a class="headerlink" href="#nf12-gemm" title="Link to this heading">¶</a></h2>
+<dl class="py function">
+<dt class="sig sig-object py" id="halops.nf12_gemm">
+<span class="sig-name descname"><span class="pre">nf12_gemm</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">input</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">weight</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">output</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">sm_count</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">-1</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">use_pdl</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">block_m</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="headerlink" href="#halops.nf12_gemm" title="Link to this definition">¶</a></dt>
+<dd><p>Compute BF16 input [M, K] &#64; weight [N, K].T with a prepacked weight.</p>
+<p>Pass the result of nf12_pack as weight. All M use the NF12 kernel.
+Set block_m to 16, 32, 64, 128 or 256 to force the corresponding kernel.
+The kernel reads contiguous BF16 input and writes contiguous BF16 output
+[M, N] on the same CUDA device. An omitted output is allocated here.</p>
+<dl class="field-list simple">
+</dl>
+</dd></dl>
+
+</section>
 <section class="api-entry" id="prefill-permute-to-masked-gemm">
 <h2>prefill_permute_to_masked_gemm<a class="headerlink" href="#prefill-permute-to-masked-gemm" title="Link to this heading">¶</a></h2>
 <dl class="py function">
@@ -1153,6 +1183,7 @@ uint8 UE8M0 scales in row-major layout.</p>
 <li><a class="reference internal" href="#group-masked-gemm">group_masked_gemm</a></li>
 <li><a class="reference internal" href="#group-wise-quant">group_wise_quant</a></li>
 <li><a class="reference internal" href="#low-latency-mma-gemm">low_latency_mma_gemm</a></li>
+<li><a class="reference internal" href="#nf12-gemm">nf12_gemm</a></li>
 <li><a class="reference internal" href="#prefill-permute-to-masked-gemm">prefill_permute_to_masked_gemm</a></li>
 <li><a class="reference internal" href="#rms-norm-quant">rms_norm_quant</a></li>
 <li><a class="reference internal" href="#sigmoid-gate-mul-group-quant">sigmoid_gate_mul_group_quant</a></li>

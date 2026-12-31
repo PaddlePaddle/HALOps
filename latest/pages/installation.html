@@ -213,6 +213,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../api/mhc.html">MHC</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/mla.html">MLA</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../api/moe.html">MOE</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/ops.html">OPS</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Development</span></p>
 <ul>
@@ -332,6 +333,15 @@ python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </sp
 <span class="nb">print</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">output</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
 </pre></div>
 </div>
+<p>For NF12, pack the BF16 weight once before CUDA graph capture. N and K must be positive multiples of 8. Repack after any weight change.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">halops</span><span class="w"> </span><span class="kn">import</span> <span class="n">nf12_gemm</span><span class="p">,</span> <span class="n">nf12_pack</span>
+
+<span class="n">packed</span> <span class="o">=</span> <span class="n">nf12_pack</span><span class="p">(</span><span class="n">b</span><span class="p">)</span>
+<span class="n">nf12_gemm</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">packed</span><span class="p">,</span> <span class="n">output</span><span class="o">=</span><span class="n">output</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Passing <code class="docutils literal notranslate"><span class="pre">packed</span></code> as the weight uses NF12 for all M. You can release <code class="docutils literal notranslate"><span class="pre">b</span></code> after packing. The kernel restores exceptional groups from the packed tiles and overflow buffer, accumulates in FP32 and writes BF16. Use <code class="docutils literal notranslate"><span class="pre">packed.bits_per_weight</span></code> to check storage including padding and exceptions, or <code class="docutils literal notranslate"><span class="pre">halops.nf12_unpack(packed)</span></code> to recover the original BF16 weight.</p>
+<p>The caller selects the operator. For native BF16, keep the original weight and call <code class="docutils literal notranslate"><span class="pre">dense_gemm(a,</span> <span class="pre">b,</span> <span class="pre">None,</span> <span class="pre">None,</span> <span class="pre">output,</span> <span class="pre">mode=&quot;bf16&quot;)</span></code>.</p>
 </section>
 </section>
 </section>

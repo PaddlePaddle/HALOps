@@ -1,0 +1,45 @@
+# OPS
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autosummary::
+   :nosignatures:
+
+   Nf12Weight
+   nf12_pack
+   nf12_unpack
+```
+
+```{rst-class} api-entry
+```
+
+## Nf12Weight
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: Nf12Weight
+```
+
+```{rst-class} api-entry
+```
+
+## nf12_pack
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: nf12_pack
+```
+
+```{rst-class} api-entry
+```
+
+## nf12_unpack
+
+```{eval-rst}
+.. currentmodule:: halops
+
+.. autofunction:: nf12_unpack
+```
