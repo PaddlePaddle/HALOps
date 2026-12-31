@@ -47,7 +47,7 @@ def decode_wide_sparse_mla(
 
     Directly consumes a 656-byte FP8 KV cache (512 e4m3 nope + 4 fp32 group scales +
     64 bf16 rope) together with a BF16 (128 bf16) or FP8-packed (128 e4m3 + 1 fp32
-    scale = 132 B) low-rank auxiliary cache without materializing a wide BF16 copy.
+    scale) low-rank auxiliary cache without materializing a wide BF16 copy.
 
     Negative or out-of-range indices are skipped; a query with no valid keys yields 0.
 
@@ -58,9 +58,13 @@ def decode_wide_sparse_mla(
         kv_cache: Contiguous uint8 FP8 KV cache whose last dimension is ``656`` bytes
             (e.g., ``[N_kv, 656]`` or ``[pages, page_size, 1, 656]``).
         lowrank_cache: Auxiliary low-rank cache with matching ``N_kv`` rows:
-            either ``bfloat16`` with last dim ``128`` (16-byte aligned row stride),
-            or ``uint8`` / ``float8_e4m3fn`` with last dim ``>= 132`` bytes
-            (128 e4m3 elements followed by 1 fp32 scale).
+            either ``bfloat16`` with last dim ``128`` (16-byte aligned base pointer
+            and row stride), or ``uint8`` / ``float8_e4m3fn`` with last dim
+            ``>= 132`` bytes (128 e4m3 elements followed by 1 fp32 scale). Rows with
+            16-byte aligned base pointer and row stride ``>= 144`` bytes (e.g.
+            ``144`` bytes/row) use the optimized 16B-aligned decode path; 4-byte
+            aligned compact rows (e.g. ``132`` bytes/row) automatically dispatch to
+            the legacy compatibility path.
         indices: Contiguous int32 ``[T, K]`` KV slot indices.
         softmax_scale: Finite positive scale applied to ``Q K^T`` logits (not sink).
         topk_lengths: Optional contiguous int32 ``[T]`` valid key counts per token.
@@ -68,8 +72,9 @@ def decode_wide_sparse_mla(
         q_rope: Optional bfloat16 ``[T, 64, 64]`` rotary query slice.
         out: Optional contiguous bfloat16 ``[T, 64, 640]`` output buffer.
         use_pdl: Enable Programmatic Dependent Launch (on by default).
-        evict_first: Optional L2 cache hint override for KV TMA gathers. Defaults to
-            ``True`` when ``T <= 128`` and ``False`` otherwise.
+        evict_first: Optional L2 cache hint override for KV gathers. Defaults to
+            ``False`` on the 16B-aligned decode path and ``T <= 128`` on the legacy
+            132B compatibility path.
         l2_swizzle: Enable wave-round-robin token swizzle for multi-token batches
             (improves L2 reuse across speculative verify tokens).
         max_ctas: Optional CTA cap (``0`` uses the built-in exact-split heuristic).
@@ -78,8 +83,9 @@ def decode_wide_sparse_mla(
         Contiguous bfloat16 tensor of shape ``[T, 64, 640]`` (or ``out`` if provided).
 
     Note:
-        The first call on a device allocates a persistent split-KV workspace (~25 MB)
-        that is reused across CUDA graph captures and replays.
+        When split-KV is active, the temporary accumulation workspace is allocated
+        through PyTorch's CUDA caching allocator (compatible with multi-stream
+        execution and CUDA graph capture/replay).
     """
     return halops_kernel.decode_wide_sparse_mla(
         q,
@@ -159,7 +165,7 @@ def gather_unpack_lowrank_128(
     lowrank_buf: torch.Tensor,
     row_map: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Gather and unpack 128-dim FP8 (132 B/row) or BF16 low-rank rows to BF16.
+    """Gather and unpack 128-dim FP8 (132/144 B/row) or BF16 low-rank rows to BF16.
 
     Args:
         lowrank_buf: Source low-rank buffer on CUDA (``>= 2D``, contiguous last dim):
