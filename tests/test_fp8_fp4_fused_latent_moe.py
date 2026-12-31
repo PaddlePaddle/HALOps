@@ -19,6 +19,7 @@ import torch.distributed as dist
 import halops
 from halops.moe import fused_latent_moe
 from dsl.moe.fused_latent_moe.heuristics import (
+    get_block_m_for_fused_latent_moe,
     get_ring_tokens,
     num_max_live_pool_blocks,
 )
@@ -154,3 +155,35 @@ def test_mxfp8_rejects_unaligned_width():
         fused_latent_moe.quantize_mxfp8_for_fused_latent_moe(
             torch.ones((2, 96), dtype=torch.bfloat16)
         )
+
+
+@pytest.mark.parametrize(
+    ("experts", "topk", "tokens", "shared_mxfp8", "expected_bm"),
+    [
+        (512, 10, 0, True, 128),
+        (512, 10, 32, True, 48),
+        (512, 10, 64, True, 48),
+        (512, 10, 96, True, 48),
+        (512, 10, 128, True, 48),
+        (512, 10, 160, True, 64),
+        (512, 10, 192, True, 64),
+        (512, 10, 256, True, 96),
+        (512, 10, 320, True, 96),
+        (512, 10, 384, True, 96),
+        (512, 10, 512, True, 96),
+        (512, 10, 768, True, 128),
+        (512, 8, 160, True, 48),
+        (512, 8, 192, True, 64),
+        (512, 8, 256, True, 64),
+        (512, 8, 320, True, 96),
+        (512, 8, 384, True, 96),
+        (512, 8, 512, True, 96),
+        (32, 10, 512, False, 240),
+        (32, 10, 512, True, 192),
+    ],
+)
+def test_routed_block_m_heuristic(experts, topk, tokens, shared_mxfp8, expected_bm):
+    bm = get_block_m_for_fused_latent_moe(
+        4, experts, 1024, tokens, topk, shared_mxfp8=shared_mxfp8
+    )
+    assert bm == expected_bm
