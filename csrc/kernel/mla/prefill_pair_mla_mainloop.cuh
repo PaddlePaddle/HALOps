@@ -137,6 +137,40 @@ CUTE_DEVICE float2 e4m3x2_to_float2(uint16_t h) {
     return make_float2(bf16_lo(bf), bf16_hi(bf));
 }
 
+// Fast FP32x2 2^x via degree-3 minimax polynomial on [-0.5, 0.5] with c0 = 1.0f
+// exact (max rel err 1.23e-4 on [-125, 8], exact +0.0f for x <= -127 / -INF).
+// Executes on FMA2 + ALU pipes (0 SFU/MUFU instructions) to run in parallel
+// with MUFU.EX2 on SM100.
+CUTE_DEVICE float2 exp2_poly_f32x2(float2 x) {
+    const float2 xc = make_float2(fmaxf(x.x, -127.0f), fmaxf(x.y, -127.0f));
+    const float2 magic = make_float2(12582912.0f, 12582912.0f);
+    const float2 neg_magic = make_float2(-12582912.0f, -12582912.0f);
+    float2 z, r, f;
+    asm("add.rn.f32x2 %0, %1, %2;"
+        : "=l"(reinterpret_cast<uint64_t&>(z))
+        : "l"(reinterpret_cast<const uint64_t&>(xc)),
+          "l"(reinterpret_cast<const uint64_t&>(magic)));
+    asm("add.rn.f32x2 %0, %1, %2;"
+        : "=l"(reinterpret_cast<uint64_t&>(r))
+        : "l"(reinterpret_cast<const uint64_t&>(z)),
+          "l"(reinterpret_cast<const uint64_t&>(neg_magic)));
+    asm("sub.rn.f32x2 %0, %1, %2;"
+        : "=l"(reinterpret_cast<uint64_t&>(f))
+        : "l"(reinterpret_cast<const uint64_t&>(xc)),
+          "l"(reinterpret_cast<const uint64_t&>(r)));
+    const float2 c3 = make_float2(0.055505109f, 0.055505109f);
+    const float2 c2 = make_float2(0.242126507f, 0.242126507f);
+    const float2 c1 = make_float2(0.693147181f, 0.693147181f);
+    const float2 c0 = make_float2(1.0f, 1.0f);
+    float2 p = __ffma2_rn(c3, f, c2);
+    p = __ffma2_rn(p, f, c1);
+    p = __ffma2_rn(p, f, c0);
+    const uint32_t ex = uint32_t(__float_as_int(z.x)) << 23;
+    const uint32_t ey = uint32_t(__float_as_int(z.y)) << 23;
+    return make_float2(__int_as_float(uint32_t(__float_as_int(p.x)) + ex),
+                       __int_as_float(uint32_t(__float_as_int(p.y)) + ey));
+}
+
 CUTE_DEVICE uint4 scale_bf16_u4(const uint4& x, nv_bfloat162 s2) {
     const nv_bfloat162 a0 =
         __hmul2(reinterpret_cast<const nv_bfloat162&>(x.x), s2);
@@ -634,7 +668,9 @@ CUTE_DEVICE void softmax_tile(const PairMlaParams& p, typename C::Smem& sm,
             const float2 x0 = __ffma2_rn(own2[c / 2], scale2, neg_m);
             const float2 x1 = __ffma2_rn(own2[c / 2 + 1], scale2, neg_m);
             const float2 e0 = make_float2(exp2f(x0.x), exp2f(x0.y));
-            const float2 e1 = make_float2(exp2f(x1.x), exp2f(x1.y));
+            const float2 e1 = (c < 24)
+                                  ? exp2_poly_f32x2(x1)
+                                  : make_float2(exp2f(x1.x), exp2f(x1.y));
             const uint16_t lo = f32x2_to_e4m3x2(e0.x, e0.y);
             const uint16_t hi = f32x2_to_e4m3x2(e1.x, e1.y);
             pk[c / 4] = uint32_t(lo) | (uint32_t(hi) << 16);
