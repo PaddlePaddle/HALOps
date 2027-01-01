@@ -307,8 +307,8 @@ struct WideF8Config {
     static constexpr int kRawZGroupStride =
         WideMlaDims::kRawZGroupSmemStride;                                 // 640
 
-    static constexpr int kPExpOffset = 2;
-    static constexpr float kLazyThreshold = 6.0f;
+    static constexpr int kPExpOffset = 6;
+    static constexpr float kLazyThreshold = 2.0f;
     static constexpr int kEMin = -15;
     static constexpr int kEMax = 24;
 
@@ -1624,10 +1624,8 @@ __global__ void __launch_bounds__(WideF8Config::kNumThreads, 1, 1)
                                 (r & 3) * kRawZRowBytes;
                             z_fp8_q[i] =
                                 *reinterpret_cast<const uint4*>(zr + chunk * 16);
-                            const float raw_z_sc =
+                            z_fp8_sc[i] =
                                 *reinterpret_cast<const float*>(zr + kDimR);
-                            z_fp8_sc[i] = __bfloat162float(
-                                __float2bfloat16_rn(raw_z_sc));
                         }
                     } else {
                         const uint8_t* z_buf = smem.raw_z.buf[zst];
