@@ -197,13 +197,6 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     BiasPipeline bias_pipeline(shared_storage.bias_pipeline,
                                bias_pipeline_params);
 
-    // The CTA/cluster sync below publishes tmem_base_ptr.
-    TmemAllocator tmem_allocator{};
-    if (warp_idx == KernelTraits::KMmaWarpId) {
-        tmem_allocator.allocate(KernelTraits::KTmemColumns,
-                                &shared_storage.tmem_base_ptr);
-    }
-
     if constexpr (KernelTraits::KUsePdl) {
         pdl_wait();
     }
@@ -218,11 +211,23 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         }
     }
 
+    // Synchronize peer CTAs after pdl_wait() and barrier initialization before
+    // issuing 2-CTA TMEM allocation, which coordinates via cluster SMEM.
     if constexpr (KClusterNum > 1) {
         cute::cluster_sync();
     } else {
         __syncthreads();
     }
+
+    // The CTA sync below publishes tmem_base_ptr to all warps in this CTA.
+    TmemAllocator tmem_allocator{};
+    if (warp_idx == KernelTraits::KMmaWarpId) {
+        __syncwarp();
+        tmem_allocator.allocate(KernelTraits::KTmemColumns,
+                                &shared_storage.tmem_base_ptr);
+        __syncwarp();
+    }
+    __syncthreads();
     TmemStorage tmem_storage = main_loop.init_tmem_tensors();
 
     // The AB load warp does not use TMEM.
@@ -289,6 +294,7 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     }
 
     if (warp_idx == KernelTraits::KMmaWarpId) {
+        __syncwarp();
         tmem_allocator.release_allocation_lock();
         tmem_allocator.free(shared_storage.tmem_base_ptr,
                             KernelTraits::KTmemColumns);
