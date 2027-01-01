@@ -119,7 +119,9 @@ nf12_gemm(a, packed, output=output)
 
 Passing `packed` as the weight uses NF12 for all M. You can release `b` after packing. The kernel restores exceptional groups from the packed tiles and overflow buffer, accumulates in FP32 and writes BF16. Use `packed.bits_per_weight` to check storage including padding and exceptions, or `halops.nf12_unpack(packed)` to recover the original BF16 weight.
 
-The caller selects the operator. For native BF16, keep the original weight and call `dense_gemm(a, b, None, None, output, mode="bf16")`.
+With both copies resident, call `dense_gemm(a, b, None, None, output, mode="bf16", packed_weight=packed)` to enable native selection. Without a packed copy, BF16 uses Dense. For planning, `halops.select_bf16_gemm(M, N, K, sm_count=sms, escape_rate=packed.escape_rate)` returns `"dense"` or `"nf12"`. Set `sms` to the number of SMs in use.
+
+On 152 SMs, the [benchmarked shapes](benchmark/configs/gemm/dense_bf16_nf12.yaml) favor NF12 for ErnieLite `(M, 32768, 1024)` at M of 64 or 128 with at most 0.3% escaped groups, and EB5 TP4 LM head `(M, 50304, 4096)` at M of 64, 128 or 256 with at most 5% escaped groups. Other shapes prefer Dense. NF12 also covers [shapes outside Dense alignment constraints](benchmark/configs/gemm/dense_bf16_nf12_tail.yaml).
 
 ## Roadmap
 

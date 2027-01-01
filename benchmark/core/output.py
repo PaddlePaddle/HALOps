@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 import csv
+import math
 import os
 from dataclasses import asdict, dataclass
 from core.metrics import BenchmarkMetrics
@@ -356,7 +357,7 @@ def format_row_str(
         values += [mismatch_str, status]
         return _FAIL_FMT.format(*values)
     _ROW_FMT = (
-        "{:<20} {:>10.3f} {:>8.3f} {:>7.2f}x {:>8.2f} {:>8.3f} {:>6.1f}% "
+        "{:<20} {:>10.3f} {:>8.3f} {:>8} {:>8.2f} {:>8.3f} {:>6.1f}% "
         "{:>11.1f}% {:>10.3f} "
         + ("{:>10.3f} " if include_dispatch else "")
         + "{:>10} {:>8}"
@@ -366,7 +367,7 @@ def format_row_str(
         backend + tag,
         median_us,
         std_us,
-        speedup,
+        "-" if math.isnan(speedup) else f"{speedup:.2f}x",
         tflops,
         tb_per_sec,
         bw_pct,

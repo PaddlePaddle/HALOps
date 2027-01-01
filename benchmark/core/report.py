@@ -551,8 +551,10 @@ def generate_report(
 
     # Summary tables after the detail tables. Keep these as the final report
     # section; per-row mismatch/status are already shown in the detail tables.
-    lines += _speedup_summary(df, sorted_keys, group_keys)
-    lines += _backend_summary(df, sorted_keys, group_keys)
+    # A standalone backend may have timings but no comparable baseline.
+    if "speedup" in df.columns and df["speedup"].notna().any():
+        lines += _speedup_summary(df, sorted_keys, group_keys)
+        lines += _backend_summary(df, sorted_keys, group_keys)
 
     content = "\n".join(lines) + "\n"
     prefix = f"{ts}_" if ts else ""

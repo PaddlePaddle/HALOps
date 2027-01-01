@@ -359,19 +359,23 @@ using TileLauncher = void (*)(GemmParams&, const GemmShape&, cudaStream_t);
 
 // Predicated N tails require 64/32 alignment.
 // SwapAB exchanges the output M/N divisibility rules.
-inline void CheckBF16TileShape(const char* what, const TileSpec& t, int m,
-                               int n, int k) {
+constexpr std::array<int, 3> BF16TileAlignment(const TileSpec& t) {
     const int n_mod =
         t.force_ntail ? 64
                       : (((t.block_n & (t.block_n - 1)) != 0) ? 32 : t.block_n);
-    const int m_div = t.swap_ab ? t.block_n : t.block_m;
-    const int n_div = t.swap_ab ? t.block_m : n_mod;
+    return {t.swap_ab ? t.block_n : t.block_m, t.swap_ab ? t.block_m : n_mod,
+            t.block_k};
+}
+
+inline void CheckBF16TileShape(const char* what, const TileSpec& t, int m,
+                               int n, int k) {
+    const auto [m_div, n_div, k_div] = BF16TileAlignment(t);
     TORCH_CHECK(m % m_div == 0, what, " requires M to be divisible by ", m_div,
                 ", got ", m);
     TORCH_CHECK(n % n_div == 0, what, " requires N to be divisible by ", n_div,
                 ", got ", n);
-    TORCH_CHECK(k % t.block_k == 0, what, " requires K to be divisible by ",
-                t.block_k, ", got ", k);
+    TORCH_CHECK(k % k_div == 0, what, " requires K to be divisible by ", k_div,
+                ", got ", k);
 }
 
 template <MmaKind Kind, KernelMode Mode, class Candidates, std::size_t I,
@@ -812,6 +816,29 @@ inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
         return SelectThinMTile(m, n, k, target);
     }
     return SelectSwapABTile(m, n, k, target);
+}
+
+// Both weight formats are available. Only prefer NF12 on measured wins
+// with low enough escape rates, or when the native Dense tile cannot run.
+inline bool UseNf12(int m, int n, int k, int sm_count, double escape_rate) {
+    TORCH_CHECK_VALUE(m >= 0 && n > 0 && k > 0 && n % 8 == 0 && k % 8 == 0,
+                      "expected M >= 0 and positive N, K divisible by 8");
+    TORCH_CHECK_VALUE(sm_count > 0 && escape_rate >= 0 && escape_rate <= 1,
+                      "expected positive sm_count and escape_rate in [0, 1]");
+    if (m == 0) return true;
+    if (sm_count == 152) {
+        // ErnieLite q_b_proj and the EB5 TP4 LM head, respectively.
+        if (n == 32768 && k == 1024 && (m == 64 || m == 128) &&
+            escape_rate <= 0.003)
+            return true;
+        if (n == 50304 && k == 4096 && (m == 64 || m == 128 || m == 256) &&
+            escape_rate <= 0.05)
+            return true;
+    }
+    const int pick = SelectBF16Cfg(m, n, k, sm_count);
+    if (pick < 0) return true;
+    const auto [dm, dn, dk] = BF16TileAlignment(kBF16Tiles[pick]);
+    return m % dm != 0 || n % dn != 0 || k % dk != 0;
 }
 
 enum ContiguousTile : int {

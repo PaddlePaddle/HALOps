@@ -14,6 +14,8 @@
 
 #include <torch/extension.h>
 
+#include <tuple>
+
 #include "kernel/gemm/epilogue_op.h"
 
 namespace halops {
@@ -70,20 +72,24 @@ void DecoderAttention(
     const int kv_head_num, const int head_dim, const int max_seq_k,
     const int mtp_steps, const std::string& cache_quant_type_str);
 
-void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const std::optional<torch::Tensor>& sfa,
-               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
-               const std::optional<torch::Tensor>& bias,
-               const std::optional<torch::Tensor>& alpha, const int sm_count,
-               const std::string& mode, const bool use_pdl,
-               const EpilogueOp epilogue,
-               const std::optional<torch::Tensor>& output_sf,
-               const double situ_beta,
-               const std::optional<double> situ_linear_beta);
+void DenseGemm(
+    const torch::Tensor& input, const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& sfa,
+    const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+    const std::optional<torch::Tensor>& bias,
+    const std::optional<torch::Tensor>& alpha, const int sm_count,
+    const std::string& mode, const bool use_pdl, const EpilogueOp epilogue,
+    const std::optional<torch::Tensor>& output_sf, const double situ_beta,
+    const std::optional<double> situ_linear_beta,
+    const std::optional<
+        std::tuple<torch::Tensor, torch::Tensor, float, double>>& nf12);
 
 void Nf12Gemm(const torch::Tensor& input, const torch::Tensor& tiles,
               const torch::Tensor& escapes, torch::Tensor& output, float alpha,
               int sm_count, bool use_pdl, int block_m);
+
+const char* SelectBF16Gemm(int m, int n, int k, int sm_count,
+                           double escape_rate);
 
 void GroupMaskedGemm(const torch::Tensor& input, const torch::Tensor& weight,
                      const std::optional<torch::Tensor>& sfa,
@@ -373,7 +379,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("use_pdl") = true,
           py::arg("epilogue") = halops::EpilogueOp::Identity,
           py::arg("output_sf") = py::none(), py::arg("situ_beta"),
-          py::arg("situ_linear_beta"));
+          py::arg("situ_linear_beta"), py::arg("nf12") = py::none());
+    m.def("select_bf16_gemm", &halops::SelectBF16Gemm, py::arg("m"),
+          py::arg("n"), py::arg("k"), py::kw_only(), py::arg("sm_count") = 152,
+          py::arg("escape_rate") = 0.0);
     m.def("nf12_gemm", &halops::Nf12Gemm, py::arg("input"), py::arg("tiles"),
           py::arg("escapes"), py::arg("output"), py::arg("alpha"),
           py::arg("sm_count") = -1, py::arg("use_pdl") = true,

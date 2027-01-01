@@ -105,6 +105,8 @@
 
 - `mode`（默认 `w8a8-mxfp8`）：支持 `w8a8-mxfp8`、`w4a4-nvfp4` 与原生 BF16 `bf16`（kernel 与 `group_wise_quant` 也支持 `w4a4-mxfp4`，但 benchmark 暂未生成对应的量化输入）。`bf16` 模式下不生成量化输入，`sfa`/`sfb` 为 `None`，且要求 `K` 为 `64` 的倍数。
 - `sm_count`（默认 `-1`）：`-1` 表示不限制 SM 数量。
+- `mode: bf16` 时，`halops` 测原生 Dense，`halops(nf12)` 在计时前打包并固定使用 NF12。带宽按等价 BF16 输入输出字节数计算。见 [双路径对比](../configs/gemm/dense_bf16_nf12.yaml) 和 [仅 NF12 支持的形状](../configs/gemm/dense_bf16_nf12_tail.yaml)。
+- BF16 可指定 `weight_std`，按给定标准差生成 FP32 正态权重后转 BF16。此时 `seed`（默认 2026）固定权重，各后端使用相同输入。省略 `weight_std` 时沿用原有的 BF16 随机输入。
 
 ### `batch_gemm`
 

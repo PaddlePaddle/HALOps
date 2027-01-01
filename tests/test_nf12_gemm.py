@@ -19,7 +19,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from halops import nf12_gemm, nf12_pack, nf12_unpack
+from halops import dense_gemm, nf12_gemm, nf12_pack, nf12_unpack
 
 # ErnieLite BF16 dense projections, including N smaller than a cluster, an
 # incomplete N tile, a full multi-CTA grid and a larger M.
@@ -249,19 +249,89 @@ def test_nf12_packed_only(shape):
     assert torch.equal(nf12_gemm(x, packed), expected)
 
 
-def test_nf12_cuda_graph():
-    m, n, k = DECODE
+@pytest.mark.parametrize("m", [64, 256])
+def test_nf12_dense_selection(m):
+    n, k = 32768, 1024
+    w = torch.full((n, k), 2.0**-8, device="cuda", dtype=torch.bfloat16)
+    packed = nf12_pack(w, scale=0)
+    x = torch.eye(m, k, device=w.device, dtype=w.dtype)
+    out = w.new_empty((m, n))
+    dense_gemm(x, w, None, None, out, mode="bf16")
+    assert torch.equal(out, w[:, :m].T)
+    # Only the NF12 path inspects packed tile dimensions. This distinguishes
+    # the launches even when both valid kernels return identical BF16 values.
+    bad = replace(packed, tiles=packed.tiles[:-1])
+    if (
+        m == 64
+        and torch.cuda.get_device_properties(w.device).multi_processor_count == 152
+    ):
+        with pytest.raises(RuntimeError, match="packed tiles"):
+            dense_gemm(x, w, None, None, out, mode="bf16", packed_weight=bad)
+    else:
+        out.zero_()
+        dense_gemm(x, w, None, None, out, mode="bf16", packed_weight=bad)
+        assert torch.equal(out, w[:, :m].T)
+
+
+@pytest.mark.parametrize("m", [0, 17])
+def test_nf12_dense_tail(m):
+    w = _weight((m, 200, 72), "cuda")
+    x = torch.eye(m, 72, device=w.device, dtype=w.dtype)
+    out = w.new_empty((m, 200))
+    dense_gemm(
+        x,
+        w,
+        None,
+        None,
+        out,
+        mode="bf16",
+        packed_weight=nf12_pack(w, scale=3),
+        use_pdl=False,
+    )
+    assert torch.equal(out, w[:, :m].T)
+
+
+def test_nf12_dense_invalid_inputs():
     w = _weight(DECODE, "cuda")
+    packed = nf12_pack(w)
+    x = w[:64]
+    out = w.new_empty((len(x), len(w)))
+    with pytest.raises(TypeError, match="nf12_pack"):
+        dense_gemm(x, w, None, None, out, mode="bf16", packed_weight=w)
+    with pytest.raises(ValueError, match="weight shape"):
+        dense_gemm(x, w[:64], None, None, out, mode="bf16", packed_weight=packed)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        dense_gemm(
+            x.T.contiguous().T, w, None, None, out, mode="bf16", packed_weight=packed
+        )
+    with pytest.raises(RuntimeError, match="mode='bf16'"):
+        dense_gemm(x, w, None, None, out, mode="w4a4-mxfp4", packed_weight=packed)
+
+
+@pytest.mark.parametrize(
+    "shape,auto",
+    [(DECODE, False), ((64, 32768, 1024), True), ((256, 32768, 1024), True)],
+)
+def test_nf12_cuda_graph(shape, auto):
+    m, n, k = shape
+    w = _weight(shape, "cuda")
     packed = nf12_pack(w)
     x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+
+    def run():
+        if auto:
+            dense_gemm(x, w, None, None, out, mode="bf16", packed_weight=packed)
+        else:
+            nf12_gemm(x, packed, out)
+
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        nf12_gemm(x, packed, out)
+        run()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            nf12_gemm(x, packed, out)
+            run()
         x.zero_()
         x[:, 0] = 1
         graph.replay()
