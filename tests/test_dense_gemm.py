@@ -19,7 +19,7 @@ import re
 import pytest
 import torch
 
-from halops import EpilogueOp, dense_gemm, interleave_gate_up
+from halops import EpilogueOp, dense_gemm, interleave_gate_up, select_bf16_gemm
 from tests.utils.fp4_utils import MXFP4_BLOCK_SIZE, NVFP4_BLOCK_SIZE
 
 from tests.utils.gemm_utils import (
@@ -460,6 +460,55 @@ def test_gemm_bf16(m, n, k):
         **tol,
         msg=lambda s: f"BF16 dense_gemm m={m}, n={n}, k={k}: {s}",
     )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,backend",
+    [
+        (64, 32768, 1024, "nf12"),
+        (128, 32768, 1024, "nf12"),
+        (256, 32768, 1024, "dense"),
+        (64, 32768, 2048, "dense"),
+        (64, 16384, 1024, "dense"),
+        (64, 1600, 4096, "dense"),
+        (64, 50304, 4096, "nf12"),
+        (128, 50304, 4096, "nf12"),
+        (256, 50304, 4096, "nf12"),
+        (384, 50304, 4096, "dense"),
+        (4096, 50304, 4096, "dense"),
+        (5184, 128, 4096, "dense"),  # Large M using a 64-row tile.
+        (4097, 4096, 4096, "nf12"),
+        (255, 50304, 4096, "nf12"),
+        (128, 200, 64, "nf12"),
+        (128, 256, 72, "nf12"),
+    ],
+)
+def test_gemm_bf16_selection(m, n, k, backend):
+    assert select_bf16_gemm(m, n, k) == backend
+
+
+@pytest.mark.parametrize("n,k,limit", [(32768, 1024, 0.003), (50304, 4096, 0.05)])
+def test_gemm_bf16_profile_limits(n, k, limit):
+    assert select_bf16_gemm(64, n, k, escape_rate=limit) == "nf12"
+    assert select_bf16_gemm(64, n, k, escape_rate=limit + 1e-6) == "dense"
+    assert select_bf16_gemm(64, n, k, sm_count=128) == "dense"
+    assert select_bf16_gemm(8, n, k, sm_count=128, escape_rate=1) == "nf12"
+
+
+@pytest.mark.parametrize(
+    "m,n,k,sms,rate",
+    [
+        (-1, 128, 64, 152, 0),
+        (1, 0, 64, 152, 0),
+        (1, 127, 64, 152, 0),
+        (1, 128, 7, 152, 0),
+        (1, 128, 64, 0, 0),
+        (1, 128, 64, 152, 1.1),
+    ],
+)
+def test_gemm_bf16_invalid_selection(m, n, k, sms, rate):
+    with pytest.raises(ValueError):
+        select_bf16_gemm(m, n, k, sm_count=sms, escape_rate=rate)
 
 
 def test_gemm_bf16_rejects_non_bf16_input():

@@ -15,7 +15,7 @@
 """
 
 from __future__ import annotations
-from halops import dense_gemm
+from halops import dense_gemm, nf12_gemm
 from halops import group_masked_gemm
 from halops import group_contiguous_gemm
 
@@ -49,6 +49,11 @@ def run_dense_gemm(inp: dict):
         inp.get("mode", "w8a8-mxfp8"),
     )
     return inp["out"]
+
+
+def run_nf12_gemm(inp: dict):
+    """Run only the prepacked NF12 kernel, independent of the Dense policy."""
+    return nf12_gemm(inp["x"], inp["w"], inp["out"], sm_count=inp["sm_count"])
 
 
 def run_group_masked_gemm(inp: dict):

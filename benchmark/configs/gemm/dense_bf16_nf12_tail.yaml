@@ -1,0 +1,17 @@
+# EB5 TP4 LM head. Native BF16 rejects these M values, so no speedup is reported.
+scenario: dense_gemm
+mode: bf16
+backends: [halops(nf12)]
+sm_count: -1
+weight_std: 0.02
+seed: 2026
+cold_l2_cache: true
+refcheck: true
+refcheck_reference: golden
+shapes:
+  - [1, 50304, 4096]
+  - [8, 50304, 4096]
+  - [16, 50304, 4096]
+  - [32, 50304, 4096]
+  - [100, 50304, 4096]
+  - [255, 50304, 4096]

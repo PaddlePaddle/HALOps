@@ -119,7 +119,9 @@ nf12_gemm(a, packed, output=output)
 
 直接将 `packed` 作为权重传入时，所有 M 都使用 NF12 内核，打包后即可释放 `b`。内核从压缩块和溢出缓冲区还原离群值，以 FP32 累加并输出 BF16。用 `packed.bits_per_weight` 查看计入填充和离群值的平均存储位数，用 `halops.nf12_unpack(packed)` 还原原始 BF16 权重。
 
-由调用方选择算子。如需使用原生 BF16，请保留原始权重并调用 `dense_gemm(a, b, None, None, output, mode="bf16")`。
+同时保留两份权重时，调用 `dense_gemm(a, b, None, None, output, mode="bf16", packed_weight=packed)` 由 C++ 自动选择内核。省略 `packed_weight` 时走原生 Dense。框架可在建图前用 `halops.select_bf16_gemm(M, N, K, sm_count=sms, escape_rate=packed.escape_rate)` 查询 `"dense"` 或 `"nf12"`，其中 `sms` 为实际使用的 SM 数。
+
+在 152 SM 上，按[实测配置](benchmark/configs/gemm/dense_bf16_nf12.yaml)优先选择 NF12 的范围为 ErnieLite 的 `(M, 32768, 1024)`（M 为 64、128，异常组比例 ≤ 0.3%）和 EB5 TP4 LM Head 的 `(M, 50304, 4096)`（M 为 64、128、256，异常组比例 ≤ 5%）。其余形状优先 Dense。[不满足 Dense 对齐条件的形状](benchmark/configs/gemm/dense_bf16_nf12_tail.yaml) 可由 NF12 执行。
 
 ## 路线图
 

@@ -14,28 +14,40 @@
 
 #include <optional>
 #include <string>
+#include <tuple>
 
 #include "kernel/gemm/gemm_dispatch.cuh"
 #include "kernel/gemm/gemm_utils.h"
 
 namespace halops {
 
-void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
-               const std::optional<torch::Tensor>& sfa,
-               const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
-               const std::optional<torch::Tensor>& bias,
-               const std::optional<torch::Tensor>& alpha,
-               const int sm_count_arg, const std::string& mode,
-               const bool use_pdl, const EpilogueOp epilogue,
-               const std::optional<torch::Tensor>& output_sf,
-               const double situ_beta,
-               const std::optional<double> situ_linear_beta) {
+void Nf12Gemm(const torch::Tensor& input, const torch::Tensor& tiles,
+              const torch::Tensor& escapes, torch::Tensor& output, float alpha,
+              int sm_count, bool use_pdl, int block_m);
+
+const char* SelectBF16Gemm(int m, int n, int k, int sm_count,
+                           double escape_rate) {
+    return bf16::UseNf12(m, n, k, sm_count, escape_rate) ? "nf12" : "dense";
+}
+
+void DenseGemm(
+    const torch::Tensor& input, const torch::Tensor& weight,
+    const std::optional<torch::Tensor>& sfa,
+    const std::optional<torch::Tensor>& sfb, torch::Tensor& output,
+    const std::optional<torch::Tensor>& bias,
+    const std::optional<torch::Tensor>& alpha, const int sm_count_arg,
+    const std::string& mode, const bool use_pdl, const EpilogueOp epilogue,
+    const std::optional<torch::Tensor>& output_sf, const double situ_beta,
+    const std::optional<double> situ_linear_beta,
+    const std::optional<
+        std::tuple<torch::Tensor, torch::Tensor, float, double>>& nf12) {
     const CudaDeviceGuard device_guard(input.device());
     TORCH_CHECK(
         mode == "bf16" || mode == "w8a8-mxfp8" || mode == "w4a4-mxfp4" ||
             mode == "w4a4-nvfp4",
         "Unsupported mode: ", mode,
         ". Expected 'bf16', 'w8a8-mxfp8', 'w4a4-mxfp4' or 'w4a4-nvfp4'.");
+    TORCH_CHECK(!nf12 || mode == "bf16", "packed_weight requires mode='bf16'");
     TORCH_CHECK(input.dim() == 2, "input must be a 2D tensor of shape [M, K]");
     TORCH_CHECK(weight.dim() == 2,
                 "weight must be a 2D tensor of shape [N, K]");
@@ -48,7 +60,20 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
     TORCH_CHECK(output.size(0) == m && output.size(1) == out_n,
                 "output shape must be [", m, ", ", out_n, "], got [",
                 output.size(0), ", ", output.size(1), "]");
-    const int sm = sm_count_arg > 0 ? sm_count_arg : GetSmCount();
+    if (nf12) {
+        TORCH_CHECK(input.is_cuda() && weight.device() == input.device() &&
+                        output.device() == input.device(),
+                    "packed_weight requires matrices on one CUDA device");
+        TORCH_CHECK(input.is_contiguous() && weight.is_contiguous() &&
+                        output.is_contiguous(),
+                    "packed_weight requires contiguous matrices");
+        CheckRowsVecAligned(input, "input");
+        CheckRowsVecAligned(weight, "weight");
+        CheckRowsVecAligned(output, "output");
+    }
+    const int sm = sm_count_arg > 0
+                       ? sm_count_arg
+                       : (nf12 ? CurrentDeviceSmCount() : GetSmCount());
     const cudaStream_t stream = GetCurrentCUDAStream(input);
 
     const int m_sf = AlignSfM(m);
@@ -86,6 +111,19 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
         TORCH_CHECK(input.size(1) == k,
                     "input K must match weight K, got input K=", input.size(1),
                     ", weight K=", k);
+        if (nf12) {
+            const auto& [tiles, escapes, inv_scale, escape_rate] = *nf12;
+            TORCH_CHECK(!bias && !alpha && !sfa && !sfb,
+                        "packed_weight requires plain BF16 GEMM");
+            TORCH_CHECK(tiles.device() == input.device() &&
+                            escapes.device() == input.device(),
+                        "packed_weight must be on the input device");
+            // Select before Dense alignment checks so NF12 can handle tails.
+            if (bf16::UseNf12(m, n, k, sm, escape_rate)) {
+                return Nf12Gemm(input, tiles, escapes, output, inv_scale,
+                                sm_count_arg, use_pdl, 0);
+            }
+        }
         params.k = k;
         params.ptr_a = input.data_ptr();
         params.ptr_b = weight.data_ptr();

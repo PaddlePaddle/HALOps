@@ -20,8 +20,9 @@ import torch
 
 import halops.halops_kernel as halops_kernel
 from halops.halops_kernel import EpilogueOp
+from halops.ops import Nf12Weight
 
-__all__ = ["dense_gemm", "interleave_gate_up"]
+__all__ = ["dense_gemm", "interleave_gate_up", "select_bf16_gemm"]
 
 _GLU_INTERLEAVE = 16
 
@@ -41,6 +42,27 @@ def interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
     return torch.stack([gate, up], 1).flatten(0, 2)
 
 
+def select_bf16_gemm(
+    m: int, n: int, k: int, *, sm_count: int = 152, escape_rate: float = 0.0
+) -> str:
+    """Query the BF16 GEMM backend when both weight formats are available.
+
+    Args:
+        m: Number of input rows.
+        n: Number of output columns, a positive multiple of 8.
+        k: Reduction dimension, a positive multiple of 8.
+        sm_count: Positive number of SMs available to the kernel.
+        escape_rate: Fraction of escaped groups in the packed weight.
+            Pass ``packed_weight.escape_rate`` to match the runtime decision.
+
+    Returns:
+        ``"dense"`` for native BF16 Dense or ``"nf12"`` for prepacked NF12.
+    """
+    return halops_kernel.select_bf16_gemm(
+        m, n, k, sm_count=sm_count, escape_rate=escape_rate
+    )
+
+
 def dense_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -56,16 +78,19 @@ def dense_gemm(
     output_sf: Optional[torch.Tensor] = None,
     situ_beta: float = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
+    *,
+    packed_weight: Optional[Nf12Weight] = None,
 ) -> None:
     """Dense GEMM on SM100 tensor cores.
 
-    Computes ``output = input @ weight^T + bias``. Supports FP8 (W8A8-MXFP8) and
+    Computes ``output = input @ weight^T + bias``. Supports BF16, FP8 (W8A8-MXFP8) and
     FP4 (W4A4) quantized GEMM via CUTLASS, where the FP4 recipe is selected
     explicitly by ``mode``.
 
     Args:
         input: [M, K] CUDA tensor.
 
+            - ``bf16``: dtype bfloat16.
             - ``w8a8-mxfp8``: dtype float8_e4m3fn.
             - ``w4a4-*``: dtype uint8 (packed FP4, physical shape [M, K // 2]).
 
@@ -103,6 +128,11 @@ def dense_gemm(
         output_sf: SfAtom scales of a quantized output.
         situ_beta: SiTU gate softcap.
         situ_linear_beta: SiTU up softcap, or None for none.
+        packed_weight: Optional ``nf12_pack(weight)`` for plain ``mode="bf16"``.
+            Keep both copies on the input device, contiguous and aligned.
+            Pack once before graph capture and repack after weight updates.
+            The native dispatcher chooses between Dense and NF12. Without
+            this argument only Dense is used. For packed-only use ``nf12_gemm``.
 
     Returns:
         None. The result is written in-place to output.
@@ -118,6 +148,18 @@ def dense_gemm(
         >>> out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
         >>> dense_gemm(x, w, sfa, sfb, out, mode="w8a8-mxfp8")
     """
+    nf12 = None
+    if packed_weight is not None:
+        if not isinstance(packed_weight, Nf12Weight):
+            raise TypeError("packed_weight must come from nf12_pack")
+        if weight.shape != (packed_weight.n, packed_weight.k):
+            raise ValueError("packed_weight must match weight shape")
+        nf12 = (
+            packed_weight.tiles,
+            packed_weight.escapes,
+            2.0**-packed_weight.scale,
+            packed_weight.escape_rate,
+        )
     halops_kernel.dense_gemm(
         input,
         weight,
@@ -133,4 +175,5 @@ def dense_gemm(
         output_sf,
         situ_beta,
         situ_linear_beta,
+        nf12,
     )

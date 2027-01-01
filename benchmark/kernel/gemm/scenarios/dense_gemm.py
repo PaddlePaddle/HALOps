@@ -31,7 +31,7 @@ from core.output import (
     print_table_row,
     append_gemm_csv,
 )
-from kernel.gemm.backends.halops import run_dense_gemm
+from kernel.gemm.backends.halops import run_dense_gemm, run_nf12_gemm
 from kernel.gemm.backends.flashinfer import run_fi_dense_gemm
 from kernel.gemm.backends.golden import run_dense_golden
 
@@ -50,7 +50,7 @@ DENSE_MODES = ("w8a8-mxfp8", "w4a4-nvfp4", "bf16")
 
 @dataclass
 class GemmInput:
-    """Dense GEMM inputs for W8A8-MXFP8 or W4A4-NVFP4 modes."""
+    """Dense GEMM inputs shared by the selected backends."""
 
     x: torch.Tensor
     w: torch.Tensor
@@ -68,7 +68,14 @@ class GemmInput:
 
 
 def _build_inputs(
-    m: int, n: int, k: int, sm_count: int, mode: str = "w8a8-mxfp8"
+    m: int,
+    n: int,
+    k: int,
+    sm_count: int,
+    mode: str = "w8a8-mxfp8",
+    *,
+    weight_std: float | None = None,
+    seed: int = 2026,
 ) -> GemmInput:
     """Build dense GEMM inputs on CUDA for the given quantization mode."""
     from halops.gemm.group_wise_quant import group_wise_quant
@@ -83,8 +90,19 @@ def _build_inputs(
 
     if mode == "bf16":
         assert k % 64 == 0, f"k={k} must be divisible by 64 for bf16"
-        x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
-        w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device=dev)
+        if weight_std is None:
+            x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=dev)
+            w_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device=dev)
+        else:
+            # NF12 escape rates depend on the weight distribution. Reuse the
+            # same weight across M and across isolated backend processes.
+            gen = torch.Generator(device=dev).manual_seed(seed)
+            w_bf16 = (
+                torch.randn(n, k, device=dev, dtype=torch.float32, generator=gen)
+                * weight_std
+            ).bfloat16()
+            gen.manual_seed(seed + m)
+            x_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=dev, generator=gen)
         out = torch.empty(m, n, dtype=torch.bfloat16, device=dev)
         return GemmInput(
             x=x_bf16,
@@ -131,6 +149,18 @@ def _build_inputs(
     )
 
 
+def _case_inputs(cfg: dict) -> GemmInput:
+    return _build_inputs(
+        cfg["m"],
+        cfg["n"],
+        cfg["k"],
+        cfg.get("sm_count", -1),
+        mode=cfg.get("mode", "w8a8-mxfp8"),
+        weight_std=cfg.get("weight_std"),
+        seed=cfg.get("seed", 2026),
+    )
+
+
 def adapt_halops(inp: GemmInput) -> dict:
     """Adapt inputs for HALOps backend."""
     d = {
@@ -145,6 +175,20 @@ def adapt_halops(inp: GemmInput) -> dict:
     if inp.alpha is not None:
         d["alpha"] = inp.alpha
     return d
+
+
+def adapt_nf12(inp: GemmInput) -> dict:
+    """Pack once during adaptation, outside the timed kernel and graph."""
+    from halops import nf12_pack
+
+    if inp.mode != "bf16":
+        raise ValueError("halops(nf12) requires mode=bf16")
+    return {
+        "x": inp.x,
+        "w": nf12_pack(inp.w),
+        "out": inp.out,
+        "sm_count": inp.sm_count,
+    }
 
 
 def adapt_fi(inp: GemmInput) -> dict:
@@ -201,6 +245,7 @@ def _get_backends(names: list[str]) -> dict:
     registry = {
         "golden": (adapt_golden, run_dense_golden),
         "halops": (adapt_halops, run_dense_gemm),
+        "halops(nf12)": (adapt_nf12, run_nf12_gemm),
         "fi": (adapt_fi, run_fi_dense_gemm),
         "deepgemm": (adapt_deepgemm, run_deepgemm_dense),
     }
@@ -229,14 +274,11 @@ def _refcheck_entry(
     cfg, ordered_names, refcheck_reference, refcheck_atol=1e-2, refcheck_rtol=1e-2
 ):
     """Subprocess entry for refcheck."""
-    m, n, k = cfg["m"], cfg["n"], cfg["k"]
-    sm_count = cfg.get("sm_count", -1)
-    mode = cfg.get("mode", "w8a8-mxfp8")
     # Put reference backend first so it becomes the comparison baseline
     ordered = [refcheck_reference] + [
         n_ for n_ in ordered_names if n_ != refcheck_reference
     ]
-    raw_inp = _build_inputs(m, n, k, sm_count, mode=mode)
+    raw_inp = _case_inputs(cfg)
     backends = _get_backends(ordered)
     run_fns = {n_: entry[1] for n_, entry in backends.items()}
     inp_dicts = {n_: entry[0](raw_inp) for n_, entry in backends.items()}
@@ -260,10 +302,7 @@ def _bench_entry(
     timing_method,
 ):
     """Subprocess entry: build inputs, adapt, bench a single backend."""
-    m, n, k = cfg["m"], cfg["n"], cfg["k"]
-    sm_count = cfg.get("sm_count", -1)
-    mode = cfg.get("mode", "w8a8-mxfp8")
-    raw_inp = _build_inputs(m, n, k, sm_count, mode=mode)
+    raw_inp = _case_inputs(cfg)
     backends = _get_backends([name])
     if name not in backends:
         raise RuntimeError(f"backend '{name}' not found")
@@ -358,6 +397,9 @@ def run_scenario(cfg: dict) -> None:
             )
             if name == "halops":
                 baseline_us = metrics.median_us
+            elif name == "halops(nf12)" and baseline_us is None:
+                # NF12-only shapes have no legal native Dense baseline.
+                metrics.speedup = float("nan")
             rc = refcheck_results.get(name)
             refcheck_pass = rc.passed if rc is not None else None
             mismatch_pct = rc.mismatch_pct if rc is not None else None
