@@ -563,7 +563,9 @@ def test_gemm_bf16_pair224(monkeypatch, m, n, k, use_pdl):
 
 
 @pytest.mark.parametrize("use_pdl", [False, True])
-@pytest.mark.parametrize("m,n", [(256, 16384), (512, 32768), (1024, 8448), (2048, 8192)])
+@pytest.mark.parametrize(
+    "m,n", [(256, 16384), (512, 32768), (1024, 8448), (2048, 8192)]
+)
 def test_gemm_bf16_short_k_224(monkeypatch, m, n, use_pdl):
     # Compare against the original 224 pair, including partial final columns
     # in either warp group, idle pairs and multiple accumulator reuses.
@@ -600,7 +602,9 @@ def test_gemm_bf16_staggered_short_k_224(monkeypatch, m, n, previous, candidate)
     assert torch.all(buf[:32] == -999) and torch.all(buf[-32:] == -999)
 
 
-@pytest.mark.parametrize("m,n,k", [(768, 8192, 1024), (512, 8224, 1024), (512, 8192, 1088)])
+@pytest.mark.parametrize(
+    "m,n,k", [(768, 8192, 1024), (512, 8224, 1024), (512, 8192, 1088)]
+)
 def test_gemm_bf16_short_k_224_rejects_unsupported_shape(monkeypatch, m, n, k):
     monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "52")
     x, w, _, _, out, _ = make_empty_inputs(m, n, k, "bf16")
@@ -712,6 +716,15 @@ def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
     assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
 
 
+@pytest.mark.parametrize("cfg,n", [(68, 1600), (69, 1536)])
+def test_gemm_bf16_row_tma_rejects_wrong_width(monkeypatch, cfg, n):
+    # The 4x16 mapping cannot cover the last four CTA pairs at N=1600.
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+    x, w, _, _, out, _ = make_empty_inputs(512, n, 4096, "bf16")
+    with pytest.raises(RuntimeError, match="BF16 oracle tile does not fit shape"):
+        dense_gemm(x, w, None, None, out, mode="bf16", sm_count=152)
+
+
 @pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize(
     "m,n,k,old_cfg",
@@ -721,6 +734,7 @@ def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
         (256, 8192, 1024, 42),
         (256, 4096, 2048, 41),
         (512, 1536, 4096, 40),
+        (512, 1600, 4096, 40),
         (512, 4096, 3584, 46),
         (512, 4096, 4096, 46),
     ],

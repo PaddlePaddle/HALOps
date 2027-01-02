@@ -21,6 +21,22 @@
 
 namespace halops {
 
+// Each full 4x4 group of CTA pairs visits four N tiles of one A panel
+// consecutively. The final 64 columns at N=1600 need all four M rows.
+struct RowTma96Coord {
+    unsigned m;
+    unsigned n;
+};
+
+template <int N>
+CUTE_HOST_DEVICE constexpr RowTma96Coord RowTma96Index(unsigned y, unsigned z) {
+    static_assert(N == 1536 || N == 1600);
+    if constexpr (N == 1600) {
+        if (z == 16) return {y, z};
+    }
+    return {z % 4, (z / 4) * 4 + y};
+}
+
 // Persistent tile scheduler: clusters stride over a global tile space ordered
 // expert by expert (non-Masked modes form a single logical expert).
 // - UseTileSwizzle: S x S blocks, S in [2,8] dividing both expert dims if
@@ -456,10 +472,10 @@ struct TileScheduler {
                 m_idx_ = (blockIdx.y % 2) + blockIdx.z * 2;
                 n_idx_ = blockIdx.y / 2;
             } else if constexpr (KernelTraits::KRowTma96) {
-                // Transpose each 4x4 group of pairs so neighboring clusters
-                // read the same A rows across four consecutive N tiles.
-                m_idx_ = blockIdx.z % 4;
-                n_idx_ = (blockIdx.z / 4) * 4 + blockIdx.y;
+                const auto tile = RowTma96Index<KernelTraits::KRowTma96N>(
+                    blockIdx.y, blockIdx.z);
+                m_idx_ = tile.m;
+                n_idx_ = tile.n;
             } else {
                 m_idx_ = blockIdx.y;
                 n_idx_ = blockIdx.z;
@@ -766,9 +782,8 @@ struct TileScheduler {
         if constexpr (KernelTraits::KShortK224) {
             // M-fast traversal with power-of-two rows and no K splits.
             is_valid_ = current_tile_id_ < tile_end_;
-            const unsigned rows = KernelTraits::KMixedN
-                                      ? KernelTraits::KMixedRows
-                                      : expert_ctm_;
+            const unsigned rows =
+                KernelTraits::KMixedN ? KernelTraits::KMixedRows : expert_ctm_;
             m_idx_ = current_tile_id_ & (rows - 1);
             n_idx_ = current_tile_id_ >> (__ffs(rows) - 1);
             expert_idx_ = 0;

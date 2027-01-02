@@ -106,9 +106,10 @@ struct GemmKernelTraits {
     static constexpr bool KMixedN = KMixedRows != 0;
     static_assert(!KMixedN || KMixedRows == 8 ||
                   (KMixedRows == 16 && KStoreTransitions == 7));
-    static_assert(!KMixedN || ((KStoreTransitions == 3 || KStoreTransitions == 7) &&
-                               KPrologueStages == 7 && KEpilogueStages == 2 &&
-                               KBlockN == 224));
+    static_assert(!KMixedN ||
+                  ((KStoreTransitions == 3 || KStoreTransitions == 7) &&
+                   KPrologueStages == 7 && KEpilogueStages == 2 &&
+                   KBlockN == 224));
     static constexpr int KLastWaveN =
         KMixedN ? (KStoreTransitions == 7 ? 160 : 192) : KBlockN;
     static_assert(!KStaggerStores || (KShortK224 && KBlockK == 64));
@@ -116,64 +117,68 @@ struct GemmKernelTraits {
     static constexpr bool KDirect112 = KDirectGrid && KBlockN == 112;
     static constexpr bool KSmallDirect =
         KDirectGrid && KNumCTA == 1 &&
-        ((KBlockM == 64 &&
-          ((KBlockN == 32 && KPrologueStages == 18) ||
-           (KBlockN == 64 && (KPrologueStages == 12 || KPrologueStages == 13)))) ||
-         (KBlockM == 128 &&
-          ((KBlockN == 64 && KPrologueStages == 9) ||
-           (KBlockN == 128 && KPrologueStages == 6))));
-    static constexpr bool KRowTma96 = KernelConfig_::KRowTma96;
+        ((KBlockM == 64 && ((KBlockN == 32 && KPrologueStages == 18) ||
+                            (KBlockN == 64 && (KPrologueStages == 12 ||
+                                               KPrologueStages == 13)))) ||
+         (KBlockM == 128 && ((KBlockN == 64 && KPrologueStages == 9) ||
+                             (KBlockN == 128 && KPrologueStages == 6))));
+    static constexpr int KRowTma96N = KernelConfig_::KRowTma96N;
+    static constexpr bool KRowTma96 = KRowTma96N != 0;
     static_assert(!KRowTma96 ||
                   (KDirectGrid && KNumCTA == 2 && KBlockM == 128 &&
                    KBlockN == 96 && KBlockK == 64 && KPrologueStages == 16 &&
+                   KernelConfig_::KForceEpiNPredicate &&
                    KernelConfig_::KEvictBFirst));
+    // The original direct 128x96 pair also needs the cluster barrier
+    // before the two-CTA TMEM allocation. Keep its TMA descriptors.
     static constexpr bool KOverlapTmemAlloc =
-        KSmallDirect || KDirect112 || KRowTma96;
+        KSmallDirect || KDirect112 || KRowTma96 ||
+        (KDirectGrid && KBlockM == 128 && KBlockN == 96 &&
+         !KernelConfig_::KEvictBFirst);
     static_assert(!KSmallDirect || (KNumCTA == 1 && KBlockK == 64));
     // The 13-stage tile has room for 15 B panels. Direct 256x112 loads
     // B one step ahead of A. Both allocate one barrier per B stage.
     static constexpr int KBStages = KSmallDirect && KPrologueStages == 13
                                         ? 15
                                         : KPrologueStages + int(KDirect112);
-    static_assert(!KDirect112 || (KBlockM == 256 && KBlockK == 64 &&
-                                  KNumCTA == 2 && KPrologueStages == 9 &&
-                                  KernelConfig_::KForceEpiNPredicate &&
-                                  KernelConfig_::KEpilogueWarpGroupsOverride == 1));
+    static_assert(!KDirect112 ||
+                  (KBlockM == 256 && KBlockK == 64 && KNumCTA == 2 &&
+                   KPrologueStages == 9 && KernelConfig_::KForceEpiNPredicate &&
+                   KernelConfig_::KEpilogueWarpGroupsOverride == 1));
     static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;
     static constexpr bool KEvictAFirst = KernelConfig_::KEvictAFirst;
     static_assert(!KEvictAFirst ||
                   (KIsDense && KIsBF16 && SwapAB && KNumCTA == 1));
-    static_assert(!KEvictBFirst || ((KDirectGrid || KStaggerStores) && IsPairUmma));
+    static_assert(!KEvictBFirst ||
+                  ((KDirectGrid || KStaggerStores) && IsPairUmma));
     static constexpr bool KLongK224 = KernelConfig_::KLongK224;
     static_assert(!KLongK224 ||
                   (KDirectGrid && KEvictBFirst && KBlockM == 256 &&
                    KBlockN == 224 && KBlockK == 128 && KPrologueStages == 3));
     static_assert(!KDirectGrid ||
-                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
-                   !KDualM && KGroupM == 1 && !KBF16TmaStore &&
-                   KClusterM == KNumCTA && KClusterN == 1 &&
-                   !UseTileSwizzle && KTmemOverlapCols == 0 &&
+                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha && !KDualM &&
+                   KGroupM == 1 && !KBF16TmaStore && KClusterM == KNumCTA &&
+                   KClusterN == 1 && !UseTileSwizzle && KTmemOverlapCols == 0 &&
                    KEpilogueStages == 1 &&
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
     static_assert(!KBF16TmaStore ||
-                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha &&
-                   !KDualM && (KGroupM == 1 || KGroupM == 16) &&
-                   IsPairUmma && KClusterM == 2 &&
-                   KClusterN == 1 && KBlockM == 256 && KBlockN == 256 &&
-                   !KernelConfig_::KForceEpiNPredicate &&
+                  (KIsDense && KIsBF16 && !SwapAB && !HasAlpha && !KDualM &&
+                   (KGroupM == 1 || KGroupM == 16) && IsPairUmma &&
+                   KClusterM == 2 && KClusterN == 1 && KBlockM == 256 &&
+                   KBlockN == 256 && !KernelConfig_::KForceEpiNPredicate &&
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
     static_assert(KGroupM == 1 ||
                   (KGroupM > 1 && KIsDense && KIsBF16 && !SwapAB &&
-                   !UseTileSwizzle && !KDualM && IsPairUmma &&
-                   KClusterM == 2 && KClusterN == 1));
+                   !UseTileSwizzle && !KDualM && IsPairUmma && KClusterM == 2 &&
+                   KClusterN == 1));
     static constexpr int KMTiles = KDualM ? 2 : 1;
     static constexpr int KScheduledM = KMTiles * KBlockM;
     static_assert(!KDualM ||
                   (KIsBF16 && KIsDense && !SwapAB && IsPairUmma &&
                    KClusterM == 2 && KClusterN == 1 && KBlockM == 256 &&
                    (KBlockN == 256 || KBlockN == 224) && KBlockK == 64 &&
-                   KEpilogueStages == 2 &&
-                   KTmemOverlapCols == 0 && !UseTileSwizzle &&
+                   KEpilogueStages == 2 && KTmemOverlapCols == 0 &&
+                   !UseTileSwizzle &&
                    KernelConfig_::KEpiOp == EpilogueOp::Identity));
     // Narrow the A TMA box to the real M below KBlockM (the UMMA still reads
     // KBlockM rows; the epilogue drops D past M).
@@ -233,10 +238,9 @@ struct GemmKernelTraits {
     static constexpr int KNumRegsOther = 88;
     // Redistribute BF16 registers to avoid a flat per-warp epilogue budget.
     static constexpr bool KRedistributeRegs =
-        KIsBF16
-            ? (!KDirectGrid && KNumWarp >= 8 &&
-               (!SwapAB || KernelType == KernelMode::Dense))
-            : KEpilogueWarpGroupCount != 1;
+        KIsBF16 ? (!KDirectGrid && KNumWarp >= 8 &&
+                   (!SwapAB || KernelType == KernelMode::Dense))
+                : KEpilogueWarpGroupCount != 1;
 
     using TileShape =
         cute::Shape<cute::Int<KBlockM>, cute::Int<KBlockN>, cute::Int<KBlockK>>;
@@ -268,21 +272,19 @@ struct GemmKernelTraits {
     static constexpr bool KPairNGuard =
         KIsBF16 && KIsDense && !SwapAB && KNumCTA == 2 &&
         KernelConfig_::KForceEpiNPredicate &&
-        ((KBlockM == 128 &&
-          (KBlockN == 96 || KBlockN == 128 || KBlockN == 192 ||
-           KBlockN == 224)) ||
+        ((KBlockM == 128 && (KBlockN == 96 || KBlockN == 128 ||
+                             KBlockN == 192 || KBlockN == 224)) ||
          (KBlockM == 256 && (KBlockN == 112 || KBlockN == 176)));
     static_assert(!KPairNGuard || (KEpiComputeN == KBlockN && !AddBias &&
                                    KTmemOverlapCols == 0 && !KDualM));
     static constexpr int KSubTileN =
-        KIsBF16
-            ? (KTmemOverlapCols != 0
-                   ? 16
-                   : (KEpiNIsSingleAtom || KPairNGuard
-                          ? KEpiComputeN
-                          : (KEpiComputeN % 32 == 0 ? 32 : 16)))
-            : ((KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN
-                                                              : 16);
+        KIsBF16 ? (KTmemOverlapCols != 0
+                       ? 16
+                       : (KEpiNIsSingleAtom || KPairNGuard
+                              ? KEpiComputeN
+                              : (KEpiComputeN % 32 == 0 ? 32 : 16)))
+                : ((KTmemOverlapCols == 0 && KEpiComputeNHasAtom) ? KEpiComputeN
+                                                                  : 16);
     static_assert(!KIsBF16 || KEpiNIsSingleAtom || KPairNGuard ||
                       !(KNumCTA == 2 && KBlockM == 128),
                   "2x2 TMEM stores must preserve the (N/2, 2) partition");
@@ -585,9 +587,10 @@ struct GemmKernelTraits {
             constexpr PackedLayoutB layout{};
             return cute::composition(
                 layout.layout_a(), layout.offset(),
-                cute::replace<3>(layout.layout_b(),
-                                 cute::make_layout(cute::Int<KBStages>{},
-                                                   cute::Int<rows * KBlockK>{})));
+                cute::replace<3>(
+                    layout.layout_b(),
+                    cute::make_layout(cute::Int<KBStages>{},
+                                      cute::Int<rows * KBlockK>{})));
         } else {
             return PackedLayoutB{};
         }
@@ -730,8 +733,9 @@ struct GemmKernelTraits {
                                          : kMatRows;
     static constexpr int KBF16StoreCols = 32;
     static constexpr int KEpiRowBytes =
-        SwapAB ? KCtaRows * sizeof(TypeD) / KAccColsPerOut
-               : (KBF16TmaStore ? KBF16StoreCols : mxfp8::kGroup) * sizeof(TypeD);
+        SwapAB
+            ? KCtaRows * sizeof(TypeD) / KAccColsPerOut
+            : (KBF16TmaStore ? KBF16StoreCols : mxfp8::kGroup) * sizeof(TypeD);
     static constexpr int KSwapSfRowBytes = KCtaRows / mxfp8::kGroup;
     static constexpr int KSwapAmaxBytes = cutlass::NumWarpsPerWarpGroup *
                                           (KEpiChunk / kMatRows) * kQuad *
@@ -749,10 +753,9 @@ struct GemmKernelTraits {
         KEpiStageOffset + KEpiStageBytes <=
         cutlass::arch::sm100_smem_capacity_bytes;
     static constexpr bool KSwapStaged = SwapAB && !KIsBF16 && KEpiStageFits;
-    static constexpr int KSmemBytes =
-        KSwapStaged || KQuantD || KBF16TmaStore
-            ? KEpiStageOffset + KEpiStageBytes
-            : (int)sizeof(SharedStorage);
+    static constexpr int KSmemBytes = KSwapStaged || KQuantD || KBF16TmaStore
+                                          ? KEpiStageOffset + KEpiStageBytes
+                                          : (int)sizeof(SharedStorage);
 
     static void print_args() {}
 };

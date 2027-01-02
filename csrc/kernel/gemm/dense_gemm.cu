@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <string>
 
@@ -154,10 +154,14 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                 static_cast<const cute::uint128_t*>(params.ptr_b),
                 static_cast<__nv_bfloat162*>(params.ptr_d), use_pdl));
         } else {
-            LaunchCfg<KernelMode::Dense, MmaKind::BF16>(
-                params, {.m = m, .n = n, .k = k, .m_grid = m, .sm_count = sm,
-                         .has_bias = false},
-                stream);
+            LaunchCfg<KernelMode::Dense, MmaKind::BF16>(params,
+                                                        {.m = m,
+                                                         .n = n,
+                                                         .k = k,
+                                                         .m_grid = m,
+                                                         .sm_count = sm,
+                                                         .has_bias = false},
+                                                        stream);
         }
         if (packed.defined()) {
             output.copy_(packed);

@@ -387,16 +387,17 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
                         "Dual-M GEMM requires whole M tiles");
         }
         if constexpr (KernelTraits::KMixedN) {
-            TORCH_CHECK(FitsMixedN(params.m, params.n, params.k,
-                                   runtime_sm_count,
-                                   KernelTraits::KStoreTransitions + 1,
-                                   KernelTraits::KMixedRows),
-                        "Unsupported mixed BF16 shape or SM count");
+            TORCH_CHECK(
+                FitsMixedN(params.m, params.n, params.k, runtime_sm_count,
+                           KernelTraits::KStoreTransitions + 1,
+                           KernelTraits::KMixedRows),
+                "Unsupported mixed BF16 shape or SM count");
         }
         if constexpr (KernelTraits::KDirect112) {
-            TORCH_CHECK(params.m % 256 == 0 &&
-                            reinterpret_cast<uintptr_t>(params.ptr_d) % 32 == 0,
-                        "Direct 112 requires full M tiles and 32-byte aligned output");
+            TORCH_CHECK(
+                params.m % 256 == 0 &&
+                    reinterpret_cast<uintptr_t>(params.ptr_d) % 32 == 0,
+                "Direct 112 requires full M tiles and 32-byte aligned output");
         }
         if constexpr (KernelTraits::KShortK224) {
             TORCH_CHECK(params.m % 256 == 0 && (params.m & (params.m - 1)) == 0,
@@ -701,9 +702,9 @@ void gemm_impl_body(GemmParams& params, const int sm_count,
         // Also enforce the one-wave limit on forced oracle launches.
         const int rows = scheduler_params.expert_ctm;
         const int cols = scheduler_params.expert_ctn;
-        TORCH_CHECK(rows > 0 && cols > 0 &&
-                        int64_t(rows) * cols <= num_clusters,
-                    "BF16 direct grid requires one wave");
+        TORCH_CHECK(
+            rows > 0 && cols > 0 && int64_t(rows) * cols <= num_clusters,
+            "BF16 direct grid requires one wave");
         if constexpr (KernelTraits::KLongK224) {
             TORCH_CHECK(rows % 2 == 0, "Long-K 224 requires pairs of M rows");
             dimGrid = dim3(dimCluster.x, cols * 2, rows / 2);

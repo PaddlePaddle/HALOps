@@ -479,9 +479,9 @@ class CollectiveEpilogue {
     }
 
     // Each warp group stages four 128x32 boxes in two alternating buffers.
-    CUTLASS_DEVICE static void store_bf16(
-        Params const& params, TypeD const* values, uint8_t* stage, int wg,
-        int tx, int row, int col) {
+    CUTLASS_DEVICE static void store_bf16(Params const& params,
+                                          TypeD const* values, uint8_t* stage,
+                                          int wg, int tx, int row, int col) {
         constexpr int cols = KernelTraits::KBF16StoreCols;
         constexpr int vecs = cols * sizeof(TypeD) / sizeof(uint4);
         static_assert(cols == 32 && vecs == 4 && KTileRows == 128);
@@ -502,8 +502,8 @@ class CollectiveEpilogue {
             if (tx == 0) {
                 cute::tma_store_wait<0>();
             }
-            cutlass::arch::NamedBarrier::sync(
-                cutlass::NumThreadsPerWarpGroup, KEpiBarrier + wg);
+            cutlass::arch::NamedBarrier::sync(cutlass::NumThreadsPerWarpGroup,
+                                              KEpiBarrier + wg);
             if (tx == 0) {
                 if constexpr (KernelTraits::KEvictDFirst) {
                     // Stream the output at lower priority than A and B.
@@ -518,8 +518,8 @@ class CollectiveEpilogue {
                         "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
                         ".L2::cache_hint [%0, {%1, %2}], [%3], %4;"
                         :
-                        : "l"(desc), "r"(col + part * cols), "r"(row),
-                          "r"(ptr), "l"(policy)
+                        : "l"(desc), "r"(col + part * cols), "r"(row), "r"(ptr),
+                          "l"(policy)
                         : "memory");
                 } else {
                     cute::SM90_TMA_STORE_2D::copy(&params.d_desc, buf,
@@ -1145,17 +1145,20 @@ class CollectiveEpilogue {
                         int store_col = col0;
                         uint32_t store_acc = acc;
                         if constexpr (KernelTraits::KMixedN) {
-                            constexpr int tail_cols = KernelTraits::KLastWaveN / 2;
+                            constexpr int tail_cols =
+                                KernelTraits::KLastWaveN / 2;
                             const int wg_col =
-                                wg * (scheduler.mixed_tail() ? tail_cols : kCols);
+                                wg *
+                                (scheduler.mixed_tail() ? tail_cols : kCols);
                             store_col = scheduler.column_begin() + wg_col;
                             store_acc = acc - wg * kCols + wg_col;
                         }
                         scheduler.advance();
-                        store_short_k_224(
-                            store_acc, acc_pipeline, acc_pipe_consumer_state, dst,
-                            store_col, epilogue_params.n, shared_storage.store_ready,
-                            store_tile++, scheduler.is_valid());
+                        store_short_k_224(store_acc, acc_pipeline,
+                                          acc_pipe_consumer_state, dst,
+                                          store_col, epilogue_params.n,
+                                          shared_storage.store_ready,
+                                          store_tile++, scheduler.is_valid());
                     } else {
                         store_short_k_224(acc, acc_pipeline,
                                           acc_pipe_consumer_state, dst, col0,
@@ -1246,8 +1249,9 @@ class CollectiveEpilogue {
                                 tiled_t2r_sub);
                             auto thr_sC_sub =
                                 tiled_s2r_bias.get_slice(tx).partition_S(
-                                    cute::flat_divide(shared_storage.tensor_sC(),
-                                                      OverlapComputeTile{}));
+                                    cute::flat_divide(
+                                        shared_storage.tensor_sC(),
+                                        OverlapComputeTile{}));
                             cute::copy(
                                 tiled_s2r_bias,
                                 thr_sC_sub(cute::_, cute::_, cute::_,
@@ -1289,8 +1293,8 @@ class CollectiveEpilogue {
                                                 cute::_, cute::_0{}, sub_idx,
                                                 block_m_idx, n_idx);
                             auto coords = dst_coords_sub(
-                                (cute::_, cute::_), cute::_, cute::_, cute::_0{},
-                                sub_idx, block_m_idx, n_idx);
+                                (cute::_, cute::_), cute::_, cute::_,
+                                cute::_0{}, sub_idx, block_m_idx, n_idx);
                             if constexpr (KernelTraits::KPairNGuard) {
                                 // Dense pairs have complete M tiles. Use the
                                 // partitioned coordinates for partial N tiles.
