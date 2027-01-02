@@ -86,11 +86,27 @@ struct TileSpec {
     int quant_stages = 0;
     int epi_warp_groups = 0;   // 0 = auto
     bool force_ntail = false;  // Predicate stores even for power-of-2 N tiles.
+    bool dual_m = false;       // Two MMA tiles along M share one B tile.
+    int group_m = 1;           // Consecutive M tiles per N position.
+    bool bf16_tma_store = false;
+    bool evict_d_first = false;  // Lower L2 retention priority on TMA stores.
+    bool short_k_224 =
+        false;  // Persistent 224-wide pairs with power-of-two M tiles.
+    int stagger_waves = 0;    // One store barrier per transition between waves.
+    int mixed_rows = 0;       // Number of M tiles for a mixed-width final wave.
+    bool long_k_224 = false;  // Two M rows per group, B issued before A.
+    bool direct_grid = false;    // One output tile per cluster.
+    bool evict_b_first = false;  // Lower L2 retention priority on B loads.
+    bool evict_a_first = false;  // SwapAB loads the weights as A.
+    int row_tma_96_n = 0;  // Exact output width for paired 128x96 row loads.
 
     constexpr bool pair() const { return cluster_m * cluster_n > 1; }
     // Activation-tile rows/cols; SwapAB swaps the two MMA dimensions.
-    constexpr int act_m() const { return swap_ab ? block_n : block_m; }
+    constexpr int act_m() const {
+        return swap_ab ? block_n : block_m * (dual_m ? 2 : 1);
+    }
     constexpr int act_n() const { return swap_ab ? block_m : block_n; }
+    constexpr int m_divisor() const { return act_m() * group_m; }
     constexpr bool quantizes() const {
         return !bias &&
                (swap_ab
@@ -185,12 +201,154 @@ struct MmaTraits<MmaKind::BF16> {
 
 template <MmaKind Kind, KernelMode Mode, TileSpec S,
           EpilogueOp Op = EpilogueOp::Identity>
-using MakeTile =
+using BaseTile =
     GemmTile<S.block_m, S.block_n, S.block_k, S.stages_for(Op), S.epi_stages,
              S.cluster_m, S.cluster_n, S.tmem_overlap, S.epi_regs, S.swizzle,
              S.skip_fence, S.swap_ab, MmaTraits<Kind>::kFp4,
              MmaTraits<Kind>::kSfVecSize, MmaTraits<Kind>::kHasAlpha, S.bias,
              Mode, Op, S.epi_warp_groups, S.force_ntail, Kind == MmaKind::BF16>;
+
+template <class Tile>
+struct DualMTile : Tile {
+    static constexpr bool KDualM = true;
+};
+
+template <class Tile, int GroupM>
+struct GroupedMTile : Tile {
+    static constexpr int KGroupM = GroupM;
+};
+
+template <class Tile>
+struct DirectGridTile : Tile {
+    static constexpr bool KDirectGrid = true;
+};
+
+template <class Tile>
+struct EvictBFirstTile : DirectGridTile<Tile> {
+    static constexpr bool KEvictBFirst = true;
+};
+
+template <class Tile>
+struct EvictAFirstTile : Tile {
+    static constexpr bool KEvictAFirst = true;
+};
+
+template <class Tile>
+struct RowTma96Tile : EvictBFirstTile<Tile> {
+    static constexpr int KRowTma96N = 1536;
+};
+
+template <class Tile>
+struct RowTma96TailTile : RowTma96Tile<Tile> {
+    static constexpr int KRowTma96N = 1600;
+};
+
+template <class Tile>
+struct LongK224Tile : EvictBFirstTile<Tile> {
+    static constexpr bool KLongK224 = true;
+};
+
+template <class Tile>
+struct BF16TmaStoreTile : Tile {
+    static constexpr bool KBF16TmaStore = true;
+};
+
+template <class Tile>
+struct EvictDFirstTile : BF16TmaStoreTile<Tile> {
+    static constexpr bool KEvictDFirst = true;
+};
+
+template <class Tile>
+struct ShortK224Tile : Tile {
+    static constexpr bool KShortK224 = true;
+};
+
+template <class Tile>
+struct StaggeredShortK224Tile : ShortK224Tile<Tile> {
+    static constexpr unsigned KStoreTransitions = 3;
+    static constexpr bool KEvictBFirst = true;
+};
+
+template <class Tile>
+struct MixedShortKTile : StaggeredShortK224Tile<Tile> {
+    static constexpr int KMixedRows = 8;
+};
+
+template <class Tile>
+struct EightWaveShortK224Tile : ShortK224Tile<Tile> {
+    static constexpr unsigned KStoreTransitions = 7;
+};
+
+template <class Tile>
+struct MixedEightWaveTile : EightWaveShortK224Tile<Tile> {
+    static constexpr int KMixedRows = 8;
+};
+
+template <class Tile>
+struct MixedEightWave16RowTile : MixedEightWaveTile<Tile> {
+    static constexpr int KMixedRows = 16;
+};
+
+// The scheduler uses a compile-time row count and a stride of 76 CTA pairs.
+// Use the same exact shape check for selection and forced launches.
+constexpr bool FitsMixedN(int m, int n, int k, int sm_count, int waves,
+                          int rows) {
+    if (k != 1024 || sm_count != 152 || m != 256 * rows) return false;
+    return (rows == 8 &&
+            ((waves == 4 && n == 8192) || (waves == 8 && n == 16384))) ||
+           (rows == 16 && waves == 8 && n == 8192);
+}
+
+template <MmaKind Kind, KernelMode Mode, TileSpec S,
+          EpilogueOp Op = EpilogueOp::Identity>
+using GroupTile = cute::conditional_t<
+    (S.group_m > 1), GroupedMTile<BaseTile<Kind, Mode, S, Op>, S.group_m>,
+    cute::conditional_t<S.dual_m, DualMTile<BaseTile<Kind, Mode, S, Op>>,
+                        BaseTile<Kind, Mode, S, Op>>>;
+
+template <MmaKind Kind, KernelMode Mode, TileSpec S,
+          EpilogueOp Op = EpilogueOp::Identity>
+using ScheduledTile = cute::conditional_t<
+    S.stagger_waves == 8,
+    cute::conditional_t<
+        S.mixed_rows == 16,
+        MixedEightWave16RowTile<BaseTile<Kind, Mode, S, Op>>,
+        cute::conditional_t<
+            S.mixed_rows == 8, MixedEightWaveTile<BaseTile<Kind, Mode, S, Op>>,
+            EightWaveShortK224Tile<BaseTile<Kind, Mode, S, Op>>>>,
+    cute::conditional_t<
+        S.mixed_rows == 8, MixedShortKTile<BaseTile<Kind, Mode, S, Op>>,
+        cute::conditional_t<
+            S.stagger_waves == 4,
+            StaggeredShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+            cute::conditional_t<S.short_k_224,
+                                ShortK224Tile<BaseTile<Kind, Mode, S, Op>>,
+                                GroupTile<Kind, Mode, S, Op>>>>>;
+
+template <MmaKind Kind, KernelMode Mode, TileSpec S,
+          EpilogueOp Op = EpilogueOp::Identity>
+using MakeTile = cute::conditional_t<
+    S.direct_grid,
+    cute::conditional_t<
+        S.long_k_224, LongK224Tile<ScheduledTile<Kind, Mode, S, Op>>,
+        cute::conditional_t<
+            S.row_tma_96_n != 0,
+            cute::conditional_t<
+                S.row_tma_96_n == 1600,
+                RowTma96TailTile<ScheduledTile<Kind, Mode, S, Op>>,
+                RowTma96Tile<ScheduledTile<Kind, Mode, S, Op>>>,
+            cute::conditional_t<
+                S.evict_b_first,
+                EvictBFirstTile<ScheduledTile<Kind, Mode, S, Op>>,
+                DirectGridTile<ScheduledTile<Kind, Mode, S, Op>>>>>,
+    cute::conditional_t<
+        S.bf16_tma_store,
+        cute::conditional_t<S.evict_d_first,
+                            EvictDFirstTile<ScheduledTile<Kind, Mode, S, Op>>,
+                            BF16TmaStoreTile<ScheduledTile<Kind, Mode, S, Op>>>,
+        cute::conditional_t<S.evict_a_first,
+                            EvictAFirstTile<ScheduledTile<Kind, Mode, S, Op>>,
+                            ScheduledTile<Kind, Mode, S, Op>>>>;
 
 // Fp8
 constexpr TileSpec kFp8_128x256 = {.block_m = 128,
@@ -550,6 +708,13 @@ constexpr TileSpec kBF16_128x64_swap = {.block_m = 128,
                                         .block_k = 64,
                                         .main_stages = 8,
                                         .swap_ab = true};
+constexpr auto kBF16_128x64_swap_evict_a = [] {
+    auto t = kBF16_128x64_swap;
+    t.dense_only = true;
+    t.searchable = false;
+    t.evict_a_first = true;
+    return t;
+}();
 constexpr TileSpec kBF16_128x32_swap = {.block_m = 128,
                                         .block_n = 32,
                                         .block_k = 64,
@@ -580,21 +745,297 @@ constexpr TileSpec kBF16_128x64_ovlp16 = {.block_m = 128,
                                           .main_stages = 8,
                                           .tmem_overlap = 16};
 
-inline constexpr std::array<TileSpec, 28> kBF16Tiles = {
-    kBF16_256x256_pair,    kBF16_256x256_pair_p7,
-    kBF16_256x128_pair,    kBF16_256x128_pair_ntail,
-    kBF16_256x128_pair_p9, kBF16_256x128_pair_p9_ntail,
-    kBF16_256x192_pair,    kBF16_256x64_pair,
-    kBF16_128x256,         kBF16_128x128,
-    kBF16_128x64,          kBF16_128x32,
-    kBF16_128x64_pair_p18, kBF16_64x128,
-    kBF16_64x96_p11,       kBF16_64x224,
-    kBF16_64x64,           kBF16_64x64_1wg,
-    kBF16_64x64_1wg_p14,   kBF16_64x32_1wg,
-    kBF16_64x32_1wg_p18,   kBF16_128x64_swap,
-    kBF16_128x32_swap,     kBF16_256x64_swap_pair,
-    kBF16_128x64x128_swap, kBF16_128x256_ovlp16,
-    kBF16_128x128_p6,      kBF16_128x64_ovlp16,
+// One scheduled 512x256 output uses both 256-column TMEM accumulators.
+constexpr TileSpec kBF16_256x256_pair_dual_m = {.block_m = 256,
+                                                .block_n = 256,
+                                                .block_k = 64,
+                                                .main_stages = 4,
+                                                .cluster_m = 2,
+                                                .dense_only = true,
+                                                .searchable = false,
+                                                .dual_m = true};
+
+constexpr TileSpec kBF16_256x224_pair = {.block_m = 256,
+                                         .block_n = 224,
+                                         .block_k = 64,
+                                         .main_stages = 7,
+                                         .cluster_m = 2,
+                                         .dense_only = true,
+                                         .searchable = false,
+                                         .epi_warp_groups = 2};
+
+constexpr TileSpec kBF16_256x256_pair_group16 = {.block_m = 256,
+                                                 .block_n = 256,
+                                                 .block_k = 64,
+                                                 .main_stages = 7,
+                                                 .cluster_m = 2,
+                                                 .dense_only = true,
+                                                 .searchable = false,
+                                                 .group_m = 16};
+
+constexpr TileSpec kBF16_256x256_pair_tma_store = {.block_m = 256,
+                                                   .block_n = 256,
+                                                   .block_k = 64,
+                                                   .main_stages = 6,
+                                                   .cluster_m = 2,
+                                                   .dense_only = true,
+                                                   .searchable = false,
+                                                   .bf16_tma_store = true};
+
+constexpr TileSpec kBF16_256x224_pair_dual_m = {.block_m = 256,
+                                                .block_n = 224,
+                                                .block_k = 64,
+                                                .main_stages = 4,
+                                                .cluster_m = 2,
+                                                .dense_only = true,
+                                                .searchable = false,
+                                                .epi_warp_groups = 1,
+                                                .dual_m = true};
+
+constexpr TileSpec kBF16_256x96_pair = {.block_m = 256,
+                                        .block_n = 96,
+                                        .block_k = 64,
+                                        .main_stages = 10,
+                                        .cluster_m = 2,
+                                        .dense_only = true,
+                                        .searchable = false,
+                                        .epi_warp_groups = 1};
+
+constexpr TileSpec kBF16_128x128_pair_p14 = {.block_m = 128,
+                                             .block_n = 128,
+                                             .block_k = 64,
+                                             .main_stages = 14,
+                                             .cluster_m = 2,
+                                             .dense_only = true,
+                                             .searchable = false,
+                                             .epi_warp_groups = 1,
+                                             .force_ntail = true};
+constexpr TileSpec kBF16_128x96_pair_p16 = {.block_m = 128,
+                                            .block_n = 96,
+                                            .block_k = 64,
+                                            .main_stages = 16,
+                                            .cluster_m = 2,
+                                            .dense_only = true,
+                                            .searchable = false,
+                                            .epi_warp_groups = 1,
+                                            .force_ntail = true};
+
+constexpr TileSpec kBF16_128x224_pair_p10 = {.block_m = 128,
+                                             .block_n = 224,
+                                             .block_k = 64,
+                                             .main_stages = 10,
+                                             .cluster_m = 2,
+                                             .dense_only = true,
+                                             .searchable = false,
+                                             .epi_warp_groups = 1,
+                                             .force_ntail = true};
+constexpr TileSpec kBF16_256x112_pair_p9 = {.block_m = 256,
+                                            .block_n = 112,
+                                            .block_k = 64,
+                                            .main_stages = 9,
+                                            .cluster_m = 2,
+                                            .dense_only = true,
+                                            .searchable = false,
+                                            .epi_warp_groups = 1,
+                                            .force_ntail = true};
+
+constexpr TileSpec kBF16_256x176_pair = {.block_m = 256,
+                                         .block_n = 176,
+                                         .block_k = 64,
+                                         .main_stages = 8,
+                                         .cluster_m = 2,
+                                         .dense_only = true,
+                                         .searchable = false,
+                                         .epi_warp_groups = 1,
+                                         .force_ntail = true};
+
+// Single-wave variants keep the same MMA and predication as their
+// persistent counterparts. No second accumulator is needed.
+consteval TileSpec DirectBF16Tile(TileSpec t, bool evict_b_first = false) {
+    t.epi_stages = 1;
+    t.dense_only = true;
+    t.searchable = false;
+    t.direct_grid = true;
+    t.evict_b_first = evict_b_first;
+    return t;
+}
+
+constexpr auto kDirect64x32 = DirectBF16Tile(kBF16_64x32_1wg_p18);
+constexpr auto kDirect64x64 = DirectBF16Tile(kBF16_64x64_1wg_p14);
+consteval TileSpec Direct64x64Tile(int stages) {
+    auto t = kDirect64x64;
+    t.main_stages = stages;
+    return t;
+}
+constexpr auto kDirect64x64P12 = Direct64x64Tile(12);
+constexpr auto kDirect64x64P13 = Direct64x64Tile(13);
+constexpr auto kDirect128x64P9 = DirectBF16Tile(
+    {.block_m = 128, .block_n = 64, .block_k = 64, .main_stages = 9});
+constexpr auto kDirect128x128P6 = DirectBF16Tile(kBF16_128x128_p6);
+constexpr auto kDirect128x64 = DirectBF16Tile(kBF16_128x64_pair_p18);
+constexpr auto kDirect128x96 = DirectBF16Tile(kBF16_128x96_pair_p16);
+constexpr auto kDirect128x128 = DirectBF16Tile(kBF16_128x128_pair_p14);
+constexpr auto kDirect128x224 = DirectBF16Tile(kBF16_128x224_pair_p10);
+constexpr auto kDirect256x112 = DirectBF16Tile(kBF16_256x112_pair_p9);
+
+constexpr auto kDirect128x128EvictB =
+    DirectBF16Tile(kBF16_128x128_pair_p14, true);
+constexpr auto kDirect256x224EvictB = DirectBF16Tile(kBF16_256x224_pair, true);
+
+constexpr auto kDirect128x192EvictB = DirectBF16Tile({.block_m = 128,
+                                                      .block_n = 192,
+                                                      .block_k = 64,
+                                                      .main_stages = 11,
+                                                      .cluster_m = 2,
+                                                      .epi_warp_groups = 1,
+                                                      .force_ntail = true},
+                                                     true);
+constexpr auto kDirect128x224EvictB =
+    DirectBF16Tile(kBF16_128x224_pair_p10, true);
+constexpr auto kDirect256x192EvictB = DirectBF16Tile(kBF16_256x192_pair, true);
+constexpr auto kDirect128x96EvictB =
+    DirectBF16Tile(kBF16_128x96_pair_p16, true);
+constexpr auto kDirect128x96Row = [] {
+    auto t = kDirect128x96EvictB;
+    t.row_tma_96_n = 1536;
+    return t;
+}();
+constexpr auto kDirect128x96RowTail = [] {
+    auto t = kDirect128x96Row;
+    t.row_tma_96_n = 1600;
+    return t;
+}();
+constexpr auto kDirect128x64EvictB =
+    DirectBF16Tile(kBF16_128x64_pair_p18, true);
+constexpr auto kDirect256x176 = DirectBF16Tile(kBF16_256x176_pair);
+
+constexpr auto kBF16ShortK224 = [] {
+    auto t = kBF16_256x224_pair;
+    t.short_k_224 = true;
+    return t;
+}();
+
+constexpr auto kBF16Staggered224 = [] {
+    auto t = kBF16ShortK224;
+    t.stagger_waves = 4;
+    return t;
+}();
+
+constexpr auto kBF16EightWave224 = [] {
+    auto t = kBF16ShortK224;
+    t.stagger_waves = 8;
+    return t;
+}();
+
+constexpr auto kDirectLongK224 = [] {
+    auto t = kDirect256x224EvictB;
+    t.block_k = 128;
+    t.main_stages = 3;
+    t.long_k_224 = true;
+    return t;
+}();
+
+constexpr auto kBF16TmaEvictD = [] {
+    auto t = kBF16_256x256_pair_tma_store;
+    t.evict_d_first = true;
+    return t;
+}();
+
+constexpr auto kBF16GroupedTmaEvictD = [] {
+    auto t = kBF16TmaEvictD;
+    t.group_m = 16;
+    return t;
+}();
+
+constexpr auto kBF16MixedN = [] {
+    auto t = kBF16Staggered224;
+    t.mixed_rows = 8;
+    return t;
+}();
+
+constexpr auto kBF16MixedEightWave = [] {
+    auto t = kBF16EightWave224;
+    t.mixed_rows = 8;
+    return t;
+}();
+
+constexpr auto kBF16MixedEightWave16Row = [] {
+    auto t = kBF16EightWave224;
+    t.mixed_rows = 16;
+    return t;
+}();
+
+inline constexpr std::array<TileSpec, 70> kBF16Tiles = {
+    kBF16_256x256_pair,
+    kBF16_256x256_pair_p7,
+    kBF16_256x128_pair,
+    kBF16_256x128_pair_ntail,
+    kBF16_256x128_pair_p9,
+    kBF16_256x128_pair_p9_ntail,
+    kBF16_256x192_pair,
+    kBF16_256x64_pair,
+    kBF16_128x256,
+    kBF16_128x128,
+    kBF16_128x64,
+    kBF16_128x32,
+    kBF16_128x64_pair_p18,
+    kBF16_64x128,
+    kBF16_64x96_p11,
+    kBF16_64x224,
+    kBF16_64x64,
+    kBF16_64x64_1wg,
+    kBF16_64x64_1wg_p14,
+    kBF16_64x32_1wg,
+    kBF16_64x32_1wg_p18,
+    kBF16_128x64_swap,
+    kBF16_128x32_swap,
+    kBF16_256x64_swap_pair,
+    kBF16_128x64x128_swap,
+    kBF16_128x256_ovlp16,
+    kBF16_128x128_p6,
+    kBF16_128x64_ovlp16,
+    kBF16_256x256_pair_dual_m,
+    kBF16_256x224_pair,
+    kBF16_256x256_pair_group16,
+    kBF16_256x256_pair_tma_store,
+    kBF16_256x224_pair_dual_m,
+    kBF16_256x96_pair,
+    kBF16_128x128_pair_p14,
+    kBF16_128x96_pair_p16,
+    kBF16_128x224_pair_p10,
+    kBF16_256x112_pair_p9,
+    kDirect64x64,
+    kDirect128x64,
+    kDirect128x96,
+    kDirect128x128,
+    kDirect128x224,
+    kDirect128x128EvictB,
+    kDirect256x224EvictB,
+    kDirect128x192EvictB,
+    kDirect128x224EvictB,
+    kDirect256x192EvictB,
+    kDirect128x96EvictB,
+    kDirect128x64EvictB,
+    kDirect256x176,
+    kBF16_256x176_pair,
+    kBF16ShortK224,
+    kBF16Staggered224,
+    kBF16EightWave224,
+    kDirectLongK224,
+    kBF16TmaEvictD,
+    kBF16GroupedTmaEvictD,
+    kBF16MixedN,
+    kBF16MixedEightWave,
+    kBF16MixedEightWave16Row,
+    kDirect256x112,
+    kDirect64x64P12,
+    kDirect64x64P13,
+    kDirect64x32,
+    kBF16_128x64_swap_evict_a,
+    kDirect128x64P9,
+    kDirect128x128P6,
+    kDirect128x96Row,
+    kDirect128x96RowTail,
 };
 
 consteval int Bf16TileId(const TileSpec& t) {
@@ -630,6 +1071,21 @@ static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
                             kBF16_256x256_pair_p7, 256, 256, 64, 7, 2>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
+                            kBF16_256x256_pair_dual_m, 256, 256, 64, 4, 2>());
+static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
+                            kBF16_256x224_pair, 256, 224, 64, 7, 2, 1, 0, 2>());
+static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
+                            kBF16_256x256_pair_group16, 256, 256, 64, 7, 2>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
+                  kBF16_256x256_pair_tma_store, 256, 256, 64, 6, 2>());
+static_assert(kBF16_256x224_pair_dual_m.act_m() == 512);
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x224_pair_dual_m,
+                  256, 224, 64, 4, 2, 1, 0, 1>());
+static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x96_pair,
+                            256, 96, 64, 10, 2, 1, 0, 1>());
+static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense,
                             kBF16_256x128_pair, 256, 128, 64, 8, 2>());
 static_assert(
     BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x128_pair_ntail,
@@ -654,6 +1110,21 @@ static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_128x32, 128,
 static_assert(
     BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_128x64_pair_p18, 128,
                   64, 64, 18, 2, 1, 0, 1>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_128x128_pair_p14, 128,
+                  128, 64, 14, 2, 1, 0, 1, false, true>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_128x96_pair_p16, 128,
+                  96, 64, 16, 2, 1, 0, 1, false, true>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_128x224_pair_p10, 128,
+                  224, 64, 10, 2, 1, 0, 1, false, true>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x112_pair_p9, 256,
+                  112, 64, 9, 2, 1, 0, 1, false, true>());
+static_assert(
+    BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_256x176_pair, 256,
+                  176, 64, 8, 2, 1, 0, 1, false, true>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_64x128, 64,
                             128, 64, 8>());
 static_assert(BF16TileLocks<MmaKind::BF16, KernelMode::Dense, kBF16_64x96_p11,

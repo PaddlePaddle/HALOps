@@ -21,14 +21,25 @@ namespace halops {
 
 template <typename KernelTraits>
 struct CollectiveMainloop {
-    using GmemTiledLoad =
-        cute::conditional_t<KernelTraits::KNumCTA == 1, cute::SM90_TMA_LOAD,
-                            cute::SM100_TMA_2SM_LOAD_MULTICAST>;
+    // A direct grid has just one MMA atom per cluster, so neither
+    // operand needs to be sent to another atom.
+    using GmemTiledLoad = cute::conditional_t<
+        KernelTraits::KNumCTA == 1, cute::SM90_TMA_LOAD,
+        cute::conditional_t<KernelTraits::KDirectGrid, cute::SM100_TMA_2SM_LOAD,
+                            cute::SM100_TMA_2SM_LOAD_MULTICAST>>;
 
     using TiledMma = typename KernelTraits::TiledMma;
     using TiledMma_SF = typename KernelTraits::TiledMma_SF;
     using TiledMmaForSF = typename KernelTraits::TiledMmaForSF;
     static constexpr bool KIsBF16 = KernelTraits::KIsBF16;
+    static constexpr bool KDualM = KernelTraits::KDualM;
+    static constexpr bool KDirect112 = KernelTraits::KDirect112;
+    static constexpr bool KSmallDirect = KernelTraits::KSmallDirect;
+    static constexpr bool KRowTma =
+        KDirect112 || KSmallDirect || KernelTraits::KRowTma96;
+    static constexpr int KMTiles = KernelTraits::KMTiles;
+    static constexpr int KRowsA =
+        KernelTraits::KScheduledM / KernelTraits::KNumCTA;
     using AtomThrID = typename TiledMma::AtomThrID;
     using UtccpOp = cute::conditional_t<KernelTraits::KNumCTA == 1,
                                         cute::SM100_UTCCP_4x32dp128bit_1cta,
@@ -98,14 +109,17 @@ struct CollectiveMainloop {
             cute::repeat_like(StrideA{}, int32_t(0)), StrideA{}),
         SmemLayoutA{}(cute::_, cute::_, cute::_, cute::Int<0>{}), TileShape{},
         TiledMma{}, ClusterLayout_VMNK{}));
+    // Select the three box modes directly. Slicing the stage through
+    // the swizzle requires a whole number of swizzle groups (56 rows
+    // in a 256x112 pair do not satisfy that constraint).
     using TMALoad_B = decltype(cute::make_tma_atom_B_sm100(
         GmemTiledLoad{},
         cute::make_tensor(
             cute::make_gmem_ptr(
                 static_cast<typename TiledMma::ValTypeB const*>(nullptr)),
             cute::repeat_like(StrideB{}, int32_t(0)), StrideB{}),
-        SmemLayoutB{}(cute::_, cute::_, cute::_, cute::Int<0>{}), TileShape{},
-        TiledMma{}, ClusterLayout_VMNK{}));
+        cute::take<0, 3>(SmemLayoutB{}), TileShape{}, TiledMma{},
+        ClusterLayout_VMNK{}));
     using TMALoad_SFA = decltype(cute::make_tma_atom_A_sm100<uint16_t>(
         GmemTiledLoad{},
         cute::make_tensor(static_cast<TypeSF const*>(nullptr), LayoutSFA{}),
@@ -147,7 +161,8 @@ struct CollectiveMainloop {
         cutlass::bits_to_bytes(static_cast<uint32_t>(
             cute::cosize(cute::take<0, 3>(SmemLayoutA{})) *
             cute::sizeof_bits_v<TypeA> * cute::size(AtomThrShapeMNK{})));
-    static constexpr uint32_t TmaTransactionBytesA = TmaTransactionBytesAFull;
+    static constexpr uint32_t TmaTransactionBytesA =
+        KMTiles * TmaTransactionBytesAFull;
     CUTLASS_HOST_DEVICE static int NarrowARows(int m, int num_experts) {
         if constexpr (KernelTraits::KNarrowA) {
             const int rows = KernelTraits::KernelType == KernelMode::Batch
@@ -227,8 +242,7 @@ struct CollectiveMainloop {
         // IsSfbUnaligned only: SFB as (512-byte atom, k-block, n-atom), boxed
         // to a run of KSfbAtoms atoms.  Unused otherwise.
         cute::TmaDescriptor sfb_run_desc;
-        // Hand-built A descriptor whose box M is min(m, KBlockM) rows.
-        // Used when KernelTraits::KNarrowA and m < KBlockM.
+        // Custom A box for narrow rows or two contiguous M tiles per CTA.
         cute::TmaDescriptor a_run_desc;
         cute::TmaDescriptor act_row_desc;
         int m;
@@ -308,18 +322,58 @@ struct CollectiveMainloop {
                     args.ptr_b)),
             args.layout_B);
 
-        TMALoad_A tma_load_A = cute::make_tma_atom_A_sm100(
-            GmemTiledLoad{}, tensor_a,
-            SmemLayoutA{}(cute::_, cute::_, cute::_, cute::Int<0>{}),
-            TileShape{}, TiledMma{}, cluster_layout_vmnk);
+        TMALoad_A tma_load_A = [&]() {
+            if constexpr (KDualM || KRowTma) {
+                return TMALoad_A{};
+            } else {
+                return cute::make_tma_atom_A_sm100(
+                    GmemTiledLoad{}, tensor_a,
+                    SmemLayoutA{}(cute::_, cute::_, cute::_, cute::Int<0>{}),
+                    TileShape{}, TiledMma{}, cluster_layout_vmnk);
+            }
+        }();
 
-        TMALoad_B tma_load_B = cute::make_tma_atom_B_sm100(
-            GmemTiledLoad{}, tensor_b,
-            SmemLayoutB{}(cute::_, cute::_, cute::_, cute::Int<0>{}),
-            TileShape{}, TiledMma{}, cluster_layout_vmnk);
+        TMALoad_B tma_load_B = [&]() {
+            if constexpr (KernelTraits::KMixedN || KRowTma) {
+                return TMALoad_B{};
+            } else {
+                return cute::make_tma_atom_B_sm100(
+                    GmemTiledLoad{}, tensor_b, cute::take<0, 3>(SmemLayoutB{}),
+                    TileShape{}, TiledMma{}, cluster_layout_vmnk);
+            }
+        }();
 
         // BF16: SF pointers are null, so return default-constructed atoms.
         if constexpr (KIsBF16) {
+            cute::TmaDescriptor a_run_desc{};
+            // Direct row loads use 256-byte L2 promotion for both operands.
+            if constexpr (KDualM || KRowTma) {
+                EncodeTmaDesc<2>(&a_run_desc, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                                 args.ptr_a,
+                                 {cuuint64_t(k), cuuint64_t(args.m)},
+                                 {cuuint64_t(k) * sizeof(TypeA)},
+                                 {KernelTraits::KBlockK, KRowsA},
+                                 CU_TENSOR_MAP_SWIZZLE_128B, "BF16 A");
+            }
+            // Reuse the two unused BF16 descriptors (sfb_run_desc,
+            // act_row_desc) for the full and narrow B boxes respectively.
+            cute::TmaDescriptor full_b{}, tail_b{};
+            if constexpr (KernelTraits::KMixedN || KRowTma) {
+                const auto encode_b = [&](cute::TmaDescriptor& desc,
+                                          unsigned rows) {
+                    EncodeTmaDesc<2>(&desc, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+                                     args.ptr_b,
+                                     {cuuint64_t(k),
+                                      cuuint64_t(cute::size<0>(args.layout_B))},
+                                     {cuuint64_t(k) * sizeof(TypeB)},
+                                     {KernelTraits::KBlockK, rows},
+                                     CU_TENSOR_MAP_SWIZZLE_128B, "BF16 B");
+                };
+                encode_b(full_b, KernelTraits::KBlockN / KernelTraits::KNumCTA);
+                if constexpr (KernelTraits::KMixedN) {
+                    encode_b(tail_b, KernelTraits::KLastWaveN / 2);
+                }
+            }
             return {args.layout_A,
                     args.layout_B,
                     args.layout_SFA,
@@ -328,9 +382,9 @@ struct CollectiveMainloop {
                     tma_load_B,
                     TMALoad_SFA{},
                     TMALoad_SFB{},
-                    cute::TmaDescriptor{},
-                    cute::TmaDescriptor{},
-                    cute::TmaDescriptor{},
+                    full_b,
+                    a_run_desc,
+                    tail_b,
                     args.m,
                     k,
                     args.num_experts};
@@ -670,19 +724,171 @@ struct CollectiveMainloop {
             KernelTraits::KBlockK;
         [[maybe_unused]] const auto load_rows =
             [&](const cute::TmaDescriptor* desc, BarrierType* bar,
-                auto* smem_base, int smem_row, uint32_t k, int32_t row) {
+                auto* smem_base, int smem_row, uint32_t k, int32_t row,
+                cute::TMA::CacheHintSm90 hint =
+                    cute::TMA::CacheHintSm90::EVICT_NORMAL) {
                 using RowLoad =
                     cute::conditional_t<KernelTraits::KNumCTA == 1,
                                         cute::SM90_TMA_LOAD_2D,
                                         cute::SM100_TMA_2SM_LOAD_2D>;
                 RowLoad::copy(desc, reinterpret_cast<uint64_t*>(bar),
-                              static_cast<uint64_t>(
-                                  cute::TMA::CacheHintSm90::EVICT_NORMAL),
+                              static_cast<uint64_t>(hint),
                               smem_base + smem_row * KernelTraits::KBlockK,
                               static_cast<int32_t>(k * KernelTraits::KBlockK),
                               row);
             };
 
+        if constexpr (KernelTraits::KRowTma96) {
+            // Each CTA supplies half of both panels to the pair. Keep A
+            // resident preferentially since it feeds more output tiles.
+            constexpr int stages = KernelTraits::KPrologueStages;
+            static_assert(KRowsA == 64 && kBStageRows == 48 &&
+                          stages == KernelTraits::KBStages);
+            const int a_row = scheduler.m_idx() * KernelTraits::KBlockM +
+                              scheduler.cta_v() * KRowsA;
+            const int b_row = scheduler.n_idx() * KernelTraits::KBlockN +
+                              scheduler.cta_v() * kBStageRows;
+            auto& state = mainloop_pipe_producer_state;
+            const uint32_t count = scheduler.k_end();
+            const auto step = [&](uint32_t k) {
+                ab_pipeline.producer_acquire(
+                    state, ab_pipeline.producer_try_acquire(state, k < stages));
+                if (select_thr) {
+                    auto* bar = ab_pipeline.producer_get_barrier(state);
+                    load_rows(&mainloop_params.sfb_run_desc, bar,
+                              shared_storage.B.begin(),
+                              state.index() * kBStageRows, k, b_row,
+                              cute::TMA::CacheHintSm90::EVICT_FIRST);
+                    load_rows(&mainloop_params.a_run_desc, bar,
+                              shared_storage.A.begin(), state.index() * KRowsA,
+                              k, a_row);
+                }
+                ++state;
+            };
+            // FitsRowTma96 guarantees a full first pass through empty slots.
+#pragma unroll
+            for (uint32_t k = 0; k < stages; ++k) step(k);
+#pragma unroll 2
+            for (uint32_t k = stages; k < count; ++k) step(k);
+            ab_pipeline.producer_tail(state);
+            return;
+        }
+
+        if constexpr (KSmallDirect) {
+            // One CTA per output tile. A and B share a transaction barrier
+            // for each K step, but their shared memory rings can differ.
+            constexpr int lead =
+                KernelTraits::KBStages - KernelTraits::KPrologueStages;
+            static_assert(KRowsA == KernelTraits::KBlockM &&
+                          kBStageRows == KernelTraits::KBlockN);
+            auto& state = mainloop_pipe_producer_state;
+            auto a_bar = state;
+            cutlass::PipelineState<KernelTraits::KPrologueStages> a_state;
+            const uint32_t count = scheduler.k_end();
+            const auto load_a = [&](uint32_t k) {
+                load_rows(&mainloop_params.a_run_desc,
+                          ab_pipeline.producer_get_barrier(a_bar),
+                          shared_storage.A.begin(), a_state.index() * KRowsA, k,
+                          scheduler.m_idx() * KRowsA);
+                ++a_bar;
+                ++a_state;
+            };
+
+            // B[k] and A[k-lead] both replace data from k-KBStages.
+            // Only the first pass through the empty slots can skip waits.
+#pragma unroll 2
+            for (uint32_t k = 0; k < count; ++k) {
+                ab_pipeline.producer_acquire(
+                    state, ab_pipeline.producer_try_acquire(
+                               state, k < KernelTraits::KBStages));
+                if (select_thr) {
+                    load_rows(&mainloop_params.sfb_run_desc,
+                              ab_pipeline.producer_get_barrier(state),
+                              shared_storage.B.begin(),
+                              state.index() * kBStageRows, k,
+                              scheduler.n_idx() * kBStageRows,
+                              cute::TMA::CacheHintSm90::EVICT_FIRST);
+                    if (k >= lead) load_a(k - lead);
+                }
+                ++state;
+            }
+
+            // Drain the remaining A panels. Wait for their previous owners
+            // without arming a nonexistent B transfer or advancing the tail.
+            auto reuse = state;
+#pragma unroll
+            for (uint32_t j = 0; j < lead; ++j) {
+                if (count + j < lead) continue;
+                if (count + j >= KernelTraits::KBStages) {
+                    shared_storage.mainloop.empty_barrier_[reuse.index()].wait(
+                        reuse.phase());
+                }
+                if (select_thr) load_a(count + j - lead);
+                ++reuse;
+            }
+            ab_pipeline.producer_tail(state);
+            return;
+        }
+
+        if constexpr (KDirect112) {
+            // The direct grid covers one full K range per CTA pair.
+            constexpr int stride = cute::stride<3>(SmemLayoutB{}.layout_b()) /
+                                   KernelTraits::KBlockK;
+            static_assert(kBStageRows == 56 && stride == 64);
+            const int a_row = scheduler.m_idx() * KernelTraits::KBlockM +
+                              scheduler.cta_v() * KRowsA;
+            const int b_row = scheduler.n_idx() * KernelTraits::KBlockN +
+                              scheduler.cta_v() * kBStageRows;
+            auto& state = mainloop_pipe_producer_state;
+            cutlass::PipelineState<KernelTraits::KPrologueStages> a_state;
+            const auto load_b = [&](BarrierType* bar, uint32_t k) {
+                load_rows(&mainloop_params.sfb_run_desc, bar,
+                          shared_storage.B.begin(), state.index() * stride, k,
+                          b_row, cute::TMA::CacheHintSm90::EVICT_FIRST);
+            };
+            const auto load_a = [&](BarrierType* bar, uint32_t k) {
+                load_rows(&mainloop_params.a_run_desc, bar,
+                          shared_storage.A.begin(), a_state.index() * KRowsA, k,
+                          a_row);
+            };
+
+            // Acquiring B[k] also proves that A[k-1] can reuse its slot:
+            // the previous owner of both slots was K step k-10.
+            const uint32_t count = scheduler.k_end();
+            // All slots start empty. Skip the initial waits but still arm
+            // each transaction barrier before issuing its first B load.
+            ab_pipeline.producer_acquire(
+                state, ab_pipeline.producer_try_acquire(state, true));
+            auto* prev = ab_pipeline.producer_get_barrier(state);
+            if (select_thr) load_b(prev, 0);
+            ++state;
+#pragma unroll 2
+            for (uint32_t k = 1; k < count; ++k) {
+                ab_pipeline.producer_acquire(
+                    state, ab_pipeline.producer_try_acquire(
+                               state, k < KernelTraits::KBStages));
+                if (select_thr) {
+                    auto* bar = ab_pipeline.producer_get_barrier(state);
+                    load_b(bar, k);
+                    load_a(prev, k - 1);
+                    ++a_state;
+                    prev = bar;
+                }
+                ++state;
+            }
+            // The final A load has no following B acquire. Its slot last
+            // held step count - KBStages. Wait for that MMA release without
+            // arming another full barrier (there is no B[count]).
+            if (count >= KernelTraits::KBStages) {
+                shared_storage.mainloop.empty_barrier_[state.index()].wait(
+                    state.phase());
+            }
+            if (select_thr) load_a(prev, count - 1);
+            ab_pipeline.producer_tail(state);
+            return;
+        }
+
+        unsigned load_tile = 0;
         while (scheduler.is_valid()) {
             uint32_t m_idx = scheduler.m_idx();
             uint32_t n_idx = scheduler.n_idx();
@@ -702,8 +908,26 @@ struct CollectiveMainloop {
             // Producer and consumer must use the same scheduler K slice.
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
+#pragma unroll(KernelTraits::KDirectGrid ? 2 : 0)
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
-                ab_pipeline.producer_acquire(mainloop_pipe_producer_state);
+                if constexpr (KernelTraits::KMixedN) {
+                    // PipelineTmaAsync::producer_acquire assumes a fixed byte
+                    // count. Keep its phase and leader rules, but account for
+                    // both CTAs' actual TMA boxes on this wave.
+                    const auto& state = mainloop_pipe_producer_state;
+                    auto& pipe = shared_storage.mainloop;
+                    pipe.empty_barrier_[state.index()].wait(state.phase());
+                    if (blockIdx.x == 0 && (threadIdx.x & 31) == 0) {
+                        const uint32_t cols = scheduler.mixed_tail()
+                                                  ? KernelTraits::KLastWaveN
+                                                  : KernelTraits::KBlockN;
+                        pipe.full_barrier_[state.index()].arrive_and_expect_tx(
+                            TmaTransactionBytesA +
+                            cols * KernelTraits::KBlockK * sizeof(TypeB));
+                    }
+                } else {
+                    ab_pipeline.producer_acquire(mainloop_pipe_producer_state);
+                }
                 BarrierType* tma_barrier = ab_pipeline.producer_get_barrier(
                     mainloop_pipe_producer_state);
                 prologue_stage_idx = mainloop_pipe_producer_state.index();
@@ -719,8 +943,57 @@ struct CollectiveMainloop {
                                 &shared_storage.sf_full[prologue_stage_idx]),
                             prologue_stage_idx, k_tile_id, b_row0, expert_idx);
                     }
+                    auto issue_b = [&]() {
+                        auto load_b = [&]() {
+                            if constexpr (KernelTraits::KEvictBFirst) {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b,
+                                    cute::TMA::CacheHintSm100::EVICT_FIRST);
+                            } else {
+                                return mainloop_params.tma_load_B.with(
+                                    *tma_barrier, mcast_mask_b);
+                            }
+                        }();
+                        cute::copy(load_b,
+                                   b_tile(tma_gB, n_idx, k_tile_id, expert_idx),
+                                   tma_sB(cute::_, (cute::Int<0>{},
+                                                    prologue_stage_idx)));
+                    };
+                    constexpr bool load_b_first =
+                        KernelTraits::KStaggerStores || KernelTraits::KLongK224;
+                    if constexpr (KernelTraits::KMixedN) {
+                        // Keep the full shared-memory stage stride. Only
+                        // the last wave uses a smaller B box per CTA.
+                        static_assert(kBStageRows == 112);
+                        const bool tail = scheduler.mixed_tail();
+                        constexpr int tail_rows = KernelTraits::KLastWaveN / 2;
+                        constexpr auto hint =
+                            KernelTraits::KEvictBFirst
+                                ? cute::TMA::CacheHintSm100::EVICT_FIRST
+                                : cute::TMA::CacheHintSm100::EVICT_NORMAL;
+                        cute::SM100_TMA_2SM_LOAD_2D::copy(
+                            tail ? &mainloop_params.act_row_desc
+                                 : &mainloop_params.sfb_run_desc,
+                            reinterpret_cast<uint64_t*>(tma_barrier),
+                            static_cast<uint64_t>(hint),
+                            shared_storage.B.begin() +
+                                prologue_stage_idx * kBStageRows *
+                                    KernelTraits::KBlockK,
+                            k_tile_id * KernelTraits::KBlockK,
+                            scheduler.column_begin() +
+                                blockIdx.x * (tail ? tail_rows : kBStageRows));
+                    } else if constexpr (load_b_first) {
+                        issue_b();
+                    }
                     bool a_issued = false;
-                    if constexpr (KernelTraits::KNarrowA) {
+                    if constexpr (KDualM) {
+                        load_rows(&mainloop_params.a_run_desc, tma_barrier,
+                                  shared_storage.A.begin(),
+                                  prologue_stage_idx * KRowsA, k_tile_id,
+                                  m_idx * KernelTraits::KScheduledM +
+                                      scheduler.cta_v() * KRowsA);
+                        a_issued = true;
+                    } else if constexpr (KernelTraits::KNarrowA) {
                         if (narrow_a) {
                             load_rows(
                                 &mainloop_params.a_run_desc, tma_barrier,
@@ -732,8 +1005,17 @@ struct CollectiveMainloop {
                         }
                     }
                     if (!a_issued) {
-                        cute::copy(mainloop_params.tma_load_A.with(
-                                       *tma_barrier, mcast_mask_a),
+                        auto load_a = [&]() {
+                            if constexpr (KernelTraits::KEvictAFirst) {
+                                return mainloop_params.tma_load_A.with(
+                                    *tma_barrier, mcast_mask_a,
+                                    cute::TMA::CacheHintSm90::EVICT_FIRST);
+                            } else {
+                                return mainloop_params.tma_load_A.with(
+                                    *tma_barrier, mcast_mask_a);
+                            }
+                        }();
+                        cute::copy(load_a,
                                    a_tile(tma_gA, m_idx, k_tile_id, expert_idx),
                                    tma_sA(cute::_, (cute::Int<0>{},
                                                     prologue_stage_idx)));
@@ -745,12 +1027,8 @@ struct CollectiveMainloop {
                                   b_row0 + scheduler.cta_v() *
                                                (KernelTraits::KBlockN /
                                                 KernelTraits::KNumCTA));
-                    } else {
-                        cute::copy(mainloop_params.tma_load_B.with(
-                                       *tma_barrier, mcast_mask_b),
-                                   b_tile(tma_gB, n_idx, k_tile_id, expert_idx),
-                                   tma_sB(cute::_, (cute::Int<0>{},
-                                                    prologue_stage_idx)));
+                    } else if constexpr (!load_b_first) {
+                        issue_b();
                     }
                     if constexpr (!KIsBF16) {
                         cute::copy(
@@ -773,8 +1051,21 @@ struct CollectiveMainloop {
                                       k_tile_id, b_row0, expert_idx);
                     }
                 }
+                if constexpr (KernelTraits::KStaggerStores) {
+                    // Let group 0 store immediately. Signal the other groups
+                    // after submitting steps 8, 12 and 16 of the next tile.
+                    const unsigned group = blockIdx.y & 3;
+                    const unsigned mark = 3u + 4u * group;
+                    if (select_thr && group && load_tile > 0 &&
+                        load_tile <= KernelTraits::KStoreTransitions &&
+                        k_tile_id == cute::min(mark, k_hi - 1)) {
+                        cutlass::arch::ClusterBarrier::arrive(
+                            &shared_storage.store_ready[load_tile - 1]);
+                    }
+                }
                 ++mainloop_pipe_producer_state;
             }
+            if constexpr (KernelTraits::KStaggerStores) ++load_tile;
             scheduler.advance();
         }
         ab_pipeline.producer_tail(mainloop_pipe_producer_state);
@@ -922,6 +1213,8 @@ struct CollectiveMainloop {
         auto thr_tSFB_s2t = thr_copy_s2t_SFB.partition_D(tmem_SFB_compact);
 
         MainloopPipelineState mainloop_pipe_consumer_state;
+        [[maybe_unused]] cutlass::PipelineState<KernelTraits::KPrologueStages>
+            a_state;
         AccumulatorPipelineState accumulator_pipe_producer_state =
             cutlass::make_producer_start_state<AccumulatorPipeline>();
 
@@ -939,6 +1232,12 @@ struct CollectiveMainloop {
                 }
             }
             epilogue_stage_idx = accumulator_pipe_producer_state.index();
+            if constexpr (KDualM) {
+                // Both accumulators are live throughout the same K loop.
+                auto second = accumulator_pipe_producer_state;
+                ++second;
+                accumulator_pipeline.producer_acquire(second);
+            }
 
             int n_idx = scheduler.n_idx();
             [[maybe_unused]] uint32_t sfb_mma_col = 0;
@@ -967,10 +1266,19 @@ struct CollectiveMainloop {
                 }
             }();
 
+            if constexpr (KernelTraits::KMixedN) {
+                // Only the N field changes. The K-major descriptors and
+                // the two full-size TMEM accumulator slots stay in place.
+                const int cols = scheduler.mixed_tail()
+                                     ? KernelTraits::KLastWaveN
+                                     : KernelTraits::KBlockN;
+                tiled_mma.idesc_.n_dim_ = cols >> 3;
+            }
             tiled_mma.accumulate_ = cute::UMMA::ScaleOut::Zero;
 
             const uint32_t k_lo = scheduler.k_begin();
             const uint32_t k_hi = scheduler.k_end();
+#pragma unroll(KernelTraits::KDirectGrid ? 2 : 0)
             for (uint32_t k_tile_id = k_lo; k_tile_id < k_hi; ++k_tile_id) {
                 prologue_stage_idx = mainloop_pipe_consumer_state.index();
                 if constexpr (KStreamK) {
@@ -996,18 +1304,34 @@ struct CollectiveMainloop {
                     }
                 }
 
-                CUTLASS_PRAGMA_UNROLL
-                for (uint32_t k_block_id = 0; k_block_id < iter_k;
-                     ++k_block_id) {
-                    if constexpr (KIsBF16) {
-                        gemm(tiled_mma,
-                             tile_rA(cute::_, cute::_, k_block_id,
-                                     prologue_stage_idx),
-                             tile_rB(cute::_, cute::_, k_block_id,
-                                     prologue_stage_idx),
-                             tmem_accumulators(cute::_, cute::_, cute::_,
-                                               epilogue_stage_idx));
-                    } else {
+                if constexpr (KIsBF16) {
+                    const int a_stage =
+                        KRowTma ? a_state.index() : prologue_stage_idx;
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int tile = 0; tile < KMTiles; ++tile) {
+                        if constexpr (KDualM) {
+                            tiled_mma.accumulate_ =
+                                k_tile_id == k_lo ? cute::UMMA::ScaleOut::Zero
+                                                  : cute::UMMA::ScaleOut::One;
+                        }
+                        CUTLASS_PRAGMA_UNROLL
+                        for (uint32_t k_block_id = 0; k_block_id < iter_k;
+                             ++k_block_id) {
+                            gemm(tiled_mma,
+                                 tile_rA(cute::_, cute::_, k_block_id,
+                                         a_stage * KMTiles + tile),
+                                 tile_rB(cute::_, cute::_, k_block_id,
+                                         prologue_stage_idx),
+                                 tmem_accumulators(
+                                     cute::_, cute::_, cute::_,
+                                     KDualM ? tile : epilogue_stage_idx));
+                            tiled_mma.accumulate_ = cute::UMMA::ScaleOut::One;
+                        }
+                    }
+                } else {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (uint32_t k_block_id = 0; k_block_id < iter_k;
+                         ++k_block_id) {
                         gemm(tiled_mma.with(
                                  tiled_mma.accumulate_,
                                  tmem_SFA(cute::_, cute::_, k_block_id),
@@ -1018,20 +1342,25 @@ struct CollectiveMainloop {
                                      prologue_stage_idx),
                              tmem_accumulators(cute::_, cute::_, cute::_,
                                                epilogue_stage_idx));
+                        tiled_mma.accumulate_ = cute::UMMA::ScaleOut::One;
                     }
-                    tiled_mma.accumulate_ = cute::UMMA::ScaleOut::One;
                 }
 
                 mainloop_pipeline.consumer_release(
                     mainloop_pipe_consumer_state);
 
+                if constexpr (KRowTma) ++a_state;
                 ++mainloop_pipe_consumer_state;
             }
 
             accumulator_pipeline.producer_commit(
                 accumulator_pipe_producer_state);
-
             ++accumulator_pipe_producer_state;
+            if constexpr (KDualM) {
+                accumulator_pipeline.producer_commit(
+                    accumulator_pipe_producer_state);
+                ++accumulator_pipe_producer_state;
+            }
             scheduler.advance();
 
             if constexpr (!KStreamK) {

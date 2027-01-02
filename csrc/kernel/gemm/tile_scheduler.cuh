@@ -21,6 +21,22 @@
 
 namespace halops {
 
+// Each full 4x4 group of CTA pairs visits four N tiles of one A panel
+// consecutively. The final 64 columns at N=1600 need all four M rows.
+struct RowTma96Coord {
+    unsigned m;
+    unsigned n;
+};
+
+template <int N>
+CUTE_HOST_DEVICE constexpr RowTma96Coord RowTma96Index(unsigned y, unsigned z) {
+    static_assert(N == 1536 || N == 1600);
+    if constexpr (N == 1600) {
+        if (z == 16) return {y, z};
+    }
+    return {z % 4, (z / 4) * 4 + y};
+}
+
 // Persistent tile scheduler: clusters stride over a global tile space ordered
 // expert by expert (non-Masked modes form a single logical expert).
 // - UseTileSwizzle: S x S blocks, S in [2,8] dividing both expert dims if
@@ -106,7 +122,9 @@ struct TileScheduler {
                                           int const* expert_ids = nullptr,
                                           int num_clusters = 0,
                                           int k_tiles = 0) {
-        constexpr int kTileM = cute::size<0>(TileShape{});
+        // Only the grid changes for dual M. Traversal still compares the
+        // physical operand sizes (m and n) for L2 reuse.
+        constexpr int kTileM = KernelTraits::KScheduledM;
         constexpr int kTileN = cute::size<1>(TileShape{});
 
         int tile_num_m = (m + kTileM - 1) / kTileM;
@@ -165,7 +183,7 @@ struct TileScheduler {
         // N-fast.
         bool traverse_m_fast = false;
         if constexpr (KernelTraits::KernelType == KernelMode::Dense &&
-                      !SwapAB) {
+                      !SwapAB && KernelTraits::KGroupM == 1) {
             static const bool mfast_enabled = [] {
                 const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");
                 return e == nullptr || e[0] != '0';
@@ -441,6 +459,35 @@ struct TileScheduler {
           streamk_rem_(params.streamk_rem),
           streamk_splits_(params.streamk_splits),
           k_tiles_(params.k_tiles) {
+        if constexpr (KernelTraits::KShortK224) {
+            // Defer coordinates until the cluster barrier is in flight.
+            return;
+        }
+        if constexpr (KernelTraits::KDirectGrid) {
+            // One complete output tile per cluster. The two CTAs of a
+            // pair share y and z, and x selects the local MMA participant.
+            cta_v_ = blockIdx.x;
+            if constexpr (KernelTraits::KLongK224) {
+                // Each z plane covers two M rows across all N columns.
+                m_idx_ = (blockIdx.y % 2) + blockIdx.z * 2;
+                n_idx_ = blockIdx.y / 2;
+            } else if constexpr (KernelTraits::KRowTma96) {
+                const auto tile = RowTma96Index<KernelTraits::KRowTma96N>(
+                    blockIdx.y, blockIdx.z);
+                m_idx_ = tile.m;
+                n_idx_ = tile.n;
+            } else {
+                m_idx_ = blockIdx.y;
+                n_idx_ = blockIdx.z;
+            }
+            expert_idx_ = 0;
+            k_begin_ = 0;
+            k_end_ = k_tiles_;
+            partial_slot_ = -1;
+            is_valid_ = true;
+            return;
+        }
+
         if constexpr (!kAlwaysCompact) {
             tile_num_m_ = ceil_div(params.m, size<0>(TileShape{}));
             tile_num_n_ = ceil_div(params.n, size<1>(TileShape{}));
@@ -532,6 +579,36 @@ struct TileScheduler {
         find_next_valid_tile();
     }
 
+    CUTLASS_DEVICE void init_short_k_224() {
+        current_tile_id_ = blockIdx.y;
+        advance_step_ = gridDim.y;
+        cta_v_ = blockIdx.x;
+        // Every pair participates in the narrow last wave.
+        tile_end_ = KernelTraits::KMixedN
+                        ? (KernelTraits::KStoreTransitions + 1) * advance_step_
+                        : total_tiles_;
+        k_begin_ = 0;
+        k_end_ = k_tiles_;
+        partial_slot_ = -1;
+        find_next_valid_tile();
+    }
+
+    CUTLASS_DEVICE bool mixed_tail() const {
+        return KernelTraits::KMixedN &&
+               current_tile_id_ >= KernelTraits::KStoreTransitions * 76;
+    }
+
+    // After one pass over all M rows, the next pair revisits this row.
+    // Subtract the unused columns of each earlier narrow tile on it.
+    CUTLASS_DEVICE uint32_t column_begin() const {
+        static_assert(KernelTraits::KMixedRows > 0);
+        constexpr unsigned delta =
+            KernelTraits::KBlockN - KernelTraits::KLastWaveN;
+        const unsigned prior = blockIdx.y / KernelTraits::KMixedRows;
+        return n_idx_ * KernelTraits::KBlockN -
+               (mixed_tail() ? delta * prior : 0u);
+    }
+
     CUTLASS_DEVICE int cta_v() const { return cta_v_; }
     CUTLASS_DEVICE bool is_valid() const { return is_valid_; }
     CUTLASS_DEVICE uint32_t m_idx() const { return m_idx_; }
@@ -547,8 +624,12 @@ struct TileScheduler {
     CUTLASS_DEVICE int partial_slot() const { return partial_slot_; }
 
     CUTLASS_DEVICE void advance() {
-        current_tile_id_ += advance_step_;
-        find_next_valid_tile();
+        if constexpr (KernelTraits::KDirectGrid) {
+            is_valid_ = false;
+        } else {
+            current_tile_id_ += advance_step_;
+            find_next_valid_tile();
+        }
     }
 
   private:
@@ -607,6 +688,15 @@ struct TileScheduler {
 
         // Normal: q = local m, r = local n; SwapAB: swapped.
         int q, r;
+        if constexpr (KernelTraits::KGroupM > 1) {
+            // Visit a full group of M tiles before advancing along N.
+            // The dispatch alignment check guarantees no partial group.
+            constexpr int group = KernelTraits::KGroupM;
+            divmod_blocks_.fast_divmod(q, r, local_tile / group);
+            cluster_m = q * group + local_tile % group;
+            cluster_n = r;
+            return true;
+        }
         divmod_blocks_.fast_divmod(q, r, local_tile);
 
         if constexpr (SwapAB) {
@@ -689,6 +779,16 @@ struct TileScheduler {
     // Scan forward from current_tile_id_ to find the next valid tile,
     // caching its coordinates in m_idx_/n_idx_/expert_idx_/is_valid_.
     CUTLASS_DEVICE void find_next_valid_tile() {
+        if constexpr (KernelTraits::KShortK224) {
+            // M-fast traversal with power-of-two rows and no K splits.
+            is_valid_ = current_tile_id_ < tile_end_;
+            const unsigned rows =
+                KernelTraits::KMixedN ? KernelTraits::KMixedRows : expert_ctm_;
+            m_idx_ = current_tile_id_ & (rows - 1);
+            n_idx_ = current_tile_id_ >> (__ffs(rows) - 1);
+            expert_idx_ = 0;
+            return;
+        }
         // This fast path excludes stream-K folding and M-fast traversal.
         if constexpr (KDenseW8A8MXFP8 && !UseTileSwizzle &&
                       !KernelTraits::KIsBF16) {
