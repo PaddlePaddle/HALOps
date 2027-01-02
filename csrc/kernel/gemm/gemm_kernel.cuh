@@ -85,7 +85,9 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
 
     bool is_load_ab_warp = (warp_idx == KernelTraits::KLoadABWarpId);
 
-    if (is_load_ab_warp && lane_predicate) {
+    // When TMA overlaps TMEM allocation, let the first requests fetch
+    // the descriptors instead of prefetching both on every CTA.
+    if (!KernelTraits::KOverlapTmemAlloc && is_load_ab_warp && lane_predicate) {
         if constexpr (KernelTraits::KDualM) {
             cute::prefetch_tma_descriptor(&mainloop_params.a_run_desc);
         } else {
@@ -162,8 +164,18 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     }
     MainloopPipeline mainloop_pipeline(
         shared_storage.mainloop, mainloop_pipeline_params, cluster_shape,
-        cute::true_type{},    // Perform barrier init
+        cute::bool_constant<!KernelTraits::KOverlapTmemAlloc>{},
         cute::false_type{});  // Delay mask calculation
+    if constexpr (KernelTraits::KOverlapTmemAlloc) {
+        // One MMA atom per cluster. Initialize each stage in a separate
+        // lane before publishing the barriers.
+        static_assert(KClusterM == KNumCTA && KClusterN == 1);
+        if (tx < MainloopPipelineState::Stages) {
+            shared_storage.mainloop.full_barrier_[tx].init(1);
+            shared_storage.mainloop.empty_barrier_[tx].init(1);
+        }
+        cutlass::arch::fence_barrier_init();
+    }
     mainloop_pipeline.init_masks(cluster_shape, block_id_in_cluster);
 
     typename AccumulatorPipeline::Params accumulator_pipeline_params;
@@ -206,11 +218,16 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
     BiasPipeline bias_pipeline(shared_storage.bias_pipeline,
                                bias_pipeline_params);
 
-    // The CTA/cluster sync below publishes tmem_base_ptr.
     TmemAllocator tmem_allocator{};
-    if (warp_idx == KernelTraits::KMmaWarpId) {
-        tmem_allocator.allocate(KernelTraits::KTmemColumns,
-                                &shared_storage.tmem_base_ptr);
+    const auto allocate_tmem = [&]() {
+        if (warp_idx == KernelTraits::KMmaWarpId) {
+            tmem_allocator.allocate(KernelTraits::KTmemColumns,
+                                    &shared_storage.tmem_base_ptr);
+        }
+    };
+    if constexpr (!KernelTraits::KOverlapTmemAlloc) {
+        // The CTA/cluster sync below publishes tmem_base_ptr.
+        allocate_tmem();
     }
 
     if constexpr (KernelTraits::KUsePdl) {
@@ -242,6 +259,15 @@ __global__ void __launch_bounds__(KernelTraits::KThreads, 1)
         cute::cluster_sync();
     } else {
         __syncthreads();
+    }
+    if constexpr (KernelTraits::KOverlapTmemAlloc) {
+        // Start TMA as soon as the cluster has published its input barriers.
+        // Only the other warps need to wait for this CTA's TMEM pointer.
+        allocate_tmem();
+        if (!is_load_ab_warp) {
+            cutlass::arch::NamedBarrier::sync(
+                KernelTraits::KThreads - cutlass::NumThreadsPerWarp, 2);
+        }
     }
     TmemStorage tmem_storage = main_loop.init_tmem_tensors();
 
@@ -361,12 +387,16 @@ void CheckGemmKernelLaunchParams(const GemmParams& params,
                         "Dual-M GEMM requires whole M tiles");
         }
         if constexpr (KernelTraits::KMixedN) {
-            constexpr int expected_n =
-                KernelTraits::KStoreTransitions == 7 ? 16384 : 8192;
-            TORCH_CHECK(params.m == 2048 && params.n == expected_n &&
-                            params.k == 1024 && runtime_sm_count == 152,
-                        "Mixed BF16 tail requires 2048x", expected_n,
-                        "x1024 on 76 pairs");
+            TORCH_CHECK(FitsMixedN(params.m, params.n, params.k,
+                                   runtime_sm_count,
+                                   KernelTraits::KStoreTransitions + 1,
+                                   KernelTraits::KMixedRows),
+                        "Unsupported mixed BF16 shape or SM count");
+        }
+        if constexpr (KernelTraits::KDirect112) {
+            TORCH_CHECK(params.m % 256 == 0 &&
+                            reinterpret_cast<uintptr_t>(params.ptr_d) % 32 == 0,
+                        "Direct 112 requires full M tiles and 32-byte aligned output");
         }
         if constexpr (KernelTraits::KShortK224) {
             TORCH_CHECK(params.m % 256 == 0 && (params.m & (params.m - 1)) == 0,

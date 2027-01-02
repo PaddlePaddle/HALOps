@@ -102,7 +102,10 @@ struct GemmKernelTraits {
     static constexpr unsigned KStoreTransitions =
         KernelConfig_::KStoreTransitions;
     static constexpr bool KStaggerStores = KStoreTransitions != 0;
-    static constexpr bool KMixedN = KernelConfig_::KMixedN;
+    static constexpr int KMixedRows = KernelConfig_::KMixedRows;
+    static constexpr bool KMixedN = KMixedRows != 0;
+    static_assert(!KMixedN || KMixedRows == 8 ||
+                  (KMixedRows == 16 && KStoreTransitions == 7));
     static_assert(!KMixedN || ((KStoreTransitions == 3 || KStoreTransitions == 7) &&
                                KPrologueStages == 7 && KEpilogueStages == 2 &&
                                KBlockN == 224));
@@ -110,7 +113,36 @@ struct GemmKernelTraits {
         KMixedN ? (KStoreTransitions == 7 ? 160 : 192) : KBlockN;
     static_assert(!KStaggerStores || (KShortK224 && KBlockK == 64));
     static constexpr bool KDirectGrid = KernelConfig_::KDirectGrid;
+    static constexpr bool KDirect112 = KDirectGrid && KBlockN == 112;
+    static constexpr bool KSmallDirect =
+        KDirectGrid && KNumCTA == 1 &&
+        ((KBlockM == 64 &&
+          ((KBlockN == 32 && KPrologueStages == 18) ||
+           (KBlockN == 64 && (KPrologueStages == 12 || KPrologueStages == 13)))) ||
+         (KBlockM == 128 &&
+          ((KBlockN == 64 && KPrologueStages == 9) ||
+           (KBlockN == 128 && KPrologueStages == 6))));
+    static constexpr bool KRowTma96 = KernelConfig_::KRowTma96;
+    static_assert(!KRowTma96 ||
+                  (KDirectGrid && KNumCTA == 2 && KBlockM == 128 &&
+                   KBlockN == 96 && KBlockK == 64 && KPrologueStages == 16 &&
+                   KernelConfig_::KEvictBFirst));
+    static constexpr bool KOverlapTmemAlloc =
+        KSmallDirect || KDirect112 || KRowTma96;
+    static_assert(!KSmallDirect || (KNumCTA == 1 && KBlockK == 64));
+    // The 13-stage tile has room for 15 B panels. Direct 256x112 loads
+    // B one step ahead of A. Both allocate one barrier per B stage.
+    static constexpr int KBStages = KSmallDirect && KPrologueStages == 13
+                                        ? 15
+                                        : KPrologueStages + int(KDirect112);
+    static_assert(!KDirect112 || (KBlockM == 256 && KBlockK == 64 &&
+                                  KNumCTA == 2 && KPrologueStages == 9 &&
+                                  KernelConfig_::KForceEpiNPredicate &&
+                                  KernelConfig_::KEpilogueWarpGroupsOverride == 1));
     static constexpr bool KEvictBFirst = KernelConfig_::KEvictBFirst;
+    static constexpr bool KEvictAFirst = KernelConfig_::KEvictAFirst;
+    static_assert(!KEvictAFirst ||
+                  (KIsDense && KIsBF16 && SwapAB && KNumCTA == 1));
     static_assert(!KEvictBFirst || ((KDirectGrid || KStaggerStores) && IsPairUmma));
     static constexpr bool KLongK224 = KernelConfig_::KLongK224;
     static_assert(!KLongK224 ||
@@ -538,7 +570,8 @@ struct GemmKernelTraits {
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
     using PackedLayoutB = decltype(cute::UMMA::tile_to_mma_shape(
         SmemLayoutAtomB{},
-        cute::append(MmaShapeB_NK{}, cute::Int<KPrologueStages>{}),
+        cute::append(MmaShapeB_NK{},
+                     cute::Int<KSmallDirect ? KBStages : KPrologueStages>{}),
         cute::Step<cute::_1, cute::_2, cute::_3>{}));
 
     // Each CTA loads 56 or 88 rows. Pad the stage stride to 64 or 96
@@ -553,7 +586,7 @@ struct GemmKernelTraits {
             return cute::composition(
                 layout.layout_a(), layout.offset(),
                 cute::replace<3>(layout.layout_b(),
-                                 cute::make_layout(cute::Int<KPrologueStages>{},
+                                 cute::make_layout(cute::Int<KBStages>{},
                                                    cute::Int<rows * KBlockK>{})));
         } else {
             return PackedLayoutB{};
@@ -604,7 +637,7 @@ struct GemmKernelTraits {
         cute::Layout<cute::Int<KEpilogueStages>, cute::Int<StrideStageC>>{}));
 
     using MainloopPipeline =
-        cutlass::PipelineTmaUmmaAsync<KPrologueStages, ClusterShape_MNK,
+        cutlass::PipelineTmaUmmaAsync<KBStages, ClusterShape_MNK,
                                       AtomThrShapeMNK>;
     using MainloopPipelineState = typename MainloopPipeline::PipelineState;
     using AccumulatorPipeline =

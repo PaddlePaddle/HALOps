@@ -12,13 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdlib>
+#include <cstdio>
 #include <optional>
 #include <string>
 
 #include "kernel/gemm/gemm_dispatch.cuh"
 #include "kernel/gemm/gemm_utils.h"
+#include "kernel/gemm/warp_split_k.cuh"
 
 namespace halops {
+
+// Explicit tile and scheduling overrides still use the generic dispatcher.
+static bool UseWarpSplitK(const GemmParams& params, int sm,
+                          const torch::Tensor& input,
+                          const torch::Tensor& weight) {
+    return (params.m == 64 || params.m == 128 || params.m == 256) &&
+           params.n == 128 && params.k == 4096 && sm == 152 &&
+           input.is_contiguous() && weight.is_contiguous() &&
+           reinterpret_cast<uintptr_t>(params.ptr_a) % 16 == 0 &&
+           reinterpret_cast<uintptr_t>(params.ptr_b) % 16 == 0 &&
+           !std::getenv("HALOPS_BF16_ORACLE_CFG") && !Bf16CostModelEnabled() &&
+           !std::getenv("HALOPS_BF16_DEEP_MIN_KTILES") &&
+           !std::getenv("HALOPS_TRAVERSE_MFAST") &&
+           !std::getenv("HALOPS_STREAMK") &&
+           !std::getenv("HALOPS_STREAMK_FILL") &&
+           !std::getenv("HALOPS_STREAMK_P");
+}
 
 void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
                const std::optional<torch::Tensor>& sfa,
@@ -111,14 +131,34 @@ void DenseGemm(const torch::Tensor& input, const torch::Tensor& weight,
             packed = torch::empty({m, n}, output.options());
             params.ptr_d = packed.data_ptr();
         }
-        LaunchCfg<KernelMode::Dense, MmaKind::BF16>(params,
-                                                    {.m = m,
-                                                     .n = n,
-                                                     .k = k,
-                                                     .m_grid = m,
-                                                     .sm_count = sm,
-                                                     .has_bias = false},
-                                                    stream);
+        if (UseWarpSplitK(params, sm, input, weight)) {
+            // Keep the grid within one wave. At M=256 each CTA shares
+            // its A fragment across two adjacent 8-column panels.
+            const int tile_n = m == 256 ? 16 : 8;
+            const dim3 grid(m / 16, n / tile_n);
+            if (GemmTraceEnabled()) {
+                std::fprintf(stderr,
+                             "[gemm] mode=dense kind=bf16 m=%d n=128 k=4096 "
+                             "grid=%u sm=152 -> 16x%d/512 warp_split_k=8\n",
+                             m, grid.x * grid.y, tile_n);
+            }
+            auto kernel = tile_n == 16 ? bf16::WarpSplitKN128K4096<16>
+                                       : bf16::WarpSplitKN128K4096<8>;
+            HALOPS_CUDA_CHECK(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                bf16::kWarpSplitBytes));
+            HALOPS_CUDA_CHECK(LaunchKernelWithPdl(
+                kernel, grid, dim3(256), kNoCluster, bf16::kWarpSplitBytes,
+                stream, use_pdl,
+                static_cast<const cute::uint128_t*>(params.ptr_a),
+                static_cast<const cute::uint128_t*>(params.ptr_b),
+                static_cast<__nv_bfloat162*>(params.ptr_d), use_pdl));
+        } else {
+            LaunchCfg<KernelMode::Dense, MmaKind::BF16>(
+                params, {.m = m, .n = n, .k = k, .m_grid = m, .sm_count = sm,
+                         .has_bias = false},
+                stream);
+        }
         if (packed.defined()) {
             output.copy_(packed);
         }

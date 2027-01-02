@@ -75,11 +75,6 @@ constexpr bool FitsShortK224(int m, int n, int k) {
            n <= 32768 && n % 256 == 0;
 }
 
-constexpr bool FitsMixedN(int m, int n, int k, int sm_count, int waves) {
-    return m == 2048 && k == 1024 && sm_count == 152 &&
-           ((waves == 4 && n == 8192) || (waves == 8 && n == 16384));
-}
-
 constexpr bool FitsStaggered224(int m, int n, int k) {
     return k == 1024 && ((m == 1024 && n == 16384) ||
                          (m == 2048 && n == 8192));
@@ -87,6 +82,12 @@ constexpr bool FitsStaggered224(int m, int n, int k) {
 
 constexpr bool FitsEightWave224(int m, int n, int k) {
     return m == 2048 && n == 16384 && k == 1024;
+}
+
+// The row-load prologue fills all 16 slots unconditionally. Keep forced
+// launches and automatic selection on the same 64-step K range.
+constexpr bool FitsRowTma96(int m, int n, int k) {
+    return m == 512 && n == 1536 && k == 4096;
 }
 
 constexpr bool FitsLongK224(int m, int n, int k) {
@@ -105,14 +106,15 @@ constexpr bool TileFitsShape(const TileSpec& t, const GemmShape& s,
                              KernelMode mode, MmaKind kind = MmaKind::MXFP8) {
     if (kind == MmaKind::BF16) {
         const int n_div = t.swap_ab ? t.block_m : TileNDivisor(t);
-        if (t.mixed_n &&
-            (mode != KernelMode::Dense ||
-             !FitsMixedN(s.m, s.n, s.k, s.sm_count, t.stagger_waves))) {
-            return false;
+        if (t.mixed_rows) {
+            return mode == KernelMode::Dense && s.op == EpilogueOp::Identity &&
+                   FitsMixedN(s.m, s.n, s.k, s.sm_count, t.stagger_waves,
+                              t.mixed_rows);
         }
         return (!t.evict_d_first ||
                 (t.group_m == 16 ? FitsGroupedTmaEvictD(s.m, s.n, s.k)
                                  : FitsTmaEvictD(s.m, s.n, s.k))) &&
+               (!t.row_tma_96 || FitsRowTma96(s.m, s.n, s.k)) &&
                (!t.long_k_224 || FitsLongK224(s.m, s.n, s.k)) &&
                (!t.short_k_224 || FitsShortK224(s.m, s.n, s.k)) &&
                (t.stagger_waves == 0 ||
@@ -685,11 +687,18 @@ enum DenseTile : int {
     kPair128x96P16 = Bf16TileId(kBF16_128x96_pair_p16),
     kPair128x224P10 = Bf16TileId(kBF16_128x224_pair_p10),
     kPair256x112P9 = Bf16TileId(kBF16_256x112_pair_p9),
+    kGrid128x64P9 = Bf16TileId(kDirect128x64P9),
+    kGrid128x128P6 = Bf16TileId(kDirect128x128P6),
+    kGrid64x32 = Bf16TileId(kDirect64x32),
     kGrid64x64 = Bf16TileId(kDirect64x64),
+    kGrid64x64P12 = Bf16TileId(kDirect64x64P12),
+    kGrid64x64P13 = Bf16TileId(kDirect64x64P13),
     kGrid128x64 = Bf16TileId(kDirect128x64),
     kGrid128x96 = Bf16TileId(kDirect128x96),
+    kGrid128x96Row = Bf16TileId(kDirect128x96Row),
     kGrid128x128 = Bf16TileId(kDirect128x128),
     kGrid128x224 = Bf16TileId(kDirect128x224),
+    kGrid256x112 = Bf16TileId(kDirect256x112),
     kGrid128x128EvictB = Bf16TileId(kDirect128x128EvictB),
     kGrid256x224EvictB = Bf16TileId(kDirect256x224EvictB),
     kGrid128x192EvictB = Bf16TileId(kDirect128x192EvictB),
@@ -704,6 +713,7 @@ enum DenseTile : int {
     kMixedN = Bf16TileId(kBF16MixedN),
     kEightWave224 = Bf16TileId(kBF16EightWave224),
     kMixedEightWave = Bf16TileId(kBF16MixedEightWave),
+    kMixedEightWave16Row = Bf16TileId(kBF16MixedEightWave16Row),
     kLongK224 = Bf16TileId(kDirectLongK224),
     kM64x128 = Bf16TileId(kBF16_64x128),
     kM64x96P11 = Bf16TileId(kBF16_64x96_p11),
@@ -714,6 +724,7 @@ enum DenseTile : int {
     kM64x32_1wg = Bf16TileId(kBF16_64x32_1wg),
     kM64x32_1wgP18 = Bf16TileId(kBF16_64x32_1wg_p18),
     kSwap128x64 = Bf16TileId(kBF16_128x64_swap),
+    kSwap128x64EvictA = Bf16TileId(kBF16_128x64_swap_evict_a),
     kSwap128x32 = Bf16TileId(kBF16_128x32_swap),
     kSwap256x64Pair = Bf16TileId(kBF16_256x64_swap_pair),
     kSwap128x64K128 = Bf16TileId(kBF16_128x64x128_swap),
@@ -932,9 +943,14 @@ inline int SelectThinMTile(int m, int n, int k, int target) {
     return UseDeepPipeline(k) ? kM64x64_1wgP14 : kM64x64_1wg;
 }
 
-inline int SelectSwapABTile(int m, int n, int k, int target) {
+constexpr int SelectSwapABTile(int m, int n, int k, int target) {
     if (n % 128 != 0 || m % 64 != 0 || k % 64 != 0) {
         return -1;
+    }
+    // The single row reuses activations across all column tiles, while
+    // each weight panel (operand A after the swap) is read only once.
+    if (target == 152 && m == 64 && k == 1024 && (n == 16384 || n == 32768)) {
+        return kSwap128x64EvictA;
     }
     // KBlockK=128 from k >= 8192.
     if (k % 128 == 0 && k >= 8192) {
@@ -950,6 +966,9 @@ inline int SelectSwapABTile(int m, int n, int k, int target) {
     }
     return kSwap128x64;
 }
+
+static_assert(SelectSwapABTile(64, 16384, 1024, 152) == kSwap128x64EvictA);
+static_assert(SelectSwapABTile(64, 32768, 1024, 152) == kSwap128x64EvictA);
 
 // Compare the N work on the busiest SM (waves * tile width). A 192-wide
 // tile saves A loads vs 128, but costs extra loads vs 256. Only narrow a
@@ -1076,6 +1095,8 @@ constexpr int SelectBF16ReuseGrid(int m, int n, int k, int target) {
         return kGrid128x64EvictB;
     }
     if (m == 512 && n >= 3840 && n <= 4224) {
+        // Two rows of 37 pairs reuse each B panel across 256 M rows.
+        if (n == 4096 && (k == 3584 || k == 4096)) return kGrid256x112;
         return kGrid128x224EvictB;
     }
     if (m == 1024 && n >= 1536 && n <= 1600) {
@@ -1091,6 +1112,8 @@ constexpr int SelectBF16ReuseGrid(int m, int n, int k, int target) {
 static_assert(SelectBF16ReuseGrid(256, 7296, 4096, 152) == kGrid128x192EvictB);
 static_assert(SelectBF16ReuseGrid(256, 7360, 4096, 152) == -1);
 static_assert(SelectBF16ReuseGrid(512, 4096, 3520, 152) == -1);
+static_assert(SelectBF16ReuseGrid(512, 4096, 3584, 152) == kGrid256x112);
+static_assert(SelectBF16ReuseGrid(512, 4096, 4096, 152) == kGrid256x112);
 static_assert(SelectBF16ReuseGrid(512, 4096, 4160, 152) == -1);
 static_assert(SelectBF16ReuseGrid(2048, 1600, 4096, 152) == -1);
 static_assert(SelectBF16ReuseGrid(128, 7168, 4096, 148) == -1);
@@ -1098,7 +1121,28 @@ static_assert(SelectBF16ReuseGrid(128, 7168, 4096, 148) == -1);
 // Thin M on 152 SMs. Count partial N tiles as full work: even one
 // extra cluster beyond 76 can put a second K loop on the critical path.
 constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
-    if (target != 152 || m < 128 || m % 128 || n % 64 || k % 64) {
+    if (target != 152) return -1;
+    // Both short-K grids use 128 single CTAs. Keep all 128 activation
+    // rows together and issue one weight panel per K step.
+    if (m == 128 && k == 1024) {
+        if (n == 8192) return kGrid128x64P9;
+        if (n == 16384) return kGrid128x128P6;
+    }
+    // A single row of 128 CTAs shares the activation. The narrower
+    // weight panels leave room for 18 stages in the long K loop.
+    if (m == 64 && n == 4096 &&
+        (k == 2048 || k == 3584 || k == 4096 || k == 8192 || k == 16384)) {
+        return kGrid64x32;
+    }
+    if (m == 64 && n == 8192 && k == 1024) {
+        return kGrid64x64P12;
+    }
+    // With 64 columns per CTA, issue B two steps ahead of A.
+    if ((m == 64 && n == 7168 && k == 4096) ||
+        (m == 128 && n == 4096 && k == 2048)) {
+        return kGrid64x64P13;
+    }
+    if (m < 128 || m % 128 || n % 64 || k % 64) {
         return -1;
     }
     const int pairs = target / 2;
@@ -1114,6 +1158,7 @@ constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
         // One row of single CTAs fits without a second wave.
         return kM128x128P6;
     }
+    if (m == 256 && n == 4096 && k == 2048) return kGrid128x128EvictB;
     if (m <= 256 && k >= 2048 && k <= 4096 && m * n >= 40 * 128 * 64 &&
         (m / 128) * (n / 64) <= pairs) {
         return k <= 2560 && m == 128 ? kGrid64x64 : kGrid128x64;
@@ -1124,6 +1169,11 @@ constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
     const int rows = m / 256;
     if (rows * CeilDiv(n, kBF16_256x96_pair.block_n) <= pairs) {
         return kPair256x96;
+    }
+    // Both grids fit 74 pairs in a single wave (1 x 74 or 2 x 37).
+    if ((m == 256 && n == 8192 && k == 1024) ||
+        (m == 512 && n == 4096 && k == 2048)) {
+        return kGrid256x112;
     }
     // Same output area per cluster, different input reuse. Short K
     // favors the wider tile. Longer K at M=512 favors fewer M tiles.
@@ -1138,11 +1188,19 @@ constexpr int SelectThinSingleWave(int m, int n, int k, int target) {
     return -1;
 }
 
-static_assert(SelectThinSingleWave(128, 4096, 2048, 152) == kGrid64x64);
+static_assert(SelectThinSingleWave(128, 8192, 1024, 152) == kGrid128x64P9);
+static_assert(SelectThinSingleWave(128, 16384, 1024, 152) == kGrid128x128P6);
+static_assert(SelectThinSingleWave(64, 4096, 2048, 152) == kGrid64x32);
+static_assert(SelectThinSingleWave(64, 4096, 16384, 152) == kGrid64x32);
+static_assert(SelectThinSingleWave(64, 7168, 4096, 152) == kGrid64x64P13);
+static_assert(SelectThinSingleWave(64, 8192, 1024, 152) == kGrid64x64P12);
+static_assert(SelectThinSingleWave(128, 4096, 2048, 152) == kGrid64x64P13);
 static_assert(SelectThinSingleWave(4096, 128, 4096, 152) == kGrid128x64);
 static_assert(SelectThinSingleWave(4992, 128, 4096, 152) == -1);
-static_assert(SelectThinSingleWave(256, 8192, 1024, 152) == kGrid128x224);
+static_assert(SelectThinSingleWave(256, 4096, 2048, 152) == kGrid128x128EvictB);
+static_assert(SelectThinSingleWave(256, 8192, 1024, 152) == kGrid256x112);
 static_assert(SelectThinSingleWave(256, 8576, 1024, 152) == -1);
+static_assert(SelectThinSingleWave(512, 4096, 2048, 152) == kGrid256x112);
 static_assert(SelectThinSingleWave(512, 4096, 4096, 152) == kPair256x112P9);
 static_assert(SelectThinSingleWave(512, 4288, 4096, 152) == -1);
 static_assert(SelectThinSingleWave(512, 4096, 4096, 148) == -1);
@@ -1166,6 +1224,8 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
     const int rows = m / wide.block_m;
     const bool direct = k <= 4096 && (m <= 512 || n == 128);
     if (n >= 640 && k <= 8192 && rows * CeilDiv(n, narrow.block_n) <= pairs) {
+        // Four rows reuse B and sixteen columns reuse A across 64 pairs.
+        if (FitsRowTma96(m, n, k)) return kGrid128x96Row;
         return direct ? kGrid128x96 : kPair128x96P16;
     }
     // A direct grid can use the last pairs even at short K.
@@ -1181,6 +1241,9 @@ constexpr int SelectSingleWavePair(int m, int n, int k, int target) {
 }
 
 static_assert(SelectSingleWavePair(1024, 4096, 16384, 152) == kLongK224);
+static_assert(SelectSingleWavePair(512, 1536, 4096, 152) == kGrid128x96Row);
+static_assert(SelectSingleWavePair(512, 1536, 4096, 148) == -1);
+static_assert(SelectSingleWavePair(512, 1536, 4032, 152) == kGrid128x96);
 static_assert(SelectSingleWavePair(512, 1600, 4096, 152) == kGrid128x96);
 static_assert(SelectSingleWavePair(256, 4096, 1024, 152) == kGrid128x128);
 static_assert(SelectSingleWavePair(256, 4096, 3520, 152) == kGrid128x128);
@@ -1195,6 +1258,8 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
     if (target != 152 || m % 256 || k % 64) {
         return -1;
     }
+    // 16 M rows: seven 224-column waves and a 160-column tail.
+    if (FitsMixedN(m, n, k, target, 8, 16)) return kMixedEightWave16Row;
     const int pairs = target / 2;
     if (k == 1024 && m >= 256 && m <= 2048 && n >= 8192 && n <= 32768 &&
         n % 256 == 0) {
@@ -1203,7 +1268,7 @@ constexpr int SelectBalancedPair(int m, int n, int k, int target) {
         const int tiles = (m / 256) * CeilDiv(n, kBF16_256x224_pair.block_n);
         const int waves = CeilDiv(tiles, pairs);
         // Use all 76 pairs on the final wave at N=192 or N=160.
-        if (FitsMixedN(m, n, k, target, waves)) {
+        if (FitsMixedN(m, n, k, target, waves, 8)) {
             return waves == 8 ? kMixedEightWave : kMixedN;
         }
         if (waves <= 4 && 100 * tiles >= 96 * waves * pairs) {
@@ -1263,6 +1328,7 @@ static_assert(SelectBalancedPair(4096, 1536, 4096, 148) == -1);
 static_assert(SelectBalancedPair(2048, 32768, 1024, 152) == kPair256x192);
 static_assert(SelectBalancedPair(2048, 32512, 1024, 152) == -1);
 static_assert(SelectBalancedPair(2048, 16384, 1024, 152) == kMixedEightWave);
+static_assert(SelectBalancedPair(4096, 8192, 1024, 152) == kMixedEightWave16Row);
 static_assert(SelectBalancedPair(2048, 8192, 1024, 152) == kMixedN);
 static_assert(SelectBalancedPair(1024, 16384, 1024, 152) == kStaggered224);
 static_assert(SelectBalancedPair(2048, 8192, 1024, 148) == -1);
@@ -1271,28 +1337,26 @@ static_assert(SelectBalancedPair(768, 16384, 1024, 152) == kPair256x224);
 // The dense ladder; -1 when no tile supports the shape.
 inline int SelectBF16Cfg(int m, int n, int k, int sm_count) {
     const int target = sm_count > 0 ? sm_count : GetSmCount();
+    const int grid = SelectBF16ReuseGrid(m, n, k, target);
+    if (grid >= 0) return grid;
+    const int thin = SelectThinSingleWave(m, n, k, target);
+    if (thin >= 0) return thin;
     if (m >= 128) {
-        const int grid = SelectBF16ReuseGrid(m, n, k, target);
-        if (grid >= 0) {
-            return grid;
-        }
-        const int thin = SelectThinSingleWave(m, n, k, target);
-        if (thin >= 0) {
-            return thin;
-        }
         const int single_wave = SelectSingleWavePair(m, n, k, target);
         if (single_wave >= 0) {
             return single_wave;
         }
         const int balanced = SelectBalancedPair(m, n, k, target);
         if (balanced == kShortK224 || balanced == kStaggered224 ||
-            balanced == kMixedEightWave || balanced == kMixedN) {
+            balanced == kMixedEightWave || balanced == kMixedN ||
+            balanced == kMixedEightWave16Row) {
             // Preserve the diagnostic N-fast override on the original tile.
             static const bool m_fast = [] {
                 const char* e = std::getenv("HALOPS_TRAVERSE_MFAST");
                 return e == nullptr || e[0] != '0';
             }();
             if (!m_fast) {
+                if (balanced == kMixedEightWave16Row) return kPair256x256P7;
                 return balanced == kMixedEightWave ? kPair256x256
                                                     : kPair256x224;
             }

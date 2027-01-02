@@ -455,6 +455,11 @@ struct TileScheduler {
                 // Each z plane covers two M rows across all N columns.
                 m_idx_ = (blockIdx.y % 2) + blockIdx.z * 2;
                 n_idx_ = blockIdx.y / 2;
+            } else if constexpr (KernelTraits::KRowTma96) {
+                // Transpose each 4x4 group of pairs so neighboring clusters
+                // read the same A rows across four consecutive N tiles.
+                m_idx_ = blockIdx.z % 4;
+                n_idx_ = (blockIdx.z / 4) * 4 + blockIdx.y;
             } else {
                 m_idx_ = blockIdx.y;
                 n_idx_ = blockIdx.z;
@@ -577,12 +582,15 @@ struct TileScheduler {
                current_tile_id_ >= KernelTraits::KStoreTransitions * 76;
     }
 
-    // Every eight pairs revisit the same M row. For each earlier
-    // narrow tile on that row, subtract the unused columns.
+    // After one pass over all M rows, the next pair revisits this row.
+    // Subtract the unused columns of each earlier narrow tile on it.
     CUTLASS_DEVICE uint32_t column_begin() const {
-        constexpr unsigned delta = KernelTraits::KBlockN - KernelTraits::KLastWaveN;
+        static_assert(KernelTraits::KMixedRows > 0);
+        constexpr unsigned delta =
+            KernelTraits::KBlockN - KernelTraits::KLastWaveN;
+        const unsigned prior = blockIdx.y / KernelTraits::KMixedRows;
         return n_idx_ * KernelTraits::KBlockN -
-               (mixed_tail() ? delta * (blockIdx.y >> 3) : 0u);
+               (mixed_tail() ? delta * prior : 0u);
     }
 
     CUTLASS_DEVICE int cta_v() const { return cta_v_; }
@@ -756,9 +764,11 @@ struct TileScheduler {
     // caching its coordinates in m_idx_/n_idx_/expert_idx_/is_valid_.
     CUTLASS_DEVICE void find_next_valid_tile() {
         if constexpr (KernelTraits::KShortK224) {
-            // M-fast traversal with 1, 2, 4 or 8 rows and no K splits.
+            // M-fast traversal with power-of-two rows and no K splits.
             is_valid_ = current_tile_id_ < tile_end_;
-            const unsigned rows = KernelTraits::KMixedN ? 8 : expert_ctm_;
+            const unsigned rows = KernelTraits::KMixedN
+                                      ? KernelTraits::KMixedRows
+                                      : expert_ctm_;
             m_idx_ = current_tile_id_ & (rows - 1);
             n_idx_ = current_tile_id_ >> (__ffs(rows) - 1);
             expert_idx_ = 0;

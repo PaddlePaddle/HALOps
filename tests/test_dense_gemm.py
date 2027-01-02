@@ -688,6 +688,15 @@ def test_gemm_bf16_pair_rejects_unaligned_n(monkeypatch, cfg):
         (48, 128, 7168, 3648),
         (49, 128, 4096, 4032),
         (50, 2048, 1472, 4032),
+        (61, 512, 4096, 2048),
+        (62, 64, 8192, 1024),
+        (63, 128, 4096, 2048),
+        (63, 64, 7168, 4096),
+        (64, 64, 4096, 2048),
+        (64, 64, 4096, 3584),
+        (64, 64, 4096, 4096),
+        (64, 64, 4096, 8192),
+        (64, 64, 4096, 16384),
     ],
 )
 def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
@@ -703,11 +712,86 @@ def test_gemm_bf16_direct_grid(monkeypatch, cfg, m, n, k, use_pdl):
     assert (buf[:128] == 42).all() and (buf[-128:] == 42).all()
 
 
-@pytest.mark.parametrize("n,previous,mixed", [(8192, 53, 58), (16384, 54, 59)])
-def test_gemm_bf16_mixed_n_tail(monkeypatch, n, previous, mixed):
-    # Last-wave tiles start at different N offsets on the two sets of
-    # four M rows. A missing store or an incorrect B offset must be visible.
-    m, k = 2048, 1024
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize(
+    "m,n,k,old_cfg",
+    [
+        (128, 8192, 1024, 41),
+        (128, 16384, 1024, 26),
+        (256, 8192, 1024, 42),
+        (256, 4096, 2048, 41),
+        (512, 1536, 4096, 40),
+        (512, 4096, 3584, 46),
+        (512, 4096, 4096, 46),
+    ],
+)
+def test_gemm_bf16_single_wave_dispatch(monkeypatch, m, n, k, old_cfg, use_pdl):
+    # Check the full K loop and partial N tiles against the previous
+    # dispatch and FP32, including reuse of shared memory slots.
+    args, _, golden, tol = make_mode_inputs("bf16", m, n, k)
+    ref = torch.empty_like(golden)
+    kwargs = dict(mode="bf16", sm_count=152, use_pdl=use_pdl)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(old_cfg))
+    dense_gemm(*args, ref, **kwargs)
+    monkeypatch.delenv("HALOPS_BF16_ORACLE_CFG")
+    buf = torch.full((m * n + 256,), -99, dtype=ref.dtype)
+    out = buf[128:-128].view(m, n)
+    out.fill_(float("nan"))
+    dense_gemm(*args, out, **kwargs)
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    torch.testing.assert_close(out.float(), golden.float(), **tol)
+    assert (buf[:128] == -99).all() and (buf[-128:] == -99).all()
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("layout", ["packed", "offset", "strided"])
+@pytest.mark.parametrize("m", [64, 128, 256])
+def test_gemm_bf16_warp_split_k(monkeypatch, use_pdl, layout, m):
+    # Match the original eight-way Stream-K reduction, including its FP32
+    # summation order. Also exercise the packed temporary and copy-back.
+    n, k = 128, 4096
+    args, _, golden, tol = make_mode_inputs("bf16", m, n, k)
+    ref = torch.empty_like(golden)
+    kwargs = dict(mode="bf16", sm_count=152, use_pdl=use_pdl)
+    monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", "20")
+    dense_gemm(*args, ref, **kwargs)
+    monkeypatch.delenv("HALOPS_BF16_ORACLE_CFG")
+
+    offset = 129 if layout == "offset" else 128
+    stride = n + 1 if layout == "strided" else n
+    buf = torch.full((offset + m * stride + 128,), -99, dtype=ref.dtype)
+    rows = buf[offset:-128].view(m, stride)
+    out = rows[:, :n]
+    out.fill_(float("nan"))
+    dense_gemm(*args, out, **kwargs)
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+    torch.testing.assert_close(out.float(), golden.float(), **tol)
+    assert (buf[:offset] == -99).all() and (buf[-128:] == -99).all()
+    assert (rows[:, n:] == -99).all()
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("n", [16384, 32768])
+def test_gemm_bf16_swap_weight_cache(monkeypatch, n, use_pdl):
+    # Changing the retention policy must preserve the exact BF16 result.
+    x, w, _, _, ref, _ = make_empty_inputs(64, n, 1024, "bf16")
+    x.normal_()
+    w.normal_()
+    out = torch.empty_like(ref)
+    for cfg, dst in [(21, ref), (65, out)]:
+        monkeypatch.setenv("HALOPS_BF16_ORACLE_CFG", str(cfg))
+        dense_gemm(x, w, None, None, dst, mode="bf16", use_pdl=use_pdl)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize(
+    "m,n,previous,mixed",
+    [(2048, 8192, 53, 58), (2048, 16384, 54, 59), (4096, 8192, 1, 60)],
+)
+def test_gemm_bf16_mixed_n_tail(monkeypatch, m, n, previous, mixed):
+    # The last wave starts at different N offsets across the M rows.
+    # A missing store or an incorrect B offset must be visible.
+    k = 1024
     x, w, _, _, ref, _ = make_empty_inputs(m, n, k, "bf16")
     x.normal_()
     w.normal_()

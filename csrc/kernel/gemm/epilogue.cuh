@@ -1137,7 +1137,8 @@ class CollectiveEpilogue {
                                 cutlass::NumThreadsPerWarp)
                      << 16) +
                     wg * kCols;
-                if constexpr (KernelTraits::KShortK224) {
+                if constexpr (KernelTraits::KShortK224 ||
+                              KernelTraits::KDirect112) {
                     // The host guarantees complete M tiles and aligned N.
                     auto* dst = epilogue_params.ptr_d + row * d_ld;
                     if constexpr (KernelTraits::KStaggerStores) {
